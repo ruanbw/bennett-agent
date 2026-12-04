@@ -100,7 +100,8 @@ cookie_transport = CookieTransport(
 class HashedDatabaseStrategy(DatabaseStrategy):
     """在 `DatabaseStrategy` 之上把入库值换成摘要：库被读时在线会话不能被直接回放。
 
-    cookie 里仍是原文，读取由 `HashedAccessTokenDatabase` 先摘要后兼容明文。
+    cookie 里仍是原文，读取由 `HashedAccessTokenDatabase` **只按摘要**查询——不存在明文回退，
+    否则「库里的摘要」本身就是一把可回放的 cookie。
     """
 
     async def write_token(self, user: User) -> str:

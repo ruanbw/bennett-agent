@@ -57,10 +57,17 @@ def hash_access_token(token: str) -> str:
 
 
 class HashedAccessTokenDatabase(SQLAlchemyAccessTokenDatabase):
-    """写入摘要、按摘要查询，兼容历史明文行，并用 Redis 做 cache-aside 热缓存。
+    """写入摘要、**只**按摘要查询，并用 Redis 做 cache-aside 热缓存。
 
     库是权威：撤销先删库再删缓存，进程崩溃时的缓存残留由短 TTL（默认 60s）兜住，
     撤销的传播延迟因此有界。键是摘要而非原始 token，Redis 被读也拿不到可回放的令牌。
+
+    不接受明文 token 查询：历史上的「摘要查不到就按原文再查一次」兼容分支已移除。原因是
+    库里的摘要本身是 43 字符 base64url，和 `secrets.token_urlsafe()` 生成的 token 形状一致；
+    只要留一条原文回退，读过库（或读过 Redis 里的键）的人把该摘要当 cookie 发来，第一步
+    摘要查不中、第二步原文命中，就等于拿到全部在线会话——「只存摘要」这个设计目的被完全
+    抵消（OWASP Session Management 要求服务端只保存单向校验值）。升级前写入的明文行因此
+    失效，那批会话需要重新登录一次：一次重新登录远好于「读库即接管」。
     """
 
     async def get_by_token(self, token: str, max_age=None):  # noqa: ANN001, ANN201
@@ -69,10 +76,11 @@ class HashedAccessTokenDatabase(SQLAlchemyAccessTokenDatabase):
         if cached is not None:
             return cached
 
+        # 只有摘要一次查询，没有任何原文回退——理由见类 docstring：
+        # 回退分支会把「库里的摘要」当成可回放的明文 token 接受。
         row = await super().get_by_token(hashed, max_age)
         if row is None:
-            # 兼容升级前写入的明文行：无法提前哈希成键，故只回源不回填缓存。
-            return await super().get_by_token(token, max_age)
+            return None
         await _session_cache_set(hashed, row)
         return row
 

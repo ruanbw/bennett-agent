@@ -8,6 +8,10 @@
 3. **账号维度的失败上限**：IP 桶换个出口即绕过，分布式凭据填充只能按 `user.id` 拦；
    而正确密码永远能登录——锁住的只是「继续猜」。
 4. **登录失败留痕**：日志只写邮箱摘要（不落明文），指标按 `reason` 分桶。
+
+另有几条与会话存储直接相关的锁：会话库只按摘要查询、不允许回退到原文（最后一节），以及
+`test_auth.py` 里的会话生命周期守卫。它们的共同判据是「读库能不能直接接管在线会话」——
+这种情况下其余用例全绿也毫无意义，所以必须单独钉住。
 """
 
 from __future__ import annotations
@@ -16,14 +20,18 @@ import hashlib
 import logging
 import threading
 import uuid
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 import pytest
 from fastapi import HTTPException
 from fastapi_users.exceptions import InvalidPasswordException, UserAlreadyExists
+from fastapi_users_db_sqlalchemy.access_token import SQLAlchemyAccessTokenDatabase
 
 from app.api.rate_limit import RedisSlidingWindowLimiter
 from app.config import settings
+from app.db.models import user as user_module
+from app.db.models.user import AccessToken, HashedAccessTokenDatabase, hash_access_token
 from app.schemas.user import UserCreate
 from app.services.auth import (
     AUTH_LOGIN_FAILURES_TOTAL,
@@ -321,3 +329,118 @@ async def test_validate_password_accepts_boundary_lengths(length):
     manager, _ = _manager()
 
     await manager.validate_password("a" * length, user=None)
+
+
+# ---------------------------------------------------------------------
+# 6. 会话库只按摘要查询（不允许明文回退）
+# ---------------------------------------------------------------------
+
+
+class _FakeAccessTokenTable:
+    """`accesstoken` 访问器的替身：`rows` 的键就是库里 `token` 列的**字面值**。
+
+    刻意不建表、不连库：本节的判据是「按哪个值去查」，而真库只会把「查了两次」这件事
+    藏在 SQL 日志里。这里把每次查询的入参原样记下来，回退分支一出现就会多一条记录。
+    """
+
+    def __init__(self, rows: dict[str, SimpleNamespace]) -> None:
+        self.rows = rows
+        self.queries: list[str] = []
+
+    async def get_by_token(self, token: str, max_age=None):  # noqa: ANN001, ANN201
+        self.queries.append(token)
+        row = self.rows.get(token)
+        if row is None:
+            return None
+        # 与基类语义保持一致：`max_age` 是「最早可接受的 created_at」
+        if max_age is not None and row.created_at < max_age:
+            return None
+        return row
+
+
+def _token_row(token: str, *, age_seconds: int = 0) -> SimpleNamespace:
+    return SimpleNamespace(
+        token=token,
+        user_id=uuid.uuid4(),
+        created_at=datetime.now(timezone.utc) - timedelta(seconds=age_seconds),
+    )
+
+
+@pytest.fixture
+def _token_db(monkeypatch):
+    """把 `super().get_by_token` 换成替身，并把 Redis 缓存短路掉（不连真库/真 Redis）。"""
+
+    async def _cache_miss(_key: str):  # noqa: ANN202
+        return None
+
+    async def _cache_set(_key, _row) -> None:  # noqa: ANN001
+        return None
+
+    def _install(rows: dict[str, SimpleNamespace]):  # noqa: ANN202
+        table = _FakeAccessTokenTable(rows)
+        # 我们调用的 `super().get_by_token` 在运行期解析到基类属性，所以替换基类即可生效
+        monkeypatch.setattr(SQLAlchemyAccessTokenDatabase, "get_by_token", table.get_by_token)
+        monkeypatch.setattr(user_module, "_session_cache_get", _cache_miss)
+        monkeypatch.setattr(user_module, "_session_cache_set", _cache_set)
+        return table, HashedAccessTokenDatabase(None, AccessToken)
+
+    return _install
+
+
+async def test_plaintext_row_is_rejected(_token_db):
+    """历史明文行（`token` 列 == 原始 token）必须失效。
+
+    留着它，读过库的人就拿着 cookie 本身直接登录——而 cookie 是 HttpOnly 也挡不住
+    「先读库再回放」。这些会话被一次性踢下线是刻意的：重新登录一次远好于「读库即接管」。
+    """
+    raw = "5xQ7-historical-plaintext-token"
+    table, db = _token_db({raw: _token_row(raw)})
+
+    assert await db.get_by_token(raw) is None
+    # 只按摘要查过一次，没有拿原文再回源一次（回退分支的特征就是多这一条查询）
+    assert table.queries == [hash_access_token(raw)]
+
+
+async def test_digest_row_is_found_by_raw_token(_token_db):
+    """正常路径不受影响：库里存摘要，cookie 里是原文，查询时先摘要再匹配。"""
+    raw = "5xQ7-live-token"
+    digest = hash_access_token(raw)
+    table, db = _token_db({digest: _token_row(digest)})
+
+    row = await db.get_by_token(raw)
+
+    assert row is not None
+    assert row.token == digest
+    assert table.queries == [digest]
+
+
+async def test_stored_digest_cannot_be_replayed_as_cookie(_token_db):
+    """把库里读到的摘要当 cookie 发来不能命中——这正是必须删掉明文回退的理由。
+
+    摘要是 43 字符 base64url，和 `secrets.token_urlsafe()` 的产物同形状；有了「原文再查一次」，
+    第一步 `sha256(摘要)` 查不中、第二步原文正好等于库里的值，于是读库 = 接管在线会话。
+    """
+    raw = "5xQ7-token-whose-digest-leaked"
+    digest = hash_access_token(raw)
+    table, db = _token_db({digest: _token_row(digest)})
+
+    assert len(digest) == 43  # 与 `secrets.token_urlsafe()` 的取值形状一致，才谈得上混淆
+    assert await db.get_by_token(digest) is None
+    # 摘要被再摘要一次后查不中，且没有回退到「拿摘要原文查一次」
+    assert table.queries == [hash_access_token(digest)]
+
+    # 同一个库、同一行，真正的原始 token 依然能登进它的会话
+    assert await db.get_by_token(raw) is not None
+
+
+async def test_expired_digest_row_is_still_filtered(_token_db):
+    """`max_age` 必须继续传下去：删掉回退分支顺手漏掉它，等于会话永不过期。"""
+    raw = "5xQ7-stale-token"
+    digest = hash_access_token(raw)
+    _, db = _token_db({digest: _token_row(digest, age_seconds=3600)})
+
+    assert await db.get_by_token(raw, max_age=datetime.now(timezone.utc) - timedelta(seconds=60)) is None
+    # 同一个 max_age 对新鲜行仍是命中，确认上面那条 None 来自过期而不是查询写错
+    _, fresh_db = _token_db({digest: _token_row(digest, age_seconds=1)})
+
+    assert await fresh_db.get_by_token(raw, max_age=datetime.now(timezone.utc) - timedelta(seconds=60)) is not None
