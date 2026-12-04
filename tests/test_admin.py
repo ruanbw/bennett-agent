@@ -5,7 +5,8 @@
 它们直接调用路由函数，见 `tests/test_admin_users.py`。
 
 - 出站守卫：元数据族地址任何配置下都拒绝，环回/私网默认放行（本机 LiteLLM 网关是
-  文档里的主要用法），严格模式才拦内网；公网域名解析失败不当作内网。
+  文档里的主要用法），严格模式才拦内网；解析失败（超时 / SERVFAIL / 空答案）按「无法判定」
+  拒绝——失败关闭，否则攻击者用一次可控的解析失败就能把连接导向内网。
 - `http://` + 公网地址只**告警**不拒绝：内网/本机网关的 http 是主要用法。
 - 换 Base URL 必须重填 API Key，但只对**确实存了 key** 的提供商生效。
 - 并发写撞唯一约束必须翻译成可读的服务层错误，而不是 500。
@@ -89,13 +90,25 @@ async def test_public_targets_are_allowed(monkeypatch, base_url):
     await model_service.reject_private_target(base_url)
 
 
-async def test_dns_failure_is_not_treated_as_an_internal_target(monkeypatch):
+async def test_dns_failure_is_rejected_as_undecidable(monkeypatch):
+    """解析失败按不安全拒绝，且文案说「无法解析」而不是「内网」。
+
+    老行为是放行（「解析不出来连也连不上」），但判定与连接各解析一次：攻击者控制的域名只要
+    让守卫这一次解析失败、再让连接那一次解析到 169.254.169.254，守卫就白做了。文案也要分开，
+    否则运维会去查私网配置这个错误的方向。
+    """
+
     def _unresolvable(host, port):  # noqa: ANN001, ARG001
         raise socket.gaierror(-2, "Name or service not known")
 
     monkeypatch.setattr(socket, "getaddrinfo", _unresolvable)
-    # 不抛：解析失败交给后面的连接错误，而不是在这里报「内网」
-    await model_service.reject_private_target("https://provider.invalid/v1")
+
+    with pytest.raises(model_service.ProviderFetchError) as excinfo:
+        await model_service.reject_private_target("https://provider.invalid/v1")
+
+    message = str(excinfo.value)
+    assert "无法解析" in message
+    assert "内网" not in message
 
 
 # ---------------------------------------------------------------------
@@ -152,6 +165,28 @@ async def test_plaintext_key_warning_skips_https_and_keyless_providers(monkeypat
         )
 
     assert not caplog.records
+
+
+async def test_plaintext_key_warning_does_not_raise_when_resolution_fails(monkeypatch, caplog):
+    """解析失败时告警路径直接跳过，不能抛。
+
+    这里只产出一条日志：判断不了「是不是公网」不等于提供商不能用。真正的拒绝在
+    `reject_private_target` 那条路径上，让告警也拦一次等于把「建提供商」误伤成不可用。
+    """
+
+    def _unresolvable(host, port):  # noqa: ANN001, ARG001
+        raise socket.gaierror(-2, "Name or service not known")
+
+    monkeypatch.setattr(socket, "getaddrinfo", _unresolvable)
+
+    with caplog.at_level("WARNING", logger="app.services.model_service.outbound_guard"):
+        await _warn_plaintext_key_over_public_http(
+            "http://unknown.example.com/v1",
+            provider_name="解析不出来",
+            has_api_key=True,
+        )
+
+    assert not [record for record in caplog.records if "明文 http" in record.getMessage()]
 
 
 # ---------------------------------------------------------------------
