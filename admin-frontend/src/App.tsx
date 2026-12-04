@@ -26,7 +26,7 @@
  * 请求必然再吃一次 401；唯一出路是重新认证，界面却不提供。
  */
 
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { BrowserRouter, Navigate, Outlet, Route, Routes, useLocation } from 'react-router';
 import { Loader2, ShieldX } from 'lucide-react';
 
@@ -39,7 +39,12 @@ import { ProvidersPanel } from './components/admin/ProvidersPanel';
 import { UsersPanel } from './components/admin/UsersPanel';
 import { NotFoundPanel } from './components/admin/NotFoundPanel';
 import { QueryProvider } from './lib/query';
-import { queryClient, setUnauthorizedHandler } from './lib/query-client';
+import {
+  clearQueriesForIdentityChange,
+  createUnauthorizedHandler,
+  queryClient,
+  setUnauthorizedHandler,
+} from './lib/query-client';
 import { Toaster } from './components/Toaster';
 import {
   canAccessAdmin,
@@ -74,6 +79,29 @@ export function App() {
   const [probeFailed, setProbeFailed] = useState(false);
 
   /**
+   * 上一次确认的身份（邮箱）。
+   *
+   * query cache 是模块级单例，同一个页面里换账号不会重建它；「现在是谁」只有
+   * `/api/auth/me` 知道，所以在这里记住上一次的答案，用它的变化当「主体变了」的判据。
+   */
+  const identityRef = useRef<string | null>(null);
+
+  /**
+   * 设置当前身份；**主体变化**时先清空 query cache。
+   *
+   * 不清的后果很具体：`['admin','users']` / `['admin','providers']` 在 15s staleTime
+   * 内仍然命中，于是同机换账号后，面板会先渲染上一个账号的邮箱列表与密钥指纹——用户
+   * 以为自己看到的是自己的数据。清理点必须覆盖**所有**主体变化路径，不能只放在登出里：
+   * 401 掉线、探测到另一个账号、掉线后重新登录都不经过 `handleLogout`。
+   */
+  const applyIdentity = useCallback((next: AuthUser | null) => {
+    const email = next?.email ?? null;
+    clearQueriesForIdentityChange(queryClient, identityRef.current, email);
+    identityRef.current = email;
+    setUser(next);
+  }, []);
+
+  /**
    * 探测一次登录态（启动、用户点「重试」共用）。
    *
    * 语义：`/api/auth/me` 明确回 401 才算「真的未登录」；网络问题记成 `probeFailed`——
@@ -85,11 +113,11 @@ export function App() {
       setProbeFailed(false);
       setError(null);
       if (!current) {
-        setUser(null);
+        applyIdentity(null);
         setStatus('anonymous');
         return;
       }
-      setUser(current);
+      applyIdentity(current);
       setStatus('authenticated');
     } catch (err) {
       console.error('探测登录态失败:', err);
@@ -97,7 +125,7 @@ export function App() {
       setProbeFailed(true);
       setStatus('anonymous');
     }
-  }, []);
+  }, [applyIdentity]);
 
   // 与整个应用同生命周期，不做「忽略迟到结果」的世代守卫：
   // 迟到的 Promise 解析时组件早已随应用销毁。
@@ -113,9 +141,14 @@ export function App() {
     复用 `probeSession` 而不是直接 `setStatus('anonymous')`：探测会拿同一个 cookie 再问
     一次 `/me`，确认真的是凭据失效才把人踢走——代理偶发回一个 401 时不会白白登出。
     `/me` 回 401 后状态变 anonymous，`RequireAdmin` 则带着当前路径跳 `/login`。
+
+    **清缓存必须排在探测之前**（`createUnauthorizedHandler` 里就是那个顺序）：掉线后
+    用户会马上用另一个账号登录，而 15s staleTime 内上一个账号的
+    `['admin','users']` / `['admin','providers']` 仍然命中，面板会先渲染别人的邮箱列表
+    与密钥指纹。
   */
   useEffect(() => {
-    setUnauthorizedHandler(() => void probeSession());
+    setUnauthorizedHandler(createUnauthorizedHandler(queryClient, () => void probeSession()));
     return () => setUnauthorizedHandler(null);
   }, [probeSession]);
 
@@ -142,13 +175,15 @@ export function App() {
           return false;
         }
 
-        setUser(attempt.user);
+        // 走 applyIdentity 而不是裸 setUser：登录成功同样是「主体变化」，上一个账号
+        // 的缓存（用户列表、提供商密钥指纹）不能带进新会话
+        applyIdentity(attempt.user);
         setProbeFailed(false);
         setStatus('authenticated');
         return true;
       });
     },
-    [],
+    [applyIdentity],
   );
 
   const handleLogout = useCallback(async () => {
@@ -163,16 +198,18 @@ export function App() {
       notice = '登出未确认：服务端会话可能仍有效，请关闭浏览器后重试';
     }
     // 清缓存：queryClient 是模块级单例，不清的话换账号登录后会在 staleTime 内
-    // 先看到上一个账号拉到的用户列表 / 提供商密钥指纹（共用电脑时会串号）
+    // 先看到上一个账号拉到的用户列表 / 提供商密钥指纹（共用电脑时会串号）。
+    // 走 applyIdentity 之后这一步严格来说是多余的（邮箱变了会清），但登出是「主体
+    // 归零」，不应该依赖「上一个身份是什么」——明确清一次，代价是零。
     queryClient.clear();
-    setUser(null);
+    applyIdentity(null);
     setProbeFailed(false);
     setError(null);
     // 服务端没确认登出时必须让用户看见（cookie 还在，刷新就会恢复登录）
     setLoggingOut(false);
     setStatus('anonymous');
     if (notice) setError(notice);
-  }, []);
+  }, [applyIdentity]);
 
   return (
     <ThemeProvider>
