@@ -1,7 +1,7 @@
 """沙箱的两个客户端契约：心跳与状态。
 
-请求里只有 session_id 没有 lease_id：租约由服务端按 (登录态 user_id, session_id) 解析，
-客户端拿不到可伪造的句柄，谎报别人的 session_id 也查不到机器，因为查询一律带 user_id。
+请求里只有 session_id 没有 lease_id：租约由服务端按登录态 user_id 解析，客户端拿不到可伪造的句柄。
+同一用户的会话共用一台机器，`session_id` 只校验形状并在响应里回显，不参与查询（见 `app/api/sandbox.py`）。
 """
 
 from __future__ import annotations

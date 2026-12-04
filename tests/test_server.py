@@ -214,3 +214,90 @@ def test_public_path_list_does_not_contain_ghost_endpoints():
 
     ghosts = sorted(path for path in server._PUBLIC_PATHS if path not in spec["paths"])
     assert not ghosts, f"公开端点清单里有不存在的路径：{ghosts}"
+
+
+# ---------------------------------------------------------------------
+# 装配：中间件顺序与认证闸门
+# ---------------------------------------------------------------------
+
+
+def test_middleware_order_keeps_the_three_wiring_promises():
+    """顺序本身就是实现：`add_middleware` 后注册的更外层，列表顺序即「由外到内」。
+
+    这套顺序承载三条承诺，任何一条错序都不会让行为用例变红：
+
+    - `CORSMiddleware` 在 `OriginGuardMiddleware` 之外：否则跨站 403 没有 CORS 头，
+      浏览器读不到 `Retry-After` 与正文，前端只能显示「网络错误」。
+    - `OriginGuardMiddleware` 在 `MaxBodySizeMiddleware` 之外：否则 413 先于 CSRF 判定，
+      跨站请求在读/拒超大 body 之前就被当成合法请求处理。
+    - `RequestContextMiddleware` 与 `SecurityHeadersMiddleware` 在最外两层：否则 413/403
+      这两类由中间件自己产生的响应既没有 `X-Request-ID`，也没有安全头。
+    """
+    from fastapi.middleware.cors import CORSMiddleware
+
+    from app.middleware import MaxBodySizeMiddleware, OriginGuardMiddleware, SecurityHeadersMiddleware
+    from app.observability import HttpMetricsMiddleware, RequestContextMiddleware
+
+    order = [entry.cls for entry in server.create_app().user_middleware]
+
+    assert order == [
+        SecurityHeadersMiddleware,  # 最外层：连 CORS 短路产生的响应也带安全头
+        RequestContextMiddleware,  # 次外层：413/403 也带 X-Request-ID
+        CORSMiddleware,  # 在守卫之外：403 也带 CORS 头
+        HttpMetricsMiddleware,  # 在 CORS 之内：预检不打进请求率分母
+        OriginGuardMiddleware,  # 在请求体上限之外：先判 CSRF 再读 body
+        MaxBodySizeMiddleware,  # 最内层
+    ]
+
+
+#: 每个 router 各挑一条，覆盖三种依赖声明方式：router 级 `dependencies`（admin）、
+#: 装饰器上的 `dependencies`（chat）、handler 参数里的 `Depends`（sandbox）。
+_AUTH_GATED_REQUESTS = [
+    ("GET", "/api/admin/providers", None),
+    ("GET", "/api/admin/users", None),
+    ("POST", "/api/chat", {}),
+    ("GET", "/api/sandbox/status?session_id=sess_probe", None),
+]
+
+
+async def test_every_router_requires_login_anonymously():
+    """认证闸门只有 sync 一条 HTTP 层回归锁时，删掉 `dependencies=[Depends(current_admin)]`
+    或另建一个不带依赖的 router 都会让 CI 全绿，而普通用户能封号、改密钥。
+
+    匿名请求必须 401（而不是 403/422）：依赖在请求体与查询参数校验之前解析。
+    """
+    import httpx
+
+    transport = httpx.ASGITransport(app=server.app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        for method, path, body in _AUTH_GATED_REQUESTS:
+            response = await client.request(method, path, json=body)
+            assert response.status_code == 401, f"{method} {path} 匿名访问返回 {response.status_code}"
+
+
+def _iter_effective_routes(routes):
+    """展开惰性 include：`router.routes` 里是 `_IncludedRouter` 而不是扁平路由（FastAPI 0.142 起）。"""
+    for route in routes:
+        effective_candidates = getattr(route, "effective_candidates", None)
+        if callable(effective_candidates):
+            yield from _iter_effective_routes(effective_candidates())
+        else:
+            yield route
+
+
+def test_login_route_carries_the_ip_rate_limit_and_logout_does_not():
+    """`_limit_login_only` 是「先 `include_router` 再补依赖」的反面：它靠后置 append 再重建路由。
+
+    顺序一挪（先 include 再 append，或换了路由对象）登录就**没有 IP 限流**，而这不会让任何用例变红。
+    登出刻意不加：它被限流会让用户连登出都做不了，也不是暴力破解的目标。
+    """
+    from app.api.rate_limit import enforce_auth_rate_limit
+
+    dependant_calls = {
+        route.path: [dependency.call for dependency in route.dependant.dependencies]
+        for route in _iter_effective_routes(server.app.routes)
+        if getattr(route, "path", None) in {"/api/auth/login", "/api/auth/logout"}
+    }
+
+    assert enforce_auth_rate_limit in dependant_calls["/api/auth/login"]
+    assert enforce_auth_rate_limit not in dependant_calls["/api/auth/logout"]

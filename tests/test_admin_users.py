@@ -225,8 +225,11 @@ async def test_demoting_the_last_superadmin_is_refused_by_the_atomic_guard(_stub
     assert "最后一个" in exc.value.detail
     assert session.rollbacks == 1
     assert session.commits == 0
-    # 没有真的改角色、也没有踢会话
+    # 没有真的改角色、也没有踢会话：守卫拒绝时对象状态必须原样（回滚之外还有一层保障）
     assert target.role == "superadmin"
+    assert target.is_superuser is True
+    assert session.refreshed == []
+    assert len(session.executed) == 1
     assert _stubs["tokens"] == []
 
 
@@ -243,6 +246,15 @@ async def test_demoting_a_superadmin_sends_one_atomic_update(_stubs):
     assert "UPDATE" in sql.upper()
     # 计数与写入在同一条语句里：子查询要出现在 UPDATE 的 WHERE 中
     assert "count(" in sql.lower(), sql
+
+    # 谓词语义逐项锁死：写错方向（`> 1` → `> 0`）或换成别的列都不会被上面两条断言发现。
+    where = str(session.executed[0].whereclause.compile(compile_kwargs={"literal_binds": True}))
+    subquery = where[where.index("(SELECT") : where.rindex(")") + 1]
+    assert "count(" in subquery.lower(), where
+    # 计的是 role 而不是 is_superuser：后者是「admin 及以上」的镜像，拿它计数会把 admin 也算进来
+    assert "role = 'superadmin'" in subquery, where
+    # 阈值必须是 > 1：降到 > 0 会让最后一个超管也能被降级，后台从此无人可管
+    assert where.rstrip().endswith("> 1"), where
     assert session.commits == 1
     assert target.id in _stubs["tokens"], "权限变更必须立刻失效旧会话"
 
