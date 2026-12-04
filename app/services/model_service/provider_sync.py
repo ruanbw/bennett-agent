@@ -37,6 +37,7 @@ from app.services.model_service.upstream import (
     next_page_offset,
     parse_upstream_models,
 )
+from app.services.model_target import build_auth_headers as _build_auth_headers
 
 logger = logging.getLogger(__name__)
 
@@ -159,19 +160,12 @@ def _log_provider_write(
 
 
 def build_auth_headers(provider: ModelProvider) -> dict[str, str]:
-    """组装出站请求头：固定头在前，API Key 按库里的 `auth_style` 放进对应位置。"""
-    headers = {str(key): str(value) for key, value in (provider.extra_headers or {}).items()}
-    if provider.api_key and provider.auth_style != "none":
-        if provider.auth_style == "x-api-key":
-            headers["x-api-key"] = provider.api_key
-        elif provider.auth_style == "x-goog-api-key":
-            headers["x-goog-api-key"] = provider.api_key
-        elif provider.auth_style == "api-key":
-            # Azure OpenAI：不收 `Authorization: Bearer`，头名就是 `api-key`
-            headers["api-key"] = provider.api_key
-        else:
-            headers["Authorization"] = f"Bearer {provider.api_key}"
-    return headers
+    """组装出站请求头：固定头在前，API Key 按库里的 `auth_style` 放进对应位置。
+
+    纯逻辑在 `model_target.build_auth_headers`（对话链路 `agent_factory` 用同一份），这里只负责
+    把 ORM 行拆成参数：两边各写一遍就会出现「同步能过、对话 401」。
+    """
+    return _build_auth_headers(provider.api_key, provider.auth_style, provider.extra_headers or {})
 
 
 async def list_providers() -> list[ModelProvider]:

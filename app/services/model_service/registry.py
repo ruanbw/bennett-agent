@@ -41,6 +41,12 @@ async def _build_target(model: ProviderModel, provider: ModelProvider) -> ModelT
         context_window=model.context_window,
         max_output_tokens=model.max_output_tokens,
         reasoning=model.reasoning,
+        # 鉴权细节必须跟着目标走：不拷进 ModelTarget，对话链路就只会发 `Authorization: Bearer`，
+        # Azure/Anthropic/Gemini 配好也是 401。
+        auth_style=provider.auth_style or "bearer",
+        # 元组而不是 dict：`ModelTarget` 进 `lru_cache` 的键，必须可哈希；str() 兜住历史行里
+        # 手改过的非字符串值（JSONB 里的 list 不可哈希，会让装配直接 TypeError）。
+        extra_headers=tuple(sorted((str(key), str(value)) for key, value in (provider.extra_headers or {}).items())),
     )
 
 

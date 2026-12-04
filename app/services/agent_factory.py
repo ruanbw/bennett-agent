@@ -28,7 +28,7 @@ from app.runtime.permissions import AgentRunDeps
 from app.services.fallback_config import configured_fallback_name
 from app.services.fallback_tracker import record_fallback
 from app.services.http_client import DEFAULT_LIMITS
-from app.services.model_target import ModelTarget
+from app.services.model_target import ModelTarget, build_auth_headers
 from app.services.upstream_errors import describe_fallback_reason, is_fallback_eligible
 
 logger = logging.getLogger(__name__)
@@ -178,15 +178,29 @@ def build_provider(target: ModelTarget | None = None) -> LiteLLMProvider:
     """
     base_url = target.base_url if target is not None else settings.litellm_api_base
     api_key = target.api_key if target is not None else settings.litellm_api_key
+    auth_style = target.auth_style if target is not None else "bearer"
+    extra_headers = target.extra_headers if target is not None else ()
+
+    # 认证头与同步链路共用同一份逻辑（`model_target.build_auth_headers`）：Azure 的 `api-key`、
+    # Anthropic 的 `x-api-key`、Gemini 的 `x-goog-api-key` 都不认 `Authorization: Bearer`，
+    # 只传 api_key 给 SDK 时它们配好了也是 401。
+    default_headers = build_auth_headers(api_key, auth_style, extra_headers)
+    # bearer 交给 SDK 自己放（它按 `api_key` 生成 `Authorization`）：这里再塞一份只是多一个
+    # 可能不一致的来源；`build_auth_headers` 已用 key 覆盖过同名固定头，丢掉无损。
+    if auth_style == "bearer" and api_key:
+        default_headers.pop("Authorization", None)
+    # `none` = 这个网关不收凭据：不把 key 交给 SDK，否则它会照样发 `Authorization: Bearer`。
+    sdk_api_key = api_key if auth_style != "none" else None
 
     # AsyncOpenAI 会自建 httpx 客户端并继承代理环境；坏的 no_proxy 会让它在构造阶段
     # 就抛 InvalidURL（见 app/config/proxy_env.py），所以必须先清理。
     sanitize_no_proxy_env()
     client = AsyncOpenAI(
         base_url=base_url,
-        api_key=api_key or "sk-no-key",
+        api_key=sdk_api_key or "sk-no-key",
         max_retries=0,
         http_client=_build_upstream_http_client(),
+        default_headers=default_headers or None,
     )
     return LiteLLMProvider(openai_client=client)
 
