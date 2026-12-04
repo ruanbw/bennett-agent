@@ -185,6 +185,12 @@ class ChatRequest(BaseModel):
         default_factory=dict,
         description="待审批工具调用的决定（tool_call_id → 是否批准）；缺失的一律按拒绝处理",
     )
+    #: 上一轮 `approval_required` 事件带回的审批回执。**非空 `approvals` 必须同时带上它**：
+    #: 服务端据此确认这些 `tool_call_id` 确实是它发出去的（见 `app/services/approval_token.py`）。
+    approval_token: str | None = Field(
+        default=None,
+        description="审批回执：原样带回上一轮 approval_required 事件里的 value",
+    )
 
     _strip_model = field_validator("model", mode="before")(_strip_optional_model)
 

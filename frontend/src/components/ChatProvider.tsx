@@ -434,6 +434,8 @@ export function ChatProvider({
         model: currentModel,
         reasoningEffort: currentReasoningEffort,
         permissions: selection.permissions,
+        // 服务端凭它确认这些 tool_call_id 确实是它发出去的；老状态里没有就是 null
+        approvalToken: activeApproval.token ?? null,
       });
       if (ok) setNotice(null);
       return ok;

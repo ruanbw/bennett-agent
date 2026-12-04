@@ -546,6 +546,8 @@ export function applyEvent(sessionId: string, event: ChatEvent): boolean {
       // 它们跑过了（`ToolCallRecord.status` 只有 running/complete 两态，没有
       // 「待批」）。审批卡片是独立的一段 UI，数据也独立存。
       run.approval = {
+        // 续跑要带回服务端签发的回执：丢了它就只能重来一轮（服务端失败关闭）
+        token: typeof event.approval_token === 'string' && event.approval_token ? event.approval_token : null,
         toolCalls: (event.tool_calls ?? []).map((call) => ({
           toolCallId: call.tool_call_id,
           toolName: call.tool_name,

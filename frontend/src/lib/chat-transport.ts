@@ -107,6 +107,8 @@ export interface StreamChatParams {
    * 缺失的决定由服务端按**拒绝**处理——所以这里只发用户真的点过的那些。
    */
   approvals?: Record<string, boolean> | null;
+  /** 审批回执：原样带回 `approval_required` 事件里的 `approval_token`。 */
+  approvalToken?: string | null;
   signal: AbortSignal;
 }
 
@@ -287,6 +289,7 @@ export async function* streamChat({
   contextAnchor = null,
   permissions = null,
   approvals = null,
+  approvalToken = null,
   signal,
 }: StreamChatParams): AsyncGenerator<ChatEvent> {
   // 走 apiFetch：带上 cookie，并在会话过期（401）时通知全局退回登录页。
@@ -317,6 +320,8 @@ export async function* streamChat({
       // 审批续跑：只有真的带着决定时才出现这个字段。空对象也要省掉——
       // 服务端会把它当成「有审批决定」，进而去找对应的工具调用。
       ...(approvals && Object.keys(approvals).length > 0 ? { approvals } : {}),
+      // 只有带审批决定时才需要回执：普通请求带上它没有意义
+      ...(approvals && Object.keys(approvals).length > 0 && approvalToken ? { approval_token: approvalToken } : {}),
     }),
     signal,
     timeoutMs: PRE_HEADER_TIMEOUT_MS,

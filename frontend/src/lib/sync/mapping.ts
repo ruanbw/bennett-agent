@@ -239,7 +239,9 @@ function sanitizeApproval(value: unknown): ApprovalState | undefined {
       ...(permissionLabels.length > 0 ? { permissionLabels } : {}),
     });
   }
-  return { toolCalls };
+  // 回执只对「还在等决定」的那一轮有效，同步/落库没有意义（服务端按 user + id 集合验签，
+  // 过期的回执会被拒绝），所以这里恒为 null：跨设备拿到一张审批卡也只能在原设备继续。
+  return { toolCalls, token: null };
 }
 
 function sanitizeFallback(value: unknown): FallbackState | undefined {

@@ -505,6 +505,7 @@ describe('sanitizeMessagePayload：approval（M4 跨设备）', () => {
     const payload = sanitizeMessagePayload({ approval: { toolCalls: [call()] } });
 
     expect(payload.approval).toEqual({
+      token: null,
       toolCalls: [
         {
           toolCallId: 'call_1',
@@ -525,7 +526,9 @@ describe('sanitizeMessagePayload：approval（M4 跨设备）', () => {
     // 经过一次 JSON 往返（真实同步就是这样过了一遍网络）
     const pulled = sanitizeMessagePayload(JSON.parse(JSON.stringify(pushed)));
 
-    expect(pulled.approval).toEqual(original.approval);
+    // sanitize 会额外补上 `token: null`（回执不跨设备），其余字段必须逐字保留
+    expect(pulled.approval).toMatchObject(original.approval);
+    expect(pulled.approval?.token).toBeNull();
   });
 
   it('权限字段随审批记录跨设备同步：否则另一台设备点「本次会话允许」没有键可写', () => {
@@ -538,6 +541,7 @@ describe('sanitizeMessagePayload：approval（M4 跨设备）', () => {
     const pulled = sanitizeMessagePayload(JSON.parse(JSON.stringify(pushed)));
 
     expect(pulled.approval).toEqual({
+      token: null,
       toolCalls: [
         {
           toolCallId: 'call_1',
@@ -602,6 +606,7 @@ describe('sanitizeMessagePayload：approval（M4 跨设备）', () => {
     });
 
     expect(payload.approval).toEqual({
+      token: null,
       toolCalls: [{ toolCallId: 'c1', toolName: 'shell', argsText: '{"cmd":"ls"}', description: '', riskLevel: '' }],
     });
   });
@@ -684,6 +689,7 @@ describe('approval: null 是跨设备的清除信号', () => {
     });
 
     expect(fromMessageRow(remote, local).approval).toEqual({
+      token: null,
       toolCalls: [dangerousApprovalCall],
     });
   });

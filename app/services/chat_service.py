@@ -36,6 +36,7 @@ from app.services.approval_flow import (
     build_approval_event,
     build_resume_results_for,
 )
+from app.services.approval_token import verify_approvals
 from app.services.chat_history import InvalidChatHistory, convert_chat_history
 from app.services.context_compaction import (
     SUMMARY_TIMEOUT_SECONDS,
@@ -348,6 +349,7 @@ async def stream_chat_events(
     session_id: str | None = None,
     approvals: dict[str, bool] | None = None,
     permissions: list[str] | None = None,
+    approval_token: str | None = None,
 ) -> AsyncGenerator[ChatEvent, None]:
     """产出本轮对话的聊天事件流，必以 `Done` 或 `StreamError` 收尾。
 
@@ -471,6 +473,19 @@ async def stream_chat_events(
         yield StreamError(message=f"请求处理失败，请重试（错误编号 {error_id}）", retryable=True)
         return
 
+    # 续跑必须带回服务端签发的审批回执：否则客户端自己拼一条含工具调用的历史 +
+    # `approvals{id:true}` 就能让闸门放行，「每次选择询问」形同虚设（闸门只看
+    # `ctx.tool_call_approved is True`，无法分辨那是用户点出来的还是编出来的）。
+    # `user_id` 为 None 只可能是测试或非 HTTP 调用方，那时不做校验。
+    if resuming and user_id is not None and not verify_approvals(user_id, (approvals or {}).keys(), approval_token):
+        logger.warning("审批回执缺失或不匹配，拒绝续跑 (model=%s, ids=%d)", model_name, len(approvals or {}))
+        _record_rejected_stream("approval_unverified")
+        yield StreamError(
+            message="审批信息已失效，请重新发起这一轮对话",
+            retryable=True,
+        )
+        return
+
     # 续跑结果必须在历史转换之后算：要用重建出的 pydantic-ai 消息判断哪些调用还没有结果。
     resume_results = build_resume_results_for(approvals or {}, history) if resuming else None
 
@@ -585,6 +600,8 @@ async def stream_chat_events(
                         yield build_approval_event(
                             pending,
                             granted_permissions=run_deps.permissions,
+                            # 回执按用户签，换个人拿同一组 id 也验不过
+                            user_id=user_id,
                         )
                         break
 

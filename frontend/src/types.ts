@@ -204,6 +204,8 @@ export interface ApprovalToolCall {
 export interface ApprovalRequiredEvent {
   type: 'approval_required';
   tool_calls: ApprovalToolCall[];
+  /** 审批回执（服务端 HMAC）。续跑时必须原样带回，见 `ApprovalState.token`。 */
+  approval_token?: string;
 }
 
 export interface FallbackEvent {
@@ -444,6 +446,15 @@ export interface ApprovedToolCallRecord {
 
 export interface ApprovalState {
   toolCalls: ApprovedToolCallRecord[];
+  /**
+   * 服务端签发的审批回执，续跑时必须原样带回。
+   *
+   * 服务端凭它确认「这些 tool_call_id 是我发出去的」：没有它，自己拼一条含工具调用的
+   * 历史 + `approvals{id:true}` 就能让闸门放行，「每次询问」形同虚设。
+   * 老服务端不发、以及本字段引入之前落库的记录都缺它 → 视为 null，此时续跑会被服务端
+   * 拒绝（失败关闭，不是放行）。
+   */
+  token?: string | null;
 }
 
 /**

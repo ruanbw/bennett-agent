@@ -6,6 +6,7 @@
 """
 
 import logging
+import uuid
 from collections.abc import Sequence
 from typing import Any
 
@@ -22,6 +23,7 @@ from app.runtime.approval import DENIED_RESULT, all_deferred_ids
 from app.runtime.catalog import ToolCatalog, get_catalog
 from app.runtime.permissions import missing_permissions, permission_label
 from app.schemas.events import ApprovalRequiredEvent, ApprovalToolCall
+from app.services.approval_token import sign_approvals
 from app.services.event_translation import _serialize_tool_args
 
 logger = logging.getLogger(__name__)
@@ -57,6 +59,7 @@ def build_approval_event(
     *,
     catalog: ToolCatalog | None = None,
     granted_permissions: Sequence[str] | frozenset[str] | None = None,
+    user_id: uuid.UUID | None = None,
 ) -> ApprovalRequiredEvent:
     """把待审批请求翻译成前端事件，补上工具说明、风险等级与**尚未授予**的权限。
 
@@ -91,7 +94,10 @@ def build_approval_event(
                 permission_labels=[label_by_key.get(key, permission_label(key)) for key in permission_keys],
             )
         )
-    return ApprovalRequiredEvent(tool_calls=calls)
+    # 回执覆盖「本次待批的 id 集合」：续跑时客户端只能原样带回，伪造 id 算不出这个值。
+    # `user_id` 缺省（老调用点/测试）时给空串——那种事件用不了续跑，不会放开任何东西。
+    token = sign_approvals(user_id, [call.tool_call_id for call in calls]) if user_id is not None else ""
+    return ApprovalRequiredEvent(tool_calls=calls, approval_token=token)
 
 
 def _describe_tool(tool_name: str, catalog: ToolCatalog) -> tuple[str, str]:

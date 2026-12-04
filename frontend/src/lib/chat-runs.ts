@@ -167,6 +167,8 @@ export interface StartChatRunParams {
    * 并且把决定发回服务端。其余情况为 undefined。
    */
   approvals?: Record<string, boolean> | null;
+  /** 审批回执：服务端签发的 HMAC，续跑时必须原样带回（见 `types.ApprovalState.token`）。 */
+  approvalToken?: string | null;
   /**
    * 续跑时要回放的待审批调用（**从内存/库里取好的快照**）。
    *
@@ -256,6 +258,7 @@ export function startChatRun(params: StartChatRunParams): RunState | null {
     params.approvals ?? null,
     params.resumeToolCalls ?? null,
     params.permissions ?? null,
+    params.approvalToken ?? null,
   );
   return run;
 }
@@ -265,6 +268,7 @@ async function executeRun(
   approvals: Record<string, boolean> | null,
   resumeToolCalls: ContextToolCall[] | null,
   permissions: string[] | null,
+  approvalToken: string | null,
 ): Promise<void> {
   const { sessionId, assistantMsgId, model, reasoningEffort, controller } = run;
 
@@ -321,6 +325,7 @@ async function executeRun(
       // 本轮授权集合：审批闸门据此跳过已授权的工具、拦下未授权的调用。
       permissions,
       approvals: resuming ? approvals : null,
+      approvalToken: resuming ? approvalToken : null,
       signal: controller.signal,
     })) {
       if (applyEvent(sessionId, event)) flushPartial();
@@ -429,6 +434,7 @@ export async function resumeApprovalRun({
   model,
   reasoningEffort,
   permissions,
+  approvalToken,
 }: {
   sessionId: string;
   assistantMsgId: string;
@@ -440,6 +446,8 @@ export async function resumeApprovalRun({
   reasoningEffort: string | null;
   /** 续跑时的授权集合；「本次会话允许」写入后要立刻带上，否则下一轮还会被拦。 */
   permissions?: string[] | null;
+  /** 服务端签发的审批回执；缺了它服务端会拒绝续跑（失败关闭）。 */
+  approvalToken?: string | null;
 }): Promise<boolean> {
   if (Object.keys(decisions).length === 0) return false;
 
@@ -451,6 +459,7 @@ export async function resumeApprovalRun({
     approvals: decisions,
     resumeToolCalls: toolCalls,
     permissions,
+    approvalToken,
   });
   if (!started) return false;
 
