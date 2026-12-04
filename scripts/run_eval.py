@@ -6,7 +6,8 @@
     uv run python scripts/run_eval.py --model openai/gpt-4o-mini --effort low
     uv run python scripts/run_eval.py --baseline none # 第一次跑，不比较
 
-退出码：0 全部通过；1 有失败；2 配置/用例文件有问题（不是模型的问题）。
+退出码：0 全部通过；1 有失败；2 配置/用例文件有问题（不是模型的问题），
+或**一条用例都没被判定**（全部 SKIP，例如缺 TAVILY_API_KEY）。
 
 **这个脚本会真的调用上游模型并产生费用**，所以它不在 CI 里跑，只作为人工回归工具。
 """
@@ -48,6 +49,23 @@ EXIT_USAGE = 2
 
 DEFAULT_CASES = REPO_ROOT / "evals" / "cases.yaml"
 DEFAULT_RUNS_DIR = REPO_ROOT / "evals" / "runs"
+
+
+def exit_code_for(totals: Totals) -> int:
+    """把汇总结果映射成退出码。
+
+    为什么 `judged == 0` 不能算通过：`--only` 选中的用例可能**全部 SKIP**（例如没配
+    TAVILY_API_KEY，用例声明了 `requires: tavily` 就被跳过）。这种跑法一条断言都没执行过，
+    打印出来的却是「通过 0/0」；此前这里返回 EXIT_OK，外部预发脚本会把「什么都没验证」
+    读成「回归通过」，等于把回归门禁悄悄关掉。
+
+    复用 EXIT_USAGE（而不是新造一个码）：全部跳过只可能来自运行环境缺依赖，属于
+    「配置有问题、不是模型的问题」，与 2 号退出码的既有语义一致，调用方已有的
+    「2 = 先修配置再重跑」判断可以直接生效。
+    """
+    if totals.judged == 0:
+        return EXIT_USAGE
+    return EXIT_FAILED if totals.failed else EXIT_OK
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -290,7 +308,15 @@ def main() -> int:
                     print(f"  - {item}", file=sys.stderr)
             print_diff(baseline_path, baseline, diff_reports(baseline, report))
 
-    return EXIT_FAILED if totals.failed else EXIT_OK
+    exit_code = exit_code_for(totals)
+    if totals.judged == 0:
+        # 只在 stderr 上说话：stdout 已经打印了「通过 0/0」，不解释一句会被当成空跑成功。
+        print(
+            f"错误：没有任何用例被判定（{totals.skipped} 条全部跳过），不能视为通过。"
+            "请按上面的跳过原因补齐依赖（例如 TAVILY_API_KEY）后重跑。",
+            file=sys.stderr,
+        )
+    return exit_code
 
 
 if __name__ == "__main__":
