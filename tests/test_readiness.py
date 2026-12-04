@@ -21,6 +21,9 @@ from fastapi.testclient import TestClient
 from app.api import ops
 from app.config import settings
 
+#: 真实实现，在夹具替换之前捕获（模块导入早于夹具执行）。要断言真实分支的用例用它换回来。
+_REAL_PROVIDER_KEYS_HEALTH = ops._provider_keys_health
+
 
 @pytest.fixture
 def ready_client():
@@ -138,6 +141,51 @@ def test_unavailable_dependency_still_fails_when_required(ready_client, monkeypa
 
     assert response.status_code == 503
     assert response.json()["status"] == "not_ready"
+
+
+def test_undecryptable_provider_keys_are_reported_as_a_count_only(ready_client, monkeypatch):
+    """`/health/ready` 免登录：回显提供商 UUID 列表等于给匿名访客一份可枚举的主键清单。
+
+    数量足够定位问题（配合启动日志里运维可见的逐条点名），状态码语义不变：这一项不在
+    `required` 里，所以只降级成 `degraded`（200），不摘流。
+    """
+    broken = [
+        "3f1a9c62-8d4b-4c1e-9f77-1a2b3c4d5e6f",
+        "7e2b8d51-4a6c-4f39-8b10-9c8d7e6f5a4b",
+        "c4d5e6f7-a8b9-4c0d-9e1f-2a3b4c5d6e7f",
+    ]
+
+    async def _broken_keys() -> list[str]:
+        return list(broken)
+
+    # autouse 夹具把 `_provider_keys_health` 换成了「总是 ok」，这里换回真实实现再打桩审计函数
+    monkeypatch.setattr(ops, "_provider_keys_health", _REAL_PROVIDER_KEYS_HEALTH)
+    monkeypatch.setattr(ops, "audit_provider_key_decryption", _broken_keys)
+
+    response = ready_client.get("/health/ready")
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["provider_keys"] == {
+        "status": "degraded",
+        "reason": "undecryptable",
+        "providers_undecryptable": len(broken),
+    }
+    assert body["status"] == "degraded"
+    for provider_id in broken:
+        assert provider_id not in response.text, "提供商主键不能出现在免登录响应里"
+
+
+def test_healthy_provider_keys_report_plain_ok(ready_client, monkeypatch):
+    """对照组：没有解不开的 key 时保持 `{"status": "ok"}`，别顺手加个 `providers_undecryptable: 0`。"""
+
+    async def _all_fine() -> list[str]:
+        return []
+
+    monkeypatch.setattr(ops, "_provider_keys_health", _REAL_PROVIDER_KEYS_HEALTH)
+    monkeypatch.setattr(ops, "audit_provider_key_decryption", _all_fine)
+
+    assert ready_client.get("/health/ready").json()["provider_keys"] == {"status": "ok"}
 
 
 def test_required_set_is_reported_back(ready_client, monkeypatch):

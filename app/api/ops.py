@@ -135,7 +135,10 @@ async def _provider_keys_health() -> dict[str, object]:
         logger.warning("readiness 检查失败：API Key 解密自检异常", exc_info=True)
         return {"status": "unknown", "reason": "error"}
     if broken:
-        return {"status": "degraded", "reason": "undecryptable", "providers": broken}
+        # 只报数量，不报主键：这个端点免登录（编排器探针不带凭据），而提供商 id 是库里的
+        # 主键——原样回显等于给匿名访客一份可枚举的内部对象清单。具体是哪几条只进启动日志
+        # （`server._warn_if_provider_keys_are_undecryptable`，只有运维看得到）。
+        return {"status": "degraded", "reason": "undecryptable", "providers_undecryptable": len(broken)}
     return {"status": "ok"}
 
 
