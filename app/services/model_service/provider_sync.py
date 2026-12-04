@@ -73,6 +73,53 @@ def _default_display_name(model_id: str) -> str:
     return model_id.rsplit("/", 1)[-1] or model_id
 
 
+#: 上游条目里代表「展示名」的字段，逐字对齐 `upstream._DISPLAY_NAME_KEYS` + `_DISPLAY_FALLBACK_KEYS`。
+#: 只有这些字段真的出现在原始条目里，才说明上游对展示名表过态（`name` 与 id 同源的形状由
+#: `upstream._extract_display_name` 过滤成 None，这里再叠加「字段是否存在」的判断）。
+UPSTREAM_DISPLAY_NAME_FIELDS: tuple[str, ...] = ("display_name", "displayName", "name")
+
+
+def _upstream_field_present(raw: dict, fields: tuple[str, ...]) -> bool:
+    """上游原始条目里是否真有这些字段之一，且值是非空字符串。
+
+    用「字段存在」而不是「解析结果非空」判断：`upstream._extract_description` 在缺字段时会
+    编一条 `{owned_by} {display_name}` 兜底文案，拿它当「上游给了描述」会把管理员手填的描述覆盖掉。
+    """
+    for field in fields:
+        value = raw.get(field)
+        if isinstance(value, str) and value.strip():
+            return True
+    return False
+
+
+def _merge_upstream_entry(row: ProviderModel, item: UpstreamModel, *, description_field: str) -> None:
+    """把一条上游条目合并进已有行：只覆盖上游**确实表态**的字段。
+
+    为什么不能无条件覆盖：多数厂商的 `/v1/models` 只返回 `id`/`owned_by`，而展示名、描述、
+    思考能力与等级是管理员在后台手填的。每次同步都无条件写一遍，等于把手工配置抹成默认值——
+    其中等级被清空最危险：`supported_reasoning_levels` 为空时 `validate_reasoning_effort`
+    因为「无法校验」而放行任意等级，用户选了模型不支持的等级就会 400。
+    窗口/输出上限本来就只在非 None 时覆盖，同一个理由。
+    """
+    # 展示名：既要有展示名字段，也要真的解析出与 id 不同的名字——Ollama / Gemini 原生的
+    # `name` 就是 id 本身（`upstream._extract_display_name` 会把它过滤成 None），
+    # 那种形状只说明「上游报了个 id」，不该顶掉管理员手填的名字。
+    if _upstream_field_present(item.raw, UPSTREAM_DISPLAY_NAME_FIELDS) and item.display_name is not None:
+        row.display_name = item.display_name[:200]
+    if _upstream_field_present(item.raw, (description_field, "description")):
+        row.description = item.description
+    if item.reasoning is not None:
+        row.reasoning = item.reasoning
+    if item.supported_reasoning_levels:
+        row.supported_reasoning_levels = list(item.supported_reasoning_levels)
+    if item.context_window is not None:
+        row.context_window = item.context_window
+    if item.max_output_tokens is not None:
+        row.max_output_tokens = item.max_output_tokens
+    # `raw` 只做展示（后台回答「上游到底报了什么」），永远以上游本次返回为准。
+    row.raw = dict(item.raw) if item.raw else None
+
+
 def _retry_backoff_seconds() -> float:
     return random.uniform(0, SYNC_RETRY_BACKOFF_SECONDS)
 
@@ -640,6 +687,8 @@ async def sync_provider_models(
     """把上游模型列表同步进库，返回 `(上游数量, 新增, 更新)`。
 
     已存在模型的 `enabled` / `is_default` 保持不变；上游不再返回的模型不删除，那可能只是一时不完整。
+    已存在模型的展示名/描述/思考能力/等级只在**上游本次确实给了**时才覆盖，否则保留管理员手填值
+    （理由见 `_merge_upstream_entry`）。
     上游重复 id 与并发同步都会撞 `uq_provider_model`：循环里跳过重复，提交处把冲突翻译成可重试提示。
 
     **新模型默认不启用**（`enable_new=False`）。同步是「把上游目录抄下来」，不是「对所有用户开放」：
@@ -686,17 +735,8 @@ async def sync_provider_models(
                 created += 1
                 continue
 
-            row.display_name = (item.display_name or _default_display_name(item.model_id))[:200]
-            row.description = item.description
-            row.reasoning = item.reasoning
-            row.supported_reasoning_levels = list(item.supported_reasoning_levels)
-            # 只在非 None 时覆盖：多数厂商 `/v1/models` 不报窗口，无条件赋值会把 NULL 写进手填值，
-            # 而 NULL 等于「不知道窗口」，上下文守卫会被永久静默关闭。
-            if item.context_window is not None:
-                row.context_window = item.context_window
-            if item.max_output_tokens is not None:
-                row.max_output_tokens = item.max_output_tokens
-            row.raw = dict(item.raw) if item.raw else None
+            # 只覆盖上游确实表态的字段：上游省略 = 管理员手填的值继续生效（见 `_merge_upstream_entry`）。
+            _merge_upstream_entry(row, item, description_field=settings.model_description_field)
             updated += 1
 
         if duplicated:

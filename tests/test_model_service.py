@@ -412,3 +412,125 @@ def test_next_page_cursor_only_for_anthropic_shape():
     assert next_page_cursor({"data": [{"id": "x"}]}) is None
     assert next_page_cursor([{"id": "x"}]) is None
     assert next_page_cursor(None) is None
+
+
+# ---------------------------------------------------------------------
+# 同步的更新分支：上游省略的字段不能覆盖管理员手填值
+# ---------------------------------------------------------------------
+
+
+def _manual_row(**overrides):  # noqa: ANN001, ANN202 - ProviderModel 替身不需要注解
+    """一条「管理员手填过」的库行（不连库：`ProviderModel` 可以在内存里构造）。"""
+    from app.db import ProviderModel
+
+    fields = {
+        "model_id": "vendor/model",
+        "display_name": "手填的名字",
+        "description": "手填的描述",
+        "reasoning": True,
+        "supported_reasoning_levels": ["low", "high"],
+        "context_window": 200000,
+        "max_output_tokens": 8192,
+    }
+    fields.update(overrides)
+    return ProviderModel(**fields)
+
+
+def _entry(raw: dict):  # noqa: ANN001, ANN202 - 上游条目
+    return parse_upstream_models({"data": [raw]}, "magpie_label")[0]
+
+
+def test_sync_update_keeps_manual_fields_when_upstream_omits_them():
+    """多数厂商 `/v1/models` 只返回 id/owned_by：无条件覆盖会把后台手填的展示名、描述、
+    思考能力与等级全部抹掉。等级被清空最危险——`validate_reasoning_effort` 会因为
+    「无法校验」而放行任意等级，用户选了模型不支持的等级直接 400。
+    """
+    from app.services.model_service.provider_sync import _merge_upstream_entry
+
+    row = _manual_row()
+    entry = _entry({"id": "vendor/model", "owned_by": "vendor"})
+
+    _merge_upstream_entry(row, entry, description_field="magpie_label")
+
+    assert row.display_name == "手填的名字"
+    assert row.description == "手填的描述"
+    assert row.reasoning is True
+    assert row.supported_reasoning_levels == ["low", "high"]
+    assert row.context_window == 200000
+    assert row.max_output_tokens == 8192
+
+
+def test_sync_update_keeps_manual_display_name_when_upstream_only_repeats_the_id():
+    """Ollama / Gemini 原生的 `name` 就是 id 本身：那不算上游给了展示名。"""
+    from app.services.model_service.provider_sync import _merge_upstream_entry
+
+    row = _manual_row(model_id="qwen3:8b", display_name="Qwen3 8B")
+
+    _merge_upstream_entry(row, _entry({"name": "qwen3:8b"}), description_field="magpie_label")
+
+    assert row.display_name == "Qwen3 8B"
+
+
+def test_sync_update_keeps_manual_description_when_upstream_has_no_description_field():
+    """`_extract_description` 缺字段时会编一条 `{owned_by} {display_name}` 兜底文案：
+    拿它当「上游给了描述」会把管理员写的描述换成一句没信息量的默认值。"""
+    from app.services.model_service.provider_sync import _merge_upstream_entry
+
+    row = _manual_row()
+
+    _merge_upstream_entry(row, _entry({"id": "vendor/model", "owned_by": "vendor"}), description_field="magpie_label")
+
+    assert row.description == "手填的描述"
+
+
+def test_sync_update_overwrites_fields_the_upstream_actually_declares():
+    """反向约束：上游确实表态时必须跟上，否则「同步」就成了空操作。"""
+    from app.services.model_service.provider_sync import _merge_upstream_entry
+
+    row = _manual_row()
+    entry = _entry(
+        {
+            "id": "vendor/model",
+            "display_name": "Vendor Model v2",
+            "description": "上游描述",
+            "reasoning": False,
+            "supported_reasoning_levels": ["minimal"],
+            "context_window": 400000,
+            "max_output_tokens": 16384,
+        }
+    )
+
+    _merge_upstream_entry(row, entry, description_field="magpie_label")
+
+    assert row.display_name == "Vendor Model v2"
+    assert row.description == "上游描述"
+    # False 也是上游的表态（区别于 None = 上游没说）
+    assert row.reasoning is False
+    assert row.supported_reasoning_levels == ["minimal"]
+    assert (row.context_window, row.max_output_tokens) == (400000, 16384)
+
+
+def test_sync_update_uses_the_configured_description_field():
+    """描述字段名由 `MODEL_DESCRIPTION_FIELD` 决定：配了别名时也要认。"""
+    from app.services.model_service.provider_sync import _merge_upstream_entry
+
+    row = _manual_row()
+    entry = _entry({"id": "vendor/model", "magpie_label": "标签描述"})
+
+    _merge_upstream_entry(row, entry, description_field="magpie_label")
+
+    assert row.description == "标签描述"
+
+
+def test_upstream_display_name_fields_match_the_parser():
+    """`provider_sync.UPSTREAM_DISPLAY_NAME_FIELDS` 必须与解析器认可的字段逐字一致。
+
+    两处漂移的症状是「上游明明给了展示名，同步却不更新」（或反过来覆盖手填值），
+    而解析器在 `upstream.py`，判断在 `provider_sync.py`，不锁一句就会静默分叉。
+    """
+    from app.services.model_service import upstream
+    from app.services.model_service.provider_sync import UPSTREAM_DISPLAY_NAME_FIELDS
+
+    assert set(UPSTREAM_DISPLAY_NAME_FIELDS) == set(upstream._DISPLAY_NAME_KEYS) | set(  # noqa: SLF001
+        upstream._DISPLAY_FALLBACK_KEYS  # noqa: SLF001
+    )
