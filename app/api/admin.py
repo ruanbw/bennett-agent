@@ -9,7 +9,6 @@ from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from sqlalchemy import func, select, update
-from sqlalchemy.engine import CursorResult
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db import User, delete_user_access_tokens, get_async_session
@@ -455,8 +454,9 @@ async def set_user_role(
             .execution_options(synchronize_session=False)
         )
         result = await session.execute(statement)
-        assert isinstance(result, CursorResult)  # DML 的 execute 返回 CursorResult
-        if result.rowcount == 0:
+        # 不用 `assert isinstance(result, CursorResult)`：它在 `python -O` 下会被剥掉，
+        # 而 DML 的返回类型本来就不该是路由逻辑的断言对象（驱动换实现就 500）。
+        if getattr(result, "rowcount", 0) == 0:
             await session.rollback()
             raise HTTPException(status_code=400, detail="不能降级最后一个超级管理员，后台将无人可管")
     else:

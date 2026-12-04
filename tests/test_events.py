@@ -10,6 +10,7 @@
 import json
 import logging
 from pathlib import Path
+from typing import Any, cast
 
 import pydantic
 import pytest
@@ -130,7 +131,7 @@ def test_function_tool_call_becomes_tool_call():
 def test_tool_args_already_a_string_are_passed_through():
     events = translate(tool_call_event("tavily_search", '{"query":"x"}'))
 
-    assert events[0].args == '{"query":"x"}'
+    assert cast(ToolCall, events[0]).args == '{"query":"x"}'
 
 
 def test_function_tool_result_uses_part_content():
@@ -175,7 +176,7 @@ def test_non_string_tool_result_is_serialised():
         part=ToolReturnPart(tool_name="t", content={"a": [1, 2]}, tool_call_id="c"),
     )
 
-    assert json.loads(translate(event)[0].result) == {"a": [1, 2]}
+    assert json.loads(cast(ToolResult, translate(event)[0]).result) == {"a": [1, 2]}
 
 
 def test_retry_prompt_result_is_translated():
@@ -245,7 +246,7 @@ def test_clarification_accepts_json_string_args():
 def test_clarification_options_are_cleaned(raw, expected):
     events = translate(clarification_call({"question": "选哪个？", "options": raw}))
 
-    assert events[0].options == expected
+    assert cast(ClarificationRequest, events[0]).options == expected
 
 
 @pytest.mark.parametrize(
@@ -354,7 +355,7 @@ def test_allow_custom_input_is_parsed_explicitly(raw, expected):
 
     events = translate(clarification_call(args))
 
-    assert events[0].allow_custom_input is expected
+    assert cast(ClarificationRequest, events[0]).allow_custom_input is expected
 
 
 # ---------------------------------------------------------------------
@@ -421,7 +422,8 @@ def terminal_event(*responses):
         def all_messages(self):
             return self._messages
 
-    return AgentRunResultEvent(result=FakeRunResult(responses))
+    # 假结果只需满足被测代码用到的那几个方法（all_messages/new_messages），不是真的 AgentRunResult
+    return AgentRunResultEvent(result=cast(Any, FakeRunResult(responses)))
 
 
 def model_response(input_tokens=1_066, output_tokens=2, cache_read_tokens=896):
@@ -551,7 +553,7 @@ def test_stream_error_code_survives_serialization():
 def test_unknown_stream_error_code_is_rejected():
     """写错分类名要在构造时就报错，而不是让客户端静默落到「不认识」分支。"""
     with pytest.raises(pydantic.ValidationError):
-        StreamError(message="出错了", code="not_a_real_code")
+        StreamError(message="出错了", code=cast(Any, "not_a_real_code"))
 
 
 # ---------------------------------------------------------------------
