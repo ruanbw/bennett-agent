@@ -47,6 +47,20 @@ if [ "${#SECRET_FILES[@]}" -eq 0 ]; then
   exit 1
 fi
 
+# 生成顺序**不是**叠加文件里的声明顺序：`database_url` 要从 `postgres_*` 文件里读口令，
+# 而叠加文件里 database_url 排在 postgres_* 前面。照声明顺序走一遍，首次生成（CI 或
+# 新部署）就会在 postgres_* 还不存在时去读它，直接报「找不到 postgres_* 密钥文件」；
+# 本地因为以前生成过才看不出来。所以这里显式把 database_url 挪到最后：
+# 依赖关系写在脚本里，叠加文件怎么排序都不影响。
+ordered=()
+for name in "${SECRET_FILES[@]}"; do
+  [ "$name" = "database_url" ] || ordered+=("$name")
+done
+for name in "${SECRET_FILES[@]}"; do
+  [ "$name" = "database_url" ] && ordered+=("$name")
+done
+SECRET_FILES=("${ordered[@]}")
+
 pg_user="$(env_value POSTGRES_USER)"; pg_user="${pg_user:-bennett}"
 pg_db="$(env_value POSTGRES_DB)"; pg_db="${pg_db:-bennett}"
 
