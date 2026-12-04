@@ -28,6 +28,16 @@ TOOL_SCHEMA_OVERHEAD_TOKENS = 512
 #: 整段一律按 4 折算——那会把中文用量低估到四分之一，正是要拦的场景。
 ASCII_CHARS_PER_TOKEN = 4
 
+#: 象形符号（emoji）与汉字扩展 B 及以上的**每字符** token 数。
+#:
+#: 这两类既不落在 ASCII 的「4 字符/token」档，也不是「1 字符 ≈ 1 token」的常规宽字符，
+#: 用 cl100k_base 实测（每样本 20~60 字符）：😀 2.0、😀🎉🔥👍🏽 2.8、⬛⭐⬜ 2.67、
+#: 𠀀𠀁𠀂 3.0 token/字。旧口径把它们当窄字符按 1/4 算，低估 8~11 倍——「塞一堆 emoji」
+#: 就能让真实 prompt 撑到估算的十倍而预检完全不动，守卫形同虚设。
+#: 取 2 而非实测的 2.8~3：单码位 emoji 恰好 2 token，只有带肤色/ZWJ 的合字才到 3；
+#: 估算要的是量级，且不能把正常使用表情的对话判成超限。
+DENSE_CHARS_TOKENS = 2
+
 #: 单次估算的字符数阈值：超过就把估算挪进线程。40 万字符的逐字符循环要 300~500ms，足够让
 #: 同进程其它对话明显卡顿；阈值也不能太小，`asyncio.to_thread` 自身要付线程池调度开销。
 THREAD_ESTIMATE_CHARS_THRESHOLD = 50_000
@@ -35,7 +45,7 @@ THREAD_ESTIMATE_CHARS_THRESHOLD = 50_000
 #: 锚点可信的「低置信下限」：前缀估算的这个比例。估算按宽字符 1、窄字符 1/4 取**上界**
 #: （实测英文真实约 5.47 字符/token），而可容忍的下界要到宽字符 1/2、窄字符 1/8——
 #: 换一个分词器，同一段文本的 token 数可以少掉一半。把估算折半就落在下界上，所以这里
-#: 只用它挡「报一个数量级偏小的值来跳过预检」，而不是拿它当真实规模核对。
+#: 只用它挡「报一个数量级偏小的值来跳过预检」，低于它的锚点被钳到这个下限、而不是丢弃。
 ANCHOR_TRUST_FLOOR_RATIO = 0.5
 
 
@@ -57,6 +67,22 @@ def _is_wide_char(char: str) -> bool:
         or 0xFE30 <= code <= 0xFE4F  # 兼容形式的标点
         or 0xFF00 <= code <= 0xFF60  # 全角 ASCII
         or 0xFFE0 <= code <= 0xFFE6  # 全角符号
+        # 汉字扩展 B 及以上不在这里：它们的实测密度是 3 token/字，见 `_is_dense_char`
+    )
+
+
+def _is_dense_char(char: str) -> bool:
+    """是否属于「一个字符要花多个 token」的符号：emoji/象形符号与扩展 B 及以上汉字。
+
+    单独一张表而不是并进 `_is_wide_char`：后者的语义是「1 字符 ≈ 1 token」，这两类实测是
+    它的 2~3 倍，混在一档里就没法解释某一档为什么取 2。判定顺序上必须**先**问这里。
+    """
+    code = ord(char)
+    return (
+        0x2600 <= code <= 0x27BF  # 杂项符号、丁巴特（☀★❤ 等）
+        or 0x2B00 <= code <= 0x2BFF  # 杂项符号与箭头（⬛⭐ 等）
+        or 0x1F000 <= code <= 0x1FAFF  # emoji 主体（含区域指示符与组合修饰符）
+        or code == 0xFE0F  # 变体选择符 VS16：把前面的普通字符改成 emoji 呈现，本身也占 token
         or 0x20000 <= code <= 0x3FFFF  # 汉字扩展 B 及以上
     )
 
@@ -64,8 +90,9 @@ def _is_wide_char(char: str) -> bool:
 def estimate_tokens(text: str) -> int:
     """粗估一段文本的 token 数；空串为 0。
 
-    宽字符 1 token/字，其余 4 字符/token 向上取整，略偏高（安全方向）。纯 ASCII 走 `isascii()`
-    快路径（微秒级），含任一非 ASCII 字符即退到 O(n) 逐字符循环，所以别卡事件循环的责任在调用方。
+    密集符号 2 token/字、宽字符 1 token/字、其余 4 字符/token 向上取整，整体略偏高
+    （安全方向）。纯 ASCII 走 `isascii()` 快路径（微秒级），含任一非 ASCII 字符即退到
+    O(n) 逐字符循环，所以别卡事件循环的责任在调用方。
     """
     if not text:
         return 0
@@ -75,15 +102,18 @@ def estimate_tokens(text: str) -> int:
     if text.isascii():
         return -(-len(text) // ASCII_CHARS_PER_TOKEN)
 
+    dense = 0
     wide = 0
     narrow = 0
     for char in text:
-        if _is_wide_char(char):
+        if _is_dense_char(char):
+            dense += 1
+        elif _is_wide_char(char):
             wide += 1
         else:
             narrow += 1
 
-    return wide + -(-narrow // ASCII_CHARS_PER_TOKEN)
+    return dense * DENSE_CHARS_TOKENS + wide + -(-narrow // ASCII_CHARS_PER_TOKEN)
 
 
 def estimate_message_tokens(message: ChatMessage) -> int:
@@ -217,7 +247,8 @@ def reset_token_budget_warnings() -> None:
     _WARNED_UNKNOWN_WINDOWS.clear()
 
 
-def _warn_anchor_dropped_once(reason: str, template: str, *args: object) -> None:
+def _warn_anchor_once(reason: str, template: str, *args: object) -> None:
+    """按原因去重地告警一次：坏锚点通常来自客户端版本错位，会随每一条消息重复出现。"""
     if reason in _WARNED_ANCHOR_REASONS:
         return
     _WARNED_ANCHOR_REASONS[reason] = None
@@ -234,7 +265,7 @@ def usable_anchor(messages: list[ChatMessage], anchor: ContextAnchor | None) -> 
         return None
     if not 0 <= anchor.message_index < len(messages):
         # 同一原因只记一次：坏锚点通常来自客户端版本错位，会随每一条消息重复出现
-        _warn_anchor_dropped_once(
+        _warn_anchor_once(
             "index",
             "上下文锚点下标越界，退回估算 (index=%d, messages=%d)",
             anchor.message_index,
@@ -242,7 +273,7 @@ def usable_anchor(messages: list[ChatMessage], anchor: ContextAnchor | None) -> 
         )
         return None
     if messages[anchor.message_index].role != "assistant":
-        _warn_anchor_dropped_once(
+        _warn_anchor_once(
             "role",
             "上下文锚点指向的不是 assistant 消息，退回估算 (index=%d)",
             anchor.message_index,
@@ -250,7 +281,7 @@ def usable_anchor(messages: list[ChatMessage], anchor: ContextAnchor | None) -> 
         return None
     floor_tokens = MESSAGE_OVERHEAD_TOKENS * (anchor.message_index + 1)
     if anchor.context_tokens <= floor_tokens:
-        _warn_anchor_dropped_once(
+        _warn_anchor_once(
             "floor",
             "上下文锚点低于其覆盖消息的结构性开销，退回估算 (index=%d, context_tokens=%d, 下限=%d)",
             anchor.message_index,
@@ -313,20 +344,27 @@ async def resolve_context_budget(
     anchor = usable_anchor(messages, anchor)
     if anchor is not None:
         # 锚点来自客户端，不能无条件相信：声称覆盖 N 条消息却报一个远小于前缀真实规模的
-        # token 数，就是拿它绕过上下文预检（I-08）。用前缀估算核对，低于宽限下界就退回全量估算；
+        # token 数，就是拿它绕过上下文预检（I-08）。用前缀估算核对，低于宽限下界就钳到下限；
         # 下界的取值理由见 `ANCHOR_TRUST_FLOOR_RATIO`。
+        #
+        # 钳制而不是丢弃：估算按「宽字符 1 token/字」取上界，而日文假名实测约 0.5 token/字，
+        # 于是真实占 68% 窗口的会话会被估成超限——这时扔掉客户端那份**真实**锚点、退回偏高的
+        # 全量估算，等于用一个已知偏差更大的数字替掉唯一可信的数字。反过来也不能原样采信：
+        # 极小值能跳过预检。取两者较大者，两头都保住。
         prefix_estimate = await _estimate_messages_tokens_off_loop(messages[: anchor.message_index + 1])
         floor = int(prefix_estimate * ANCHOR_TRUST_FLOOR_RATIO) + MESSAGE_OVERHEAD_TOKENS * (anchor.message_index + 1)
         if anchor.context_tokens < floor:
-            _warn_anchor_dropped_once(
+            _warn_anchor_once(
                 "understated",
-                "上下文锚点低于宽限下界，退回估算 (index=%d, context_tokens=%d, 前缀估算=%d, 下界=%d)",
+                "上下文锚点低于宽限下界，已钳到下限 (index=%d, context_tokens=%d, 前缀估算=%d, 下限=%d)",
                 anchor.message_index,
                 anchor.context_tokens,
                 prefix_estimate,
                 floor,
             )
-            anchor = None
+            # 用 `model_copy` 而不是原地赋值：`anchor` 是请求对象上的那一份，改它会把这个
+            # 内部修正泄漏给调用方（同一请求后续再读到的就不再是客户端报的值）。
+            anchor = anchor.model_copy(update={"context_tokens": floor})
 
     if anchor is not None:
         # 从锚点那条（assistant）起算：锚点值是产生它的那次请求的 prompt，不含它自己。
@@ -387,6 +425,7 @@ def overflow_message(budget: ContextBudget) -> str:
 __all__ = [
     "ANCHOR_TRUST_FLOOR_RATIO",
     "ContextBudget",
+    "DENSE_CHARS_TOKENS",
     "MESSAGE_OVERHEAD_TOKENS",
     "rebuild_budget_as_estimate",
     "THREAD_ESTIMATE_CHARS_THRESHOLD",

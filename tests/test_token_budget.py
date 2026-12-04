@@ -20,7 +20,9 @@ from app.schemas.chat import (
 )
 from app.services import token_budget
 from app.services.token_budget import (
+    ANCHOR_TRUST_FLOOR_RATIO,
     ASCII_CHARS_PER_TOKEN,
+    DENSE_CHARS_TOKENS,
     MESSAGE_OVERHEAD_TOKENS,
     THREAD_ESTIMATE_CHARS_THRESHOLD,
     TOOL_SCHEMA_OVERHEAD_TOKENS,
@@ -112,14 +114,16 @@ def test_estimate_tokens_is_language_aware(text, expected):
 
 
 def _reference_estimate_tokens(text: str) -> int:
-    """逐字符参考实现：宽窄分开累计后再向上取整，不走被测函数的循环与 ASCII 快路径。
+    """逐字符参考实现：密集符号 / 宽字符 / 窄字符三档分别累计，不走被测函数的循环与 ASCII 快路径。
 
-    宽字符判定用生产谓词 `_is_wide_char`（它本身由 `test_estimate_tokens_is_language_aware`
-    逐语言锁定），这里独立复算的是「宽窄分开累计」与「窄字符按 4 向上取整」。
+    分档谓词用生产实现（`_is_dense_char` / `_is_wide_char`，它们本身由
+    `test_estimate_tokens_is_language_aware` 与符号用例逐类锁定），这里独立复算的是
+    「三档分别累计」「窄字符按 4 向上取整」以及两档之间的判定顺序。
     """
-    wide = sum(1 for char in text if token_budget._is_wide_char(char))
-    narrow = len(text) - wide
-    return wide + -(-narrow // ASCII_CHARS_PER_TOKEN)
+    dense = sum(1 for char in text if token_budget._is_dense_char(char))
+    wide = sum(1 for char in text if not token_budget._is_dense_char(char) and token_budget._is_wide_char(char))
+    narrow = len(text) - dense - wide
+    return dense * DENSE_CHARS_TOKENS + wide + -(-narrow // ASCII_CHARS_PER_TOKEN)
 
 
 # 快路径要**锁机制**而不是锁耗时：墙钟阈值在覆盖率工具、共享 CI runner 上会偶发
@@ -165,6 +169,44 @@ def test_wide_and_narrow_runs_are_summed_separately():
 
     assert estimate_tokens(text) == 200_000 + -(-200_001 // ASCII_CHARS_PER_TOKEN)
     assert estimate_tokens(text) != -(-len(text) // ASCII_CHARS_PER_TOKEN)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "😀" * 20,  # 基本 emoji：实测 cl100k 2.0 token/字
+        "😀🎉🔥👍🏽" * 10,  # 带肤色修饰符：实测 2.8 token/字
+        "⬛⭐" * 10,  # 杂项符号与箭头区：实测 2.67 token/字
+        "❤️" * 10,  # 基础字符 + VS16 变体选择符
+        "𠀀𠀁𠀂" * 10,  # 汉字扩展 B：实测 3.0 token/字
+    ],
+    ids=["emoji", "emoji-with-modifier", "symbols", "variation-selector", "cjk-ext-b"],
+)
+def test_symbols_and_extended_cjk_are_not_counted_as_narrow_chars(text):
+    """emoji 与扩展 B 汉字必须按每字符 2 token 计，不能落到「4 字符/token」那一档。
+
+    旧口径把它们当窄字符：实测 cl100k 下 emoji 2.0~2.8 token/字、扩展 B 3.0 token/字，
+    按 1/4 算等于低估 8~11 倍——「塞一堆 emoji」就能让真实 prompt 撑到估算的十倍以上，
+    而预检完全不动，守卫形同虚设。
+    """
+    assert estimate_tokens(text) >= len(text) * DENSE_CHARS_TOKENS
+    # 逐字符参考实现必须给出同一个数（锁住三档累计，而不是只锁下界）
+    assert estimate_tokens(text) == _reference_estimate_tokens(text)
+
+
+def test_symbol_tier_costs_exactly_two_tokens_per_char():
+    """这一档的取值是常量而不是「顺手抬高」：单个 emoji 实测正好 2 token。"""
+    assert DENSE_CHARS_TOKENS == 2
+    assert estimate_tokens("😀" * 10) == 20
+    assert estimate_tokens("𠀀𠀁𠀂") == 6
+
+
+def test_plain_ascii_is_unaffected_by_the_symbol_tier():
+    """新增的一档只认符号区：普通 ASCII 仍是 4 字符/token，非符号的非 ASCII 仍按窄字符算。"""
+    assert estimate_tokens("a" * 40) == 10
+    assert estimate_tokens("hello world!") == 3
+    # 西里尔字母既不是宽字符也不是密集符号：加一档不能把它们一起抬上去
+    assert estimate_tokens("Привет") == 2
 
 
 def test_cyrillic_is_not_treated_as_wide():
@@ -852,18 +894,51 @@ def test_reset_allows_the_warning_again(caplog):
     assert len([record for record in caplog.records if "越界" in record.getMessage()]) == 2
 
 
-async def test_understated_anchor_is_rejected(monkeypatch):
-    """客户端报一个「够过结构下限、但远小于前缀」的 token 数，不能借此跳过预检（I-08）。"""
+async def test_understated_anchor_is_clamped_to_the_floor_instead_of_dropped(monkeypatch, caplog):
+    """客户端报一个「够过结构下限、但远小于前缀」的 token 数：锚点被钳到下限后继续用。
+
+    这里锁的是「钳制」而不是「丢弃」：丢弃会退回全量估算，而估算对日文假名高估约 2 倍
+    （同一段文本按宽字符 1 token/字计，实测约 0.5），于是真实只占 68% 窗口的会话被判超限，
+    同时客户端那份**真实**锚点被扔掉。钳制两头都保住：既不放行造假的小值（used 不小于下限），
+    也不放弃真实锚点（basis 仍是 anchor）。
+    """
     patch_limits(monkeypatch, context_window=100_000, max_output_tokens=8_000)
     messages = [msg("user", "很长的前缀" * 2_000), msg("assistant", "很长的回答" * 2_000), msg("user", "新问题")]
 
     # 结构下限只按消息条数算，这个值能过 usable_anchor，但远小于前缀真实估算
     floor = MESSAGE_OVERHEAD_TOKENS * 2 + 1
-    budget = await resolve_context_budget("m", messages, anchor(1, floor))
+    prefix_estimate = estimate_messages_tokens(messages[:2])
+    lower_bound = int(prefix_estimate * ANCHOR_TRUST_FLOOR_RATIO) + MESSAGE_OVERHEAD_TOKENS * 2
+
+    with caplog.at_level("WARNING", logger="app.services.token_budget"):
+        budget = await resolve_context_budget("m", messages, anchor(1, floor))
 
     assert budget is not None
-    assert budget.basis == "estimate"
-    assert budget.used_tokens == estimate_messages_tokens(messages)
+    # 锚点仍然生效，且被钳到了宽限下界
+    assert budget.basis == "anchor"
+    assert budget.used_tokens >= lower_bound
+    # 钳到下限之后照常叠加锚点之后的消息（含锚点那条回答）
+    assert budget.used_tokens == lower_bound + estimate_messages_tokens(messages[1:])
+    # 告警只留一条，并说清「被钳到下限」而不是「已丢弃」
+    clamped = [record.getMessage() for record in caplog.records if "钳到下限" in record.getMessage()]
+    assert len(clamped) == 1
+
+
+async def test_a_minimal_anchor_cannot_skip_the_precheck(monkeypatch):
+    """极小锚点不能把用量压到下限以下：钳制不能变成「客户端随便报个数就绕过预检」（I-08）。"""
+    patch_limits(monkeypatch, context_window=100_000, max_output_tokens=8_000)
+    messages = [msg("user", "很长的前缀" * 2_000), msg("assistant", "很长的回答" * 2_000), msg("user", "新问题")]
+
+    tiny = MESSAGE_OVERHEAD_TOKENS * 2 + 1
+    budget = await resolve_context_budget("m", messages, anchor(1, tiny))
+
+    assert budget is not None
+    assert budget.basis == "anchor"
+    # 用量被抬到「前缀估算折半」之上：客户端报再小的值也只能把用量压到这个下限，
+    # 压不到它想要的数量级。这里不比较「小于全量估算」——前缀折半 + 锚点之后的消息
+    # 本来就可能与全量估算同量级（本用例的前缀占了大半），那不是这条用例要锁的东西。
+    assert budget.used_tokens >= int(estimate_messages_tokens(messages[:2]) * ANCHOR_TRUST_FLOOR_RATIO)
+    assert budget.used_tokens > tiny
 
 
 async def test_credible_anchor_is_still_used(monkeypatch):
