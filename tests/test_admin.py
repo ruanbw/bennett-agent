@@ -360,6 +360,93 @@ def test_validate_reasoning_effort_is_skipped_when_model_does_not_declare_levels
     validate_reasoning_effort(snapshot, "whatever")
 
 
+# ---------------------------------------------------------------------
+# 自定义请求头：保留头 / 超长值（以前都是「存得进去、每条出站请求才炸」）
+#
+# 这些校验在 `app/schemas/admin.py` 里，FastAPI 把 `ValidationError` 映射成 422，
+# 所以用例直接断言 schema 层拒绝（也就等于断言那两个端点会 422）。
+# ---------------------------------------------------------------------
+#: 两个入口都走同一个校验器：只锁一个的话，`PATCH` 仍然能把坏头写进库。
+_EXTRA_HEADER_SCHEMAS = ["create", "update"]
+
+
+def _schema(name):
+    from app.schemas.admin import ProviderCreate, ProviderUpdate
+
+    return ProviderCreate if name == "create" else ProviderUpdate
+
+
+def _schema_kwargs(name, extra_headers):  # noqa: ANN001, ANN202
+    if name == "create":
+        # ProviderCreate 要求 base_url 或 preset_key，与本次要测的规则无关
+        return {"name": "p", "base_url": "https://api.example.com/v1", "extra_headers": extra_headers}
+    return {"extra_headers": extra_headers}
+
+
+@pytest.mark.parametrize("schema_name", _EXTRA_HEADER_SCHEMAS)
+@pytest.mark.parametrize(
+    "name",
+    ["Host", "host", "content-length", "Content-Length", "transfer-encoding", "connection", "expect", "upgrade"],
+)
+def test_reserved_extra_headers_are_rejected(schema_name, name):
+    """`Host`/`Content-Length`/… 由传输层生成，手填会在**本地**抛 `httpx.LocalProtocolError`。
+
+    它的现象是「上游挂了」：脚本、同步、对话全走这套头，一次保存就让所有模型都不可用，
+    而错误发生在 httpx 构造请求的瞬间，日志里只有一条看不懂的协议错误。
+    必须点名具体是哪个头：管理员要能直接改对。
+    """
+    from pydantic import ValidationError
+
+    schema = _schema(schema_name)
+    with pytest.raises(ValidationError) as excinfo:
+        schema(**_schema_kwargs(schema_name, {name: "x"}))
+
+    message = str(excinfo.value)
+    assert name in message
+    assert "保留头" in message
+
+
+@pytest.mark.parametrize("schema_name", _EXTRA_HEADER_SCHEMAS)
+def test_overlong_extra_header_values_are_rejected(schema_name):
+    """100KB 的值会进每一条出站请求：网关与 httpx 都会拒，现象同样是「上游挂了」。
+
+    上限要进 schema 而不是只靠 httpx 报错：报错发生在对话里，管理员看不到是哪个头的问题。
+    """
+    from pydantic import ValidationError
+
+    from app.schemas.admin import MAX_EXTRA_HEADER_VALUE_CHARS
+
+    schema = _schema(schema_name)
+    with pytest.raises(ValidationError) as excinfo:
+        schema(**_schema_kwargs(schema_name, {"x-big": "y" * (MAX_EXTRA_HEADER_VALUE_CHARS + 1)}))
+
+    assert "x-big" in str(excinfo.value)
+
+
+@pytest.mark.parametrize("schema_name", _EXTRA_HEADER_SCHEMAS)
+def test_at_limit_value_and_normal_custom_headers_pass(schema_name):
+    """上限内、非保留的自定义头必须原样通过：微软的 `api-key`、私有网关的 `x-tenant-id` 都靠它接入。"""
+    from app.schemas.admin import MAX_EXTRA_HEADER_VALUE_CHARS
+
+    headers = {
+        "api-key": "k" * MAX_EXTRA_HEADER_VALUE_CHARS,
+        "anthropic-version": "2023-06-01",
+        "x-tenant-id": "t-1",
+    }
+
+    parsed = _schema(schema_name)(**_schema_kwargs(schema_name, headers))
+
+    assert parsed.extra_headers == headers
+
+
+def test_missing_extra_headers_stay_none():
+    """不传头时不能变成 `{}`：`PATCH` 靠「没传」与「传了空字典」区分「不修改」与「清空」。"""
+    from app.schemas.admin import ProviderCreate, ProviderUpdate
+
+    assert ProviderCreate(name="p", base_url="https://api.example.com/v1").extra_headers is None
+    assert ProviderUpdate().extra_headers is None
+
+
 @pytest.mark.parametrize("field,value", [("context_window", 1), ("max_output_tokens", 1), ("context_window", 2**31)])
 def test_model_limits_reject_absurd_values(field, value):
     """窗口/输出上限是**有量纲**的，不能只校验「正整数」。
