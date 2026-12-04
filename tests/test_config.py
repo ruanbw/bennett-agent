@@ -857,4 +857,3 @@ def test_permission_ceiling_can_be_narrowed_to_nothing_grantable():
 
     blank = Settings(permission_ceiling="", _env_file=None)
     assert blank.permission_ceiling == "", "配置层不改写输入，空值的语义由 configured_ceiling 决定"
-
