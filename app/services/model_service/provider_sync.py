@@ -25,6 +25,7 @@ from app.services.model_service.errors import (
     ProviderNotFoundError,
 )
 from app.services.model_service.gateway import build_models_url
+from app.services.model_service.limits import MAX_CONTEXT_WINDOW, MIN_CONTEXT_WINDOW
 from app.services.model_service.outbound_guard import (
     _is_metadata_range,
     _warn_plaintext_key_over_public_http,
@@ -74,6 +75,35 @@ def _default_display_name(model_id: str) -> str:
     return model_id.rsplit("/", 1)[-1] or model_id
 
 
+def _usable_context_window(value: int | None, *, model_id: str) -> int | None:
+    """上游报的窗口只在 `[MIN_CONTEXT_WINDOW, MAX_CONTEXT_WINDOW]` 内才采信，其余一律当「未知」。
+
+    区间与手填校验（`app/schemas/admin.py` 的 `context_window` Field）必须是同一套，否则同一条
+    规则会有两个答案：管理员填 1024 被 422 拒掉，同步却能把上游的 1024 写进库，模型照样 100% 不可用。
+
+    两个方向都有真实故障，且都不该落到管理员头上：
+    - 太小（上游常报 1024/2048 这类本地小模型的窗口）：`build_budget` 扣掉系统提示词与工具 schema
+      的固定开销后 `limit_tokens` 算成 0，该模型每一轮对话都判超限；
+    - 太大（某些网关把窗口按字节数报出来）：列是 PG `INTEGER`，asyncpg 抛 `DataError`——它不是
+      `IntegrityError`，同步接口直接 500，管理员只看到「同步失败」，删掉整条记录才知道是哪一个。
+
+    当「未知」（None）而不是拒收整条模型：窗口只是元数据，缺了它会退回 `token_budget` 的
+    「上游没报就一律放行 / 用备用窗口」路径，比让一个模型从清单里消失温和得多。
+    """
+    if value is None or isinstance(value, bool) or not isinstance(value, int):
+        return None
+    if MIN_CONTEXT_WINDOW <= value <= MAX_CONTEXT_WINDOW:
+        return value
+    logger.info(
+        "忽略上游报的不可用 context_window（模型=%s 值=%s，应落在 %d..%d）",
+        model_id,
+        value,
+        MIN_CONTEXT_WINDOW,
+        MAX_CONTEXT_WINDOW,
+    )
+    return None
+
+
 #: 上游条目里代表「展示名」的字段，逐字对齐 `upstream._DISPLAY_NAME_KEYS` + `_DISPLAY_FALLBACK_KEYS`。
 #: 只有这些字段真的出现在原始条目里，才说明上游对展示名表过态（`name` 与 id 同源的形状由
 #: `upstream._extract_display_name` 过滤成 None，这里再叠加「字段是否存在」的判断）。
@@ -114,7 +144,10 @@ def _merge_upstream_entry(row: ProviderModel, item: UpstreamModel, *, descriptio
     if item.supported_reasoning_levels:
         row.supported_reasoning_levels = list(item.supported_reasoning_levels)
     if item.context_window is not None:
-        row.context_window = item.context_window
+        # 钳到可用区间：上游报 1/1024 或 100 亿时按「未知」处理（不改库），见 `_usable_context_window`。
+        usable = _usable_context_window(item.context_window, model_id=row.model_id)
+        if usable is not None:
+            row.context_window = usable
     if item.max_output_tokens is not None:
         row.max_output_tokens = item.max_output_tokens
     # `raw` 只做展示（后台回答「上游到底报了什么」），永远以上游本次返回为准。
@@ -721,7 +754,9 @@ async def sync_provider_models(
                     description=item.description,
                     reasoning=item.reasoning,
                     supported_reasoning_levels=item.supported_reasoning_levels,
-                    context_window=item.context_window,
+                    # 钳到可用区间：上游报的 1/1024（预算上限会被算成 0）或 100 亿（PG INTEGER 溢出，
+                    # asyncpg 抛 DataError → 同步 500）都按「未知」落成 NULL，见 `_usable_context_window`。
+                    context_window=_usable_context_window(item.context_window, model_id=item.model_id),
                     max_output_tokens=item.max_output_tokens,
                     raw=dict(item.raw) if item.raw else None,
                     enabled=enable_new,

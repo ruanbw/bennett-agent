@@ -12,6 +12,7 @@ from typing import Literal
 from pydantic import BaseModel, Field, field_validator, model_validator
 
 from app.roles import ALL_ROLES, ROLE_USER
+from app.services.model_service.limits import MAX_CONTEXT_WINDOW, MIN_CONTEXT_WINDOW
 from app.services.model_service.presets import AUTH_STYLES
 
 MAX_NAME_CHARS = 80
@@ -25,6 +26,31 @@ EXTRA_HEADER_NAME = re.compile(r"^[A-Za-z0-9-]{1,64}$")
 
 #: 固定请求头是配置而不是数据面：超过这个数量说明用法错了，而每一项都会进每条出站请求。
 MAX_EXTRA_HEADERS = 20
+
+#: 自定义请求头**值**的长度上限。值会原样进每条出站请求，几十 KB 的一个头既让每条请求都在抄它，
+#: 也会撞上 httpx/网关自己的限制；正常网关的静态头（版本号、租户 ID）不超过几十个字符。
+MAX_EXTRA_HEADER_VALUE_CHARS = 1024
+
+#: 保留头：这些头的值由 httpx / HTTP 协议自己决定，管理员覆盖它只会让请求在**本地**就构造失败。
+#: 具体后果：`Host`/`Content-Length`/`Transfer-Encoding`/`Connection`/`Expect`/`Upgrade` 由传输层
+#: 逐跳生成，手填会抛 `httpx.LocalProtocolError`（例如 Content-Length 与真实 body 长度不符、
+#: Transfer-Encoding 与 Content-Length 同时出现）。它是本地异常，却和「上游挂了」长得一样——
+#: 脚本、同步、对话全走这套头，于是故障现象是「所有模型都不可用」，而根因在一条管理配置里。
+RESERVED_HEADERS = frozenset(
+    {
+        "host",
+        "content-length",
+        "transfer-encoding",
+        "connection",
+        "expect",
+        "upgrade",
+        # 逐跳/协议协商类，同样由传输层生成
+        "te",
+        "trailer",
+        "proxy-connection",
+        "keep-alive",
+    }
+)
 
 #: 控制字符（含 CR/LF/TAB 与控制台转义序列）。它能伪造一整行日志：这些名字会进 `provider_sync`
 #: 的文本日志，而日志正是目前唯一的管理动作审计证据。
@@ -48,10 +74,13 @@ def _validate_auth_style(value: str | None) -> str | None:
 
 
 def _validate_extra_headers(value: dict[str, str] | None) -> dict[str, str] | None:
-    """自定义请求头的入口校验：名字形状、值里不得有 CR/LF、条数上限。
+    """自定义请求头的入口校验：名字形状、保留头、值里的 CR/LF、值长度、条数上限。
 
     值里带换行时 httpx 会抛 `LocalProtocolError`（变成 502），既不告诉管理员是哪个头，
-    也让「上游挂了」与「配置错了」在日志里无法区分。
+    也让「上游挂了」与「配置错了」在日志里无法区分。保留头是同一类问题的另一半：
+    `Host` / `Content-Length` / `Transfer-Encoding` 等由传输层生成，手填同样在**本地**就抛
+    `LocalProtocolError`——而脚本、同步、对话共用这一套头，现象会变成「整个上游挂了」。
+    这类配置必须在管理员点保存时就拒掉，而不是等某次对话把它抛出来。
     """
     if value is None:
         return None
@@ -60,7 +89,15 @@ def _validate_extra_headers(value: dict[str, str] | None) -> dict[str, str] | No
     for name, header_value in value.items():
         if not EXTRA_HEADER_NAME.match(name or ""):
             raise ValueError(f"请求头名不合法：{name!r}（只允许字母、数字与连字符，1-64 位）")
+        # 点名到具体的头：文案要能让管理员直接改对，而不是「有一项不合法」。
+        if (name or "").strip().lower() in RESERVED_HEADERS:
+            raise ValueError(
+                f"请求头 {name!r} 是保留头，由 HTTP 客户端自己生成，不能自定义"
+                f"（不允许：{', '.join(sorted(RESERVED_HEADERS))}）"
+            )
         _reject_control_chars(header_value or "")
+        if len(header_value or "") > MAX_EXTRA_HEADER_VALUE_CHARS:
+            raise ValueError(f"请求头 {name!r} 的值过长：超过 {MAX_EXTRA_HEADER_VALUE_CHARS} 字符上限")
     return value
 
 
@@ -232,9 +269,9 @@ class ModelCreate(BaseModel):
     description: str | None = Field(default=None, max_length=1000)
     reasoning: bool | None = None
     supported_reasoning_levels: list[str] = Field(default_factory=list)
-    #: 下界 1024：`build_budget` 先扣约 1.5k 固定开销再乘安全系数，填 1 会让该模型下每条对话都
-    #: 超限；上界 10M：列是 PG `INTEGER`，2^31 会让 asyncpg 抛 DataError 变 500，而它已远超真实模型。
-    context_window: int | None = Field(default=None, ge=1024, le=10_000_000)
+    #: 区间依据见 `MIN_CONTEXT_WINDOW` / `MAX_CONTEXT_WINDOW`：低于 4096 时预算上限会被固定开销
+    #: 吃成 0（该模型 100% 不可用），高于 10M 会让 PG `INTEGER` 溢出成 500。
+    context_window: int | None = Field(default=None, ge=MIN_CONTEXT_WINDOW, le=MAX_CONTEXT_WINDOW)
     max_output_tokens: int | None = Field(default=None, ge=1024, le=10_000_000)
     enabled: bool = True
     is_default: bool = False
@@ -253,9 +290,9 @@ class ModelUpdate(BaseModel):
     description: str | None = Field(default=None, max_length=1000)
     reasoning: bool | None = None
     supported_reasoning_levels: list[str] | None = None
-    #: 量纲约束与 `ModelCreate` 同一套理由：填 1 会让该模型下每条对话都被判超限，
-    #: 填 2^31 会让 PG INTEGER 溢出成 500。
-    context_window: int | None = Field(default=None, ge=1024, le=10_000_000)
+    #: 量纲约束与 `ModelCreate` 同一套理由：低于 `MIN_CONTEXT_WINDOW` 会让该模型下每条对话都被判
+    #: 超限（上限算成 0），超过 `MAX_CONTEXT_WINDOW` 会让 PG INTEGER 溢出成 500。
+    context_window: int | None = Field(default=None, ge=MIN_CONTEXT_WINDOW, le=MAX_CONTEXT_WINDOW)
     max_output_tokens: int | None = Field(default=None, ge=1024, le=10_000_000)
     enabled: bool | None = None
     is_default: bool | None = None

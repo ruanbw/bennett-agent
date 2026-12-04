@@ -522,6 +522,75 @@ def test_sync_update_uses_the_configured_description_field():
     assert row.description == "标签描述"
 
 
+# ---------------------------------------------------------------------
+# 上下文窗口的可用区间：太大/太小的上游数据不许写成「这个模型 100% 不可用」
+# ---------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("value", [1, 1024, 2048, 4095, -1, 10**10, 2**31])
+def test_upstream_context_window_outside_the_usable_range_is_treated_as_unknown(value):
+    """区间外的窗口必须变成 None（未知），而不是被写进库。
+
+    `context_window=1024` 时 `build_budget` 扣掉系统提示词（约 1572 token）与工具 schema 后
+    `limit_tokens = max(..., 0) = 0`，该模型下每轮对话都判超限；`2**31` 则溢出 PG `INTEGER`，
+    asyncpg 抛 `DataError`（不是 `IntegrityError`）→ 同步接口 500。两种都不该由上游的脏数据决定。
+    """
+    from app.services.model_service.provider_sync import _usable_context_window
+
+    assert _usable_context_window(value, model_id="vendor/model") is None
+
+
+@pytest.mark.parametrize("value", [4096, 128_000, 10_000_000])
+def test_upstream_context_window_inside_the_range_is_kept(value):
+    """反向约束：区间内的值原样保留，不能因为「防守」把所有窗口都清成未知。"""
+    from app.services.model_service.provider_sync import _usable_context_window
+
+    assert _usable_context_window(value, model_id="vendor/model") == value
+
+
+def test_upstream_context_window_must_satisfy_the_manual_input_bounds():
+    """同步与手填共用同一对边界：两处各写一份，就会出现「后台填 1024 被拒、同步写 1024 进库」。"""
+    from app.schemas.admin import MAX_CONTEXT_WINDOW, MIN_CONTEXT_WINDOW
+    from app.services.model_service.provider_sync import (
+        MAX_CONTEXT_WINDOW as SYNC_MAX,
+    )
+    from app.services.model_service.provider_sync import (
+        MIN_CONTEXT_WINDOW as SYNC_MIN,
+    )
+
+    assert (MIN_CONTEXT_WINDOW, MAX_CONTEXT_WINDOW) == (SYNC_MIN, SYNC_MAX)
+
+
+@pytest.mark.parametrize("value", [1, 1024, 2048, 4095])
+def test_manual_context_window_below_4096_is_rejected_by_the_schema(value):
+    """1024 必须被 422 拒掉：它是本轮修复的核心——低于 4096 的窗口等于「这个模型永远不可用」。"""
+    from pydantic import ValidationError
+
+    from app.schemas.admin import ModelCreate, ModelUpdate
+
+    with pytest.raises(ValidationError):
+        ModelCreate(model_id="openai/x", context_window=value)
+    with pytest.raises(ValidationError):
+        ModelUpdate(context_window=value)
+
+    # 4096 正好是能够用的下界（系统提示词 + 工具 schema + 回答预留之后仍为正）
+    assert ModelCreate(model_id="openai/x", context_window=4096).context_window == 4096
+
+
+def test_sync_merge_ignores_an_unusable_upstream_window():
+    """上游报 1 时既不改掉手填值，也不把库写成 1024：两种情况都只当「上游没说」。"""
+    from app.services.model_service.provider_sync import _merge_upstream_entry
+
+    manual = _manual_row(context_window=200000)
+    _merge_upstream_entry(manual, _entry({"id": "vendor/model", "context_window": 1}), description_field="x")
+    assert manual.context_window == 200000
+
+    # 新行（没有手填值）遇到同样的脏数据：保持 None，而不是变成 1024
+    blank = _manual_row(context_window=None, max_output_tokens=None)
+    _merge_upstream_entry(blank, _entry({"id": "vendor/model", "context_window": 2048}), description_field="x")
+    assert blank.context_window is None
+
+
 def test_upstream_display_name_fields_match_the_parser():
     """`provider_sync.UPSTREAM_DISPLAY_NAME_FIELDS` 必须与解析器认可的字段逐字一致。
 
