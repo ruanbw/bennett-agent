@@ -74,7 +74,7 @@ def test_filter_fills_placeholder_outside_request():
 
     RequestIdFilter().filter(record)
 
-    assert record.request_id == "-"
+    assert getattr(record, "request_id", None) == "-"
 
 
 def test_filter_uses_context_value_inside_request():
@@ -85,7 +85,7 @@ def test_filter_uses_context_value_inside_request():
         )
         RequestIdFilter().filter(record)
 
-        assert record.request_id == "abc123"
+        assert getattr(record, "request_id", None) == "abc123"
     finally:
         _reset_request_id(token)
 
@@ -137,6 +137,7 @@ def test_histogram_buckets_are_cumulative():
 
     sample = registry.snapshot()[0]
 
+    assert sample.buckets is not None, "计数器型指标不该出现在直方图断言里"
     bounds = {bound: count for bound, count in sample.buckets}
     assert bounds[0.005] == 1  # 只有 0.001 落在这里
     assert bounds[0.1] == 2  # 累计：0.001 + 0.05
@@ -151,6 +152,7 @@ def test_histogram_overflow_goes_to_inf_bucket():
 
     sample = registry.snapshot()[0]
 
+    assert sample.buckets is not None
     assert sample.buckets[-1] == (float("inf"), 1)
     assert sample.count == 1
 
@@ -313,3 +315,55 @@ def test_default_buckets_cover_the_real_stream_budget():
     assert DEFAULT_BUCKETS[-1] >= TOTAL_STREAM_BUDGET_SECONDS, (
         f"桶上界 {DEFAULT_BUCKETS[-1]} 小于单轮预算 {TOTAL_STREAM_BUDGET_SECONDS}：长流会落进 +Inf"
     )
+
+
+def test_unhandled_error_reports_the_same_request_id_as_the_header_and_logs():
+    """500 的 `error_id` 必须能拿去搜日志——这是「报障时给个编号」的全部意义。
+
+    这条路径踩过的坑：中间件只设 ContextVar，而处理器挂在最外层 `ServerErrorMiddleware`，
+    跑到时 ContextVar 已被 `finally` 复位，于是每个 500 都带 `error_id="-"`，
+    `-` 在日志里一条也搜不到。修法是中间件同时写 `scope["state"]`。
+    """
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from app.observability import REQUEST_ID_HEADER, RequestContextMiddleware
+    from app.server import _install_unhandled_error_handler
+
+    app = FastAPI()
+    _install_unhandled_error_handler(app)
+    app.add_middleware(RequestContextMiddleware)
+
+    @app.get("/boom")
+    async def boom() -> None:
+        raise RuntimeError("boom")
+
+    client = TestClient(app, raise_server_exceptions=False)
+    response = client.get("/boom")
+
+    assert response.status_code == 500
+    error_id = response.json()["error_id"]
+    assert error_id != "-", "500 拿回了占位编号：scope['state'] 没被写入"
+    assert response.headers[REQUEST_ID_HEADER] == error_id, "响应头与错误体必须是同一个编号"
+
+
+def test_client_supplied_request_id_still_reaches_the_error_handler():
+    """合法的外来 ID 要保留到 500 响应里：反代/网关通常是它先分配 ID。"""
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from app.observability import REQUEST_ID_HEADER, RequestContextMiddleware
+    from app.server import _install_unhandled_error_handler
+
+    app = FastAPI()
+    _install_unhandled_error_handler(app)
+    app.add_middleware(RequestContextMiddleware)
+
+    @app.get("/boom")
+    async def boom() -> None:
+        raise RuntimeError("boom")
+
+    client = TestClient(app, raise_server_exceptions=False)
+    response = client.get("/boom", headers={REQUEST_ID_HEADER: "abc123def456"})
+
+    assert response.json()["error_id"] == "abc123def456"

@@ -88,6 +88,10 @@ class RequestContextMiddleware:
                 break
 
         request_id = sanitize_request_id(incoming) or new_request_id()
+        # 同时写进 `scope["state"]`（`Request.state` 读的就是它）。只设 ContextVar 不够：
+        # 未捕获异常处理器挂在最外层 `ServerErrorMiddleware`，跑到时本中间件的 `finally`
+        # 已复位 ContextVar，500 就永远带 `error_id="-"`，「报障报编号」全线失效。
+        scope.setdefault("state", {})["request_id"] = request_id
         token = _request_id.set(request_id)
 
         async def send_with_header(message: dict[str, Any]) -> None:
