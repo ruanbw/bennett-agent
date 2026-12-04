@@ -210,10 +210,15 @@ class OpenSandboxProvider:
 
     async def get_file(self, ref: str, path: str, *, max_bytes: int, owner_tag: str | None = None) -> bytes:
         sandbox = await self._connect(ref, owner_tag)
+        # 必须走二进制接口：契约返回 bytes，而产物导出要读的是 `.tar.gz`。用
+        # `read_file(encoding="utf-8")` 会抛 UnicodeDecodeError（非 SDK 异常，会冒到调用方）。
+        # 只取前 max_bytes+1 字节：先全量 `read_bytes(path)` 再判长度，等于把「模型在沙箱里
+        # 生成一个 2GB 文件」变成一次 API 进程的 OOM——沙箱是模型能任意写盘的地方，文件大小
+        # 不由我们控制，所以下载量必须由我们控制。
+        # `Range` 的区间两端都含，`bytes=0-N` 回 N+1 字节，所以「多取 1 字节」正好能区分
+        # 「刚好等于上限」（合法，全部读回）与「确实超限」。
         try:
-            # 必须走二进制接口：契约返回 bytes，而产物导出要读的是 `.tar.gz`。用
-            # `read_file(encoding="utf-8")` 会抛 UnicodeDecodeError（非 SDK 异常，会冒到调用方）。
-            raw = await sandbox.files.read_bytes(path)
+            raw = await sandbox.files.read_bytes(path, range_header=f"bytes=0-{max_bytes}")
         except OpenSandboxError as exc:
             raise self._wrap(exc, "读取文件") from exc
         finally:
@@ -221,7 +226,8 @@ class OpenSandboxProvider:
 
         if len(raw) > max_bytes:
             # 不静默截断：截断的 JSON / 二进制会让模型在一个坏文件上继续推理。
-            raise SandboxError(f"文件过大：{len(raw)} 字节，超过上限 {max_bytes} 字节。")
+            # 文案写「至少」：真实大小从没下载过，len(raw) 只是我们取回的那 max_bytes+1 字节。
+            raise SandboxError(f"文件过大：至少 {len(raw)} 字节，超过上限 {max_bytes} 字节。")
         return raw
 
     async def destroy(self, ref: str, *, owner_tag: str | None = None) -> None:

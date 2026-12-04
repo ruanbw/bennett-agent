@@ -1,11 +1,14 @@
-"""provider 契约的两条硬边界：容量判定不看错误文案、单次执行上限必须小于整轮预算。
+"""provider 契约的三条硬边界：容量判定不看错误文案、单次执行上限必须小于整轮预算、
+读文件只能下载有上限的字节数。
 
-零基础设施：SDK 的 `Sandbox.create` 换成替身，一个请求都不发。这两条都是「改错也照样跑、
-只有出事故时才看得见」的边界，所以用断言钉住而不是靠注释。
+零基础设施：SDK 的 `Sandbox.create` / `Sandbox.connect` 换成替身，一个请求都不发。这三条都是
+「改错也照样跑、只有出事故时才看得见」的边界（池满被说成暂时不可用、整轮先中止、API 进程 OOM），
+所以用断言钉住而不是靠注释。
 """
 
 from __future__ import annotations
 
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -88,3 +91,83 @@ def test_exec_timeout_stays_below_the_round_budget():
     assert MAX_EXEC_TIMEOUT_S < TOTAL_STREAM_BUDGET_SECONDS
     # 外层防线要大于内部上限（否则内部文案不可达），同时也在整轮预算之内（否则整轮先中止）。
     assert MAX_EXEC_TIMEOUT_S < SANDBOX_TOOL_TIMEOUT_SECONDS < TOTAL_STREAM_BUDGET_SECONDS
+
+
+# ---------------------------------------------------------------------
+# ③ get_file 只下载 max_bytes+1 字节
+# ---------------------------------------------------------------------
+OWNER = "deadbeefdeadbeef"
+REF = "sbx_00000000000000000000000000000001"
+REMOTE_PATH = "/home/sandbox/workspace/big.bin"
+
+
+class _FakeFilesystem:
+    """按 `Range: bytes=0-N` 只回 N+1 字节：真实 execd 的区间两端都含，行为要一致，
+    否则「多取 1 字节判超限」的推理在替身上验证不了。"""
+
+    def __init__(self, payload: bytes) -> None:
+        self.payload = payload
+        self.calls: list[dict[str, Any]] = []
+
+    async def read_bytes(self, path: str, *, range_header: str | None = None) -> bytes:
+        self.calls.append({"path": path, "range_header": range_header})
+        if range_header is None:
+            # 没有 Range 时返回全量——旧实现的路径。测试里出现它说明又退回了「先全量下载」。
+            return self.payload
+        end = int(range_header.removeprefix("bytes=0-"))
+        return self.payload[: end + 1]
+
+
+class _FakeSandbox:
+    """只实现 `get_file` 真正用到的那几个方法；归属校验读 `get_info().metadata["owner"]`。"""
+
+    def __init__(self, payload: bytes) -> None:
+        self.files = _FakeFilesystem(payload)
+        self.closed = False
+
+    async def get_info(self) -> Any:  # noqa: ANN401 - SDK 模型，只用到 metadata
+        return SimpleNamespace(metadata={"owner": OWNER})
+
+    async def close(self) -> None:
+        self.closed = True
+
+
+def _install_fake_sandbox(monkeypatch, sandbox: _FakeSandbox) -> None:
+    class _ConnectingSandbox:
+        @staticmethod
+        async def connect(ref: str, **kwargs: Any) -> Any:  # noqa: ANN401, ARG004
+            return sandbox
+
+    monkeypatch.setattr(provider_module, "Sandbox", _ConnectingSandbox)
+
+
+async def test_get_file_downloads_only_the_first_max_bytes_plus_one(monkeypatch):
+    """下载量必须由我们控制，而不是由沙箱里的文件大小控制。
+
+    旧实现先 `read_bytes(path)` 全量下载再比长度：模型只要在沙箱里生成一个 2GB 文件，
+    一次 `sandbox_read_file` 就能把 API 进程读成 OOM。多取 1 字节是为了区分
+    「刚好等于上限」（合法）与「确实超限」。
+    """
+    sandbox = _FakeSandbox(b"x" * 4_096)
+    _install_fake_sandbox(monkeypatch, sandbox)
+
+    with pytest.raises(SandboxError) as exc_info:
+        await OpenSandboxProvider(base_url=SERVER_URL).get_file(REF, REMOTE_PATH, max_bytes=10, owner_tag=OWNER)
+
+    assert sandbox.files.calls == [{"path": REMOTE_PATH, "range_header": "bytes=0-10"}]
+    # 超限仍然是「报错而不是截断」：半截 JSON / 二进制会让模型在坏文件上继续推理。
+    message = str(exc_info.value)
+    assert "文件过大" in message and "上限 10 字节" in message
+    assert sandbox.closed is True
+
+
+async def test_get_file_returns_the_whole_file_when_it_fits(monkeypatch):
+    """刚好等于上限的文件是合法的：`bytes=0-N` 回 N+1 字节，len(raw) > max_bytes 才判超限。"""
+    payload = b"0123456789"
+    sandbox = _FakeSandbox(payload)
+    _install_fake_sandbox(monkeypatch, sandbox)
+
+    raw = await OpenSandboxProvider(base_url=SERVER_URL).get_file(REF, REMOTE_PATH, max_bytes=10, owner_tag=OWNER)
+
+    assert raw == payload
+    assert sandbox.files.calls == [{"path": REMOTE_PATH, "range_header": "bytes=0-10"}]
