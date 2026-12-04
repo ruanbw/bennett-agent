@@ -11,6 +11,10 @@ litellm / registry / provider_sync（实测首次导入 1.4 秒），工具层�
 2. 环回 / 私有 / 保留段只在 `settings.provider_block_private_targets` 开启时拒绝：
    本机 LiteLLM 网关、自建 vLLM、本地 MCP server 常在同机或内网，默认一刀切会拦掉
    文档里的主要用法。
+
+第 1 条之外还有一条**不依赖判定结果**的规则：解析不出来（超时 / SERVFAIL / 空答案）也算
+不安全（见 `OutboundResolutionError`）。放行「无法判定」等于让攻击者控制的域名靠一次
+DNS 抖动绕过前两条。
 """
 
 import asyncio
@@ -26,6 +30,16 @@ logger = logging.getLogger(__name__)
 
 class UnsafeOutboundTargetError(RuntimeError):
     """目标地址不允许出站。消息是给运维看的，不含解析细节以外的内容。"""
+
+
+class OutboundResolutionError(UnsafeOutboundTargetError):
+    """解析不出目标的地址，因此无法判定它是否安全——按不安全处理（失败关闭）。
+
+    为什么单独一个子类：判定失败的语义是「我不知道」，不是「它是内网」。调用方要把
+    这两件事分开表达（换个文案、换个 HTTP 状态），但**都不能放行**。子类让
+    「按不安全处理」成为默认行为（父类已经被所有调用点当作拒绝信号），同时保留
+    区分能力——只 `except UnsafeOutboundTargetError` 的调用点不会漏掉它。
+    """
 
 
 #: 云厂商元数据地址。它们不都是链路本地：只靠 `is_link_local` 会漏掉 AWS IPv6 IMDS（ULA）
@@ -112,17 +126,29 @@ def _is_internal_address(address: ipaddress.IPv4Address | ipaddress.IPv6Address)
 
 
 async def resolve_addresses(host: str) -> list[ipaddress.IPv4Address | ipaddress.IPv6Address]:
-    """把主机名解析成 IP 列表；字面量 IP 直接返回，解析失败或超时返回空列表。
+    """把主机名解析成 IP 列表；字面量 IP 直接返回，解析不出来则抛 `OutboundResolutionError`。
 
     不能只认字面量：十进制写法（`http://2130706433/`）在解析层等价于 127.0.0.1。
 
-    解析失败与超时都按「无法判定」返回空列表、放行，与既有口径一致：解析不出来时连也连不上，
-    在这里拒绝只会把一次解析抖动变成「所有对话都失败」——失败关闭要留给确定的内网/元数据地址，
-    不留给「这次没答上来」。
+    解析失败、超时、结果为空一律**失败关闭**（抛 `OutboundResolutionError`），不再返回空列表：
 
-    已知残余（两处，都是这一层修不了的）：一是 `wait_for` 只让**调用方**不再等，
-    `getaddrinfo` 仍在线程池里跑到操作系统放弃，连续的慢解析依然会占线程；二是判定与连接
-    之间仍隔着一次解析（TOCTOU），真要堵住得在传输层连到「刚才校验过的那个 IP」。
+    - 老口径是「解析不出来 = 连也连不上，放行」。这个推理有一步漏洞：判定与连接各解析一次
+      （见下面的 TOCTOU 说明），攻击者控制域名时可以让守卫这一次解析超时/SERVFAIL（放行），
+      再让连接那一次解析成功返回 `169.254.169.254` 或内网地址——DNS rebinding 的经典形态，
+      解析失败本身就是可被主动制造的状态，不是「这次没答上来」的中立事件。
+    - OWASP SSRF Cheat Sheet 的立场也是把解析失败当作需要调查的失败（fail closed），因为
+      「无法判定」与「安全」在代码里长得一模一样，放行等于让攻击者手里的开关直接生效。
+
+    代价是已知的：解析器抖动会让相应的出站请求失败（而不是静默放行），所以这条路径必须把
+    错误文案写成「无法解析目标地址」而不是「目标是内网地址」，否则运维会去查错误的方向。
+
+    已知残余（两处，都是这一层修不了的）：
+
+    1. `wait_for` 只让**调用方**不再等，`getaddrinfo` 仍在线程池里跑到操作系统放弃，连续的
+       慢解析依然会占线程（失败关闭至少把这些请求变成「有日志的失败」而不是静默放行）。
+    2. **TOCTOU 窗口仍在**：判定与真正连接之间仍隔着一次解析，本次改动只保证「判定失败时
+       不放行」，堵不住「判定成功、连接时解析到别的地址」。彻底堵住要把校验过的 IP 钉给传输层
+       （连接字面量 IP + SNI/Host 头），属于传输层改造，不在本次范围内。
     """
     try:
         return [ipaddress.ip_address(host)]
@@ -134,11 +160,19 @@ async def resolve_addresses(host: str) -> list[ipaddress.IPv4Address | ipaddress
             asyncio.to_thread(socket.getaddrinfo, host, None),
             timeout=DNS_RESOLVE_TIMEOUT_SECONDS,
         )
-    except (TimeoutError, asyncio.TimeoutError):
-        logger.warning("域名解析超时，按「无法判定」放行 (host=%s, %.1fs)", host, DNS_RESOLVE_TIMEOUT_SECONDS)
-        return []
-    except OSError:
-        return []
+    except (TimeoutError, asyncio.TimeoutError) as exc:
+        logger.warning(
+            "域名解析超时，按「无法判定」拒绝 (host=%s, %.1fs)；判定与连接各解析一次，"
+            "放行会让攻击者用可控的解析失败绕过地址校验",
+            host,
+            DNS_RESOLVE_TIMEOUT_SECONDS,
+        )
+        raise OutboundResolutionError(
+            f"无法解析出站目标的主机名（解析超时 {DNS_RESOLVE_TIMEOUT_SECONDS:.1f}s，host={host}），按不安全目标拒绝"
+        ) from exc
+    except OSError as exc:
+        logger.warning("域名解析失败，按「无法判定」拒绝 (host=%s): %s", host, exc)
+        raise OutboundResolutionError(f"无法解析出站目标的主机名（host={host}）: {exc}") from exc
 
     addresses: list[ipaddress.IPv4Address | ipaddress.IPv6Address] = []
     for info in infos:
@@ -148,11 +182,20 @@ async def resolve_addresses(host: str) -> list[ipaddress.IPv4Address | ipaddress
             addresses.append(ipaddress.ip_address(literal))
         except ValueError:
             continue
+    if not addresses:
+        # 解析「成功」但没有任何可判定的地址（空答案 / 全是畸形条目）：同样按无法判定处理，
+        # 否则下面那个 for 循环一次都不跑，守卫等于悄悄放行。
+        logger.warning("域名解析没有返回可判定的地址，按「无法判定」拒绝 (host=%s)", host)
+        raise OutboundResolutionError(f"出站目标的主机名没有解析出任何地址（host={host}），按不安全目标拒绝")
     return addresses
 
 
 async def reject_unsafe_target(base_url: str) -> None:
     """出站前检查目标地址，命中则抛 `UnsafeOutboundTargetError`。
+
+    解析失败不在这里兜底：`resolve_addresses` 抛的 `OutboundResolutionError`（父类就是
+    `UnsafeOutboundTargetError`）**原样上抛**——失败关闭。这里若 `except` 一把再放行，
+    等于把上面那份「解析失败也要失败关闭」的判据又打开一次。
 
     调用点必须覆盖全部出站路径（建/改提供商、拉模型、`_build_target` 的对话出站、MCP server），
     少一处就能被绕过。

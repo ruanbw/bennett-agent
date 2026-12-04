@@ -16,6 +16,9 @@ import pytest
 from app.services import network_guard
 from app.services.network_guard import (
     DNS_RESOLVE_TIMEOUT_SECONDS,
+    OutboundResolutionError,
+    UnsafeOutboundTargetError,
+    reject_unsafe_target,
     resolve_addresses,
 )
 
@@ -47,19 +50,41 @@ def test_decimal_ipv4_is_resolved_and_recognized(monkeypatch):
     assert asyncio_run(resolve_addresses("2130706433")) == [_addr("127.0.0.1")]
 
 
-def test_resolution_failure_is_an_empty_list_not_an_exception():
-    """解析失败放行（连也连不上），但不该把异常抛到调用点：那会让一次抖动变成 500。"""
+def test_resolution_failure_fails_closed():
+    """解析失败必须抛 `OutboundResolutionError`，不能返回空列表。
+
+    返回空列表时 `reject_unsafe_target` 的循环一次都不跑，等于放行：攻击者控制的域名只要
+    让守卫这一次解析 SERVFAIL、再让连接那一次解析到内网地址，守卫就形同不存在（DNS rebinding）。
+    """
 
     def _unresolvable(*_args, **_kwargs):  # noqa: ANN002, ANN003
         raise socket.gaierror("name resolution failed")
 
     with pytest.MonkeyPatch.context() as mp:
         mp.setattr(socket, "getaddrinfo", _unresolvable)
-        assert asyncio_run(resolve_addresses("no-such-host.invalid")) == []
+        with pytest.raises(OutboundResolutionError):
+            asyncio_run(resolve_addresses("no-such-host.invalid"))
+
+
+def test_empty_resolution_result_fails_closed(monkeypatch):
+    """解析「成功」但没给出任何地址同样是「无法判定」，不是「安全」。
+
+    这一条是不返回空列表的另一半：只要 `resolve_addresses` 可以返回 `[]`，判定循环就有
+    一条一次都不跑的路径。
+    """
+    monkeypatch.setattr(socket, "getaddrinfo", lambda host, port: [])
+
+    with pytest.raises(OutboundResolutionError):
+        asyncio_run(resolve_addresses("empty.example.com"))
+
+
+def test_resolution_error_is_an_unsafe_target_error():
+    """调用点普遍只 `except UnsafeOutboundTargetError`：新异常必须是它的子类，否则漏网。"""
+    assert issubclass(OutboundResolutionError, UnsafeOutboundTargetError)
 
 
 def test_a_hanging_lookup_is_bounded(monkeypatch):
-    """解析挂住必须有上限。
+    """解析挂住必须有上限，并且超时后失败关闭。
 
     没有超时的时候，解析器不可达会让**每一轮对话**都卡在 `_build_target` 上（首字延迟直接吃满），
     并发一高还会把默认线程池占满，把不相关的 `to_thread` 一起堵住。
@@ -75,7 +100,40 @@ def test_a_hanging_lookup_is_bounded(monkeypatch):
 
     monkeypatch.setattr(socket, "getaddrinfo", _hang)
 
-    assert asyncio_run(resolve_addresses("slow.example.com")) == []
+    # 只断言「超时后失败关闭」，不断言墙钟时间：`asyncio.run` 收尾时会
+    # `shutdown_default_executor()`，仍要等那个 1 秒的线程跑完，测出来的时长不代表超时预算。
+    with pytest.raises(OutboundResolutionError):
+        asyncio_run(resolve_addresses("slow.example.com"))
+
+
+def test_reject_unsafe_target_propagates_resolution_failure(monkeypatch):
+    """端到端：解析失败不许被 `reject_unsafe_target` 吞掉，否则守卫又变成失败开口。"""
+
+    def _unresolvable(*_args, **_kwargs):  # noqa: ANN002, ANN003
+        raise socket.gaierror("Temporary failure in name resolution")
+
+    monkeypatch.setattr(socket, "getaddrinfo", _unresolvable)
+
+    with pytest.raises(UnsafeOutboundTargetError):
+        asyncio_run(reject_unsafe_target("http://attacker-controlled.example/v1"))
+
+
+def test_literal_targets_are_judged_without_dns(monkeypatch):
+    """字面量 IP 不受新判据影响：它们不经解析，直接进分类。
+
+    否则一次解析器故障会把「配置里写死的 192.168.1.10 网关」也判成无法判定。
+    """
+
+    def _explode(*_args, **_kwargs):  # noqa: ANN002, ANN003
+        raise AssertionError("字面量 IP 不该触发 DNS 解析")
+
+    monkeypatch.setattr(socket, "getaddrinfo", _explode)
+
+    # 元数据地址：仍然按元数据族拒绝
+    with pytest.raises(UnsafeOutboundTargetError):
+        asyncio_run(reject_unsafe_target("http://169.254.169.254/v1"))
+    # 公网字面量：正常放行（不受解析失败影响）
+    asyncio_run(reject_unsafe_target("http://93.184.216.34/v1"))
 
 
 def test_timeout_budget_is_short_enough_for_the_hot_path():
