@@ -1,11 +1,10 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import { Loader2 } from 'lucide-react';
 
 import { ChatContainer } from './components/ChatContainer';
 import { ChatProvider } from './components/ChatProvider';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { LoginPage } from './components/LoginPage';
-import { SettingsPage } from './components/SettingsPage';
 import { Sidebar } from './components/Sidebar';
 import { Toaster } from './components/Toaster';
 import { ThemeProvider } from './context/ThemeContext';
@@ -27,6 +26,17 @@ import { notify } from './lib/toast';
 import { cn } from './lib/utils';
 import { startSync, stopSync } from './lib/sync/engine';
 import type { ModelItem } from './types';
+
+/**
+ * 设置页只在打开时才加载。
+ *
+ * 它是全 app 里最重的一块非首屏 UI（分区菜单 + 改密表单 + 偏好开关），静态 import 时
+ * 连未登录用户在登录页就要把它下载并解析完——单 chunk 打包下全站只有一份 bundle，
+ * 不切就只能一起付。
+ */
+const SettingsPage = lazy(() =>
+  import('./components/SettingsPage').then((module) => ({ default: module.SettingsPage }))
+);
 
 /** `useModels` 的 state 形状。必须显式声明：否则 `[]`/`null` 会被推成 `never[]` 与字面量 `null`，写入真实数据时报错。 */
 interface ModelsState {
@@ -480,12 +490,21 @@ function AuthenticatedShell({
       </div>
 
       {settingsOpen && (
-        <SettingsPage
-          onClose={handleCloseSettings}
-          userEmail={userEmail}
-          userRole={userRole}
-          onPasswordChanged={() => onSessionExpired('密码已修改，请用新密码重新登录')}
-        />
+        <Suspense
+          fallback={
+            <div className="bg-background flex h-full w-full items-center justify-center gap-2 text-sm text-muted-foreground">
+              <Loader2 className="size-4 animate-spin" aria-hidden="true" />
+              正在加载设置…
+            </div>
+          }
+        >
+          <SettingsPage
+            onClose={handleCloseSettings}
+            userEmail={userEmail}
+            userRole={userRole}
+            onPasswordChanged={() => onSessionExpired('密码已修改，请用新密码重新登录')}
+          />
+        </Suspense>
       )}
     </div>
   );

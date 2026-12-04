@@ -70,7 +70,7 @@ import { ClarificationInputPopup } from "@/components/assistant-ui/elements/clar
 import { MessageQueueBar } from "@/components/assistant-ui/elements/message-queue-bar";
 import { useApproval } from "@/context/approval-context";
 import { useClarification } from "@/context/clarification-context";
-import { useChatSessionId } from "@/context/chat-session";
+import { useChatSessionId, useChatSessionMessagesLoaded } from "@/context/chat-session";
 import { getDraftStorage, readDraft, shouldClearDraft, writeDraft } from "@/lib/composer-draft";
 import { attachmentUnsupportedMessage } from "@/lib/attachment-labels";
 import { contextExhausted } from "@/lib/chat-message";
@@ -224,7 +224,10 @@ export const Thread: FC<ThreadProps> = ({
   defaultPermissions,
   onCreateSession,
 }) => {
-  const isEmpty = useAuiState(isNewChatView);
+  // 历史还没读完时不把「消息为空」当成空对话：否则切会话的首帧会先闪一屏欢迎语，
+  // IndexedDB 异步回读完成后又被整段替换。
+  const messagesLoaded = useChatSessionMessagesLoaded();
+  const isEmpty = useAuiState(isNewChatView) && messagesLoaded;
   // 输入框已有内容时收起建议：否则点示例会 setText 覆盖用户刚打的草稿
   const composerEmpty = useAuiState((s) => s.composer.isEmpty);
 
@@ -361,7 +364,7 @@ export const Thread: FC<ThreadProps> = ({
           {/* 空对话欢迎语 + 起步建议：新用户不知道这个 agent 能做什么（联网搜索 / 澄清 /
               长上下文），给几条与真实工具能力对应的例子。搜索示例只在能力探针确认
               联网可用时出现；点击只填入，不直接发送。 */}
-          <AuiIf condition={isNewChatView}>
+          <AuiIf condition={(state) => isNewChatView(state) && messagesLoaded}>
             <div className="flex flex-col items-center justify-center text-center my-auto pb-12 select-none">
               <h2 className="text-2xl font-semibold tracking-tight text-foreground mb-2">
                 今天有什么可以帮您？
@@ -1024,7 +1027,7 @@ const AssistantMessage: FC = () => {
 const TurnElapsed: FC<{ elapsedMs: number | null }> = ({ elapsedMs }) => {
   if (elapsedMs === null || !Number.isFinite(elapsedMs)) return null;
   return (
-    <span className="select-none text-[10px] tabular-nums text-muted-foreground/60">
+    <span className="select-none text-[11px] tabular-nums text-muted-foreground">
       · 用时 {formatRunDurationText(Math.max(1000, elapsedMs))}
     </span>
   );
@@ -1117,7 +1120,7 @@ const MessageTimestamp: FC<{ className?: string }> = ({ className }) => {
       dateTime={createdAt.toISOString()}
       title={formatMessageTimeFull(createdAt)}
       className={cn(
-        "text-[10px] tabular-nums text-muted-foreground/60 select-none",
+        "text-[11px] tabular-nums text-muted-foreground select-none",
         className,
       )}
     >

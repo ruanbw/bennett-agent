@@ -126,6 +126,14 @@ export function ChatProvider({
   const permissionDefaults =
     defaultPermissions && defaultPermissions.length > 0 ? defaultPermissions : FALLBACK_DEFAULT_PERMISSIONS;
   const [dbMessages, setDbMessages] = useState<RuntimeMessage[]>([]);
+  /**
+   * 本会话的历史是否已读完。
+   *
+   * `false` 期间界面不把「消息为空」当成空对话——否则切会话的首帧会先闪一屏
+   * 「今天有什么可以帮您？」，IndexedDB 读完才被整段替换。读失败也算读完：
+   * 否则出错时永远停在占位。组件随会话 `key` 重挂，所以不需要手动重置。
+   */
+  const [messagesLoaded, setMessagesLoaded] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const messageSeqRef = useRef(0);
   /**
@@ -308,9 +316,15 @@ export function ChatProvider({
 
   useEffect(() => {
     let active = true;
-    applyDbSnapshot(() => active).catch((err: unknown) => {
-      console.warn('读取会话消息失败:', err);
-    });
+    applyDbSnapshot(() => active)
+      .catch((err: unknown) => {
+        console.warn('读取会话消息失败:', err);
+      })
+      // 成功、被更新一代取代、读失败都算「这一轮读完了」：占位必须能结束，
+      // 否则一条 IndexedDB 异常就会让会话永远显示「加载中」。
+      .finally(() => {
+        if (active) setMessagesLoaded(true);
+      });
     return () => {
       active = false;
     };
@@ -744,8 +758,8 @@ export function ChatProvider({
   });
 
   const sessionContext = useMemo<ChatSessionContextValue>(
-    () => ({ sessionId: currentSessionId, notice, dismissNotice }),
-    [currentSessionId, notice, dismissNotice]
+    () => ({ sessionId: currentSessionId, notice, dismissNotice, messagesLoaded }),
+    [currentSessionId, notice, dismissNotice, messagesLoaded]
   );
 
   return (

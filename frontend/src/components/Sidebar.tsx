@@ -723,8 +723,10 @@ export function Sidebar({
               <div className="sticky top-0 z-30 flex items-center justify-between bg-sidebar pl-4 pr-2.5 pt-4 pb-1">
                 <h3 className="flex items-baseline gap-1.5 text-[11px] font-medium text-muted-foreground/70 select-none">
                   {group.label}
-                  {/* 计数用 sr-only 补单位：读屏听到「今天 3 个会话」，而不是孤零零的数字 */}
-                  <span aria-hidden="true" className="text-[10px] font-normal tabular-nums text-muted-foreground/40">
+                  {/* 计数用 sr-only 补单位：读屏听到「今天 3 个会话」，而不是孤零零的数字。
+                      视觉数字不再叠透明度：`muted-foreground/40` 在浅色下只有 1.7:1，
+                      而 10px 属正常字号（AA 要 4.5:1）；信息本身有意义就不该只为降权牺牲可读性。 */}
+                  <span aria-hidden="true" className="text-[11px] font-normal tabular-nums text-muted-foreground">
                     {group.sessions.length}
                   </span>
                   <span className="sr-only">{group.sessions.length} 个会话</span>
