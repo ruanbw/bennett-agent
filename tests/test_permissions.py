@@ -19,6 +19,7 @@ from app.runtime.permissions import (
     PERMISSION_BY_KEY,
     PERMISSION_PRESETS,
     PERMISSION_SPECS,
+    AgentRunDeps,
     Permission,
     configured_ceiling,
     default_granted,
@@ -222,13 +223,86 @@ def _clear_ceiling_cache():
     reset_ceiling_cache()
 
 
-def test_ceiling_defaults_to_every_permission(monkeypatch):
-    """留空 = 全部允许：不能因为引入上限就悄悄改掉既有部署的行为。"""
+def test_default_ceiling_excludes_execute_manage_and_dangerous():
+    """默认配置（不改任何东西）下，execute / manage / dangerous 都不在授予集合里。
+
+    这是本机制的安全默认：一个被 XSS 的前端在 `POST /api/chat` 里声明
+    `permissions:[read, write, execute, network, external, manage, dangerous]` 曾经能让
+    `sandbox_exec` / `sandbox_reset` 零审批执行——一步关掉整个审批闸门。默认上限保留沙箱读写
+    与联网，但把「跑命令」「重置执行环境」「不可恢复操作不再逐次询问」留给人显式放行。
+    """
+    from app.config import settings
+
+    assert settings.permission_ceiling == "read,write,network,external", "默认值本身就是契约"
+
+    ceiling = configured_ceiling()
+    assert ceiling == {"read", "write", "network", "external"}
+    for key in ("execute", "manage", "dangerous"):
+        assert key not in ceiling, f"{key} 不该在默认上限里"
+    assert not resolve_granted_permissions(["execute", "manage", "dangerous"]) & {
+        "execute",
+        "manage",
+        "dangerous",
+    }, "默认部署下客户端声明这三个键换不到任何东西"
+
+
+def test_ceiling_empty_string_is_a_minimal_subset_not_everything(monkeypatch):
+    """空串不是「全开」：配置缺失/误删时退到最小集合 read+network。
+
+    旧行为（空 = 七个键全开）让「忘了配」与「配成全部放开」在代码里长得一模一样，
+    而默认值不应该替人做「放开 execute/manage/dangerous」这个决定。
+    """
     from app.config import settings
 
     monkeypatch.setattr(settings, "permission_ceiling", "")
 
+    assert configured_ceiling() == frozenset(DEFAULT_PERMISSION_KEYS)
+    assert configured_ceiling() == {"read", "network"}
+
+
+def test_ceiling_all_whitespace_is_also_a_minimal_subset(monkeypatch):
+    """全空白与空串同一条路径：写成一串空格不该被判成「全开」。"""
+    from app.config import settings
+
+    monkeypatch.setattr(settings, "permission_ceiling", "   ")
+
+    assert configured_ceiling() == frozenset(DEFAULT_PERMISSION_KEYS)
+
+
+def test_explicit_full_list_is_the_only_way_to_open_everything(monkeypatch):
+    """要放开全部必须逐项写出来：这是 operator 的一次明确决定，不能由默认值代劳。"""
+    from app.config import settings
+
+    monkeypatch.setattr(settings, "permission_ceiling", "read,write,execute,network,external,manage,dangerous")
+
     assert configured_ceiling() == frozenset(PERMISSION_BY_KEY)
+    assert resolve_granted_permissions(["execute", "manage", "dangerous"]) == {
+        "execute",
+        "manage",
+        "dangerous",
+    }
+
+
+def test_agent_run_deps_defaults_are_capped_by_the_ceiling(monkeypatch):
+    """`AgentRunDeps()` 不带参数时也走同一套上限。
+
+    不带 deps 的调用点（部分测试、evals、未来的内部调用）曾经拿到未经上限裁剪的
+    `DEFAULT_PERMISSIONS`；两处各写一份默认值，上限一收紧就会出现「路由收紧了、兜底路径没紧」
+    的缺口，而闸门只看 deps。
+    """
+    from app.config import settings
+
+    monkeypatch.setattr(settings, "permission_ceiling", "read")
+    reset_ceiling_cache()
+
+    assert AgentRunDeps().permissions == frozenset({"read"})
+
+    # 默认部署：默认授权是 read+network（都在默认上限内），但绝不是「全开」
+    monkeypatch.setattr(settings, "permission_ceiling", "read,write,network,external")
+    reset_ceiling_cache()
+    deps = AgentRunDeps()
+    assert deps.permissions == frozenset(DEFAULT_PERMISSION_KEYS)
+    assert not deps.permissions & {"execute", "manage", "dangerous"}
 
 
 def test_ceiling_drops_declared_permissions_outside_it(monkeypatch):

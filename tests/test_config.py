@@ -832,3 +832,29 @@ def test_production_accepts_fallback_without_provider_key_secret():
     )
 
     assert config.provider_key_secret is None
+
+
+# ---------------------------------------------------------------------
+# 权限上限的默认值（最小权限）
+# ---------------------------------------------------------------------
+def test_permission_ceiling_default_excludes_execute_manage_and_dangerous():
+    """默认上限保留沙箱读写与联网，但不含 execute / manage / dangerous。
+
+    这一条为什么放在配置层钉：`permission_ceiling` 的默认值曾经是空串，而
+    `configured_ceiling()` 把空串解释成「七个键全开」——于是任何客户端只要在
+    `POST /api/chat` 里声明 `permissions:[..., "manage"]`，`sandbox_reset` 就零审批执行。
+    默认值本身是安全策略的一部分，改它等于改攻击面，所以要有回归锁。
+    """
+    config = Settings(_env_file=None)
+
+    assert config.permission_ceiling == "read,write,network,external"
+
+
+def test_permission_ceiling_can_be_narrowed_to_nothing_grantable():
+    """显式设成单个键时按原样保留；空串不再有「全开」这个特殊含义。"""
+    config = Settings(permission_ceiling="read", _env_file=None)
+    assert config.permission_ceiling == "read"
+
+    blank = Settings(permission_ceiling="", _env_file=None)
+    assert blank.permission_ceiling == "", "配置层不改写输入，空值的语义由 configured_ceiling 决定"
+

@@ -1101,8 +1101,16 @@ def test_retry_backoff_is_capped_exponential_with_full_jitter():
 
 
 async def test_stream_chat_events_passes_permissions_into_agent_deps(monkeypatch):
-    """权限从请求体到审批闸门的接线：少这一跳，用户选择器就只是装饰。"""
-    from app.runtime.permissions import AgentRunDeps
+    """权限从请求体到审批闸门的接线：少这一跳，用户选择器就只是装饰。
+
+    上限在用例里显式放开：默认上限不含 `execute`（最小权限，见 `tests/test_permissions.py`），
+    而这里要验的是「请求体里的键有没有原样走到 deps」，不是上限裁剪。
+    """
+    from app.config import settings
+    from app.runtime.permissions import AgentRunDeps, reset_ceiling_cache
+
+    monkeypatch.setattr(settings, "permission_ceiling", "read,write,execute,network,external")
+    reset_ceiling_cache()
 
     captured: dict[str, object] = {}
 

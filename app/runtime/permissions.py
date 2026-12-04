@@ -214,15 +214,21 @@ def reset_ceiling_cache() -> None:
 
 
 def configured_ceiling() -> frozenset[str]:
-    """本部署允许授予的权限上限（`PERMISSION_CEILING`，缺省全部）。
+    """本部署允许授予的权限上限（`PERMISSION_CEILING`）。
 
     这条策略补的是一个结构性缺口：`permissions` 由客户端在请求体里声明，而服务端不保存
     「谁批准过什么」。同一个源里的脚本（XSS）与用户在服务端眼里是同一个 cookie，所以
     「用户意图」没法由客户端证明——能兜底的只有一条**用户改不动的策略**。
 
+    空值不等于「全部允许」：配置缺失、被误删、或只写了一串空白时，退到最小集合
+    `DEFAULT_PERMISSION_KEYS`（read + network），而不是把七个键全开。理由很直接——旧的
+    「留空 = 全开」让任何客户端只要在 `POST /api/chat` 里声明
+    `permissions:[..., "manage", "dangerous"]` 就能让 `sandbox_reset` / `sandbox_exec`
+    零审批执行，一个被 XSS 的前端一步就关掉了整个审批闸门。要放开全部必须**显式逐项列出**
+    七个键：这条策略的价值在于「必须是人的一次明确决定」，默认值不能替人做决定。
+
     上限之内仍然信任客户端：真正的修法是扩展权限时再认证（step-up），那是产品级改动，
-    这里只把「无界」变成「有界」。面向公网或共享部署时建议把 `manage`（重置执行环境）
-    与 `dangerous`（不可恢复操作不再逐次询问）从上限里去掉。
+    这里只把「无界」变成「有界」。
 
     未知键忽略并告警而不是抛错：写错一个词不该让服务启动不了，但也不能静默当成
     「这一档不用检查」——那正好是失败开口的方向。
@@ -237,7 +243,8 @@ def configured_ceiling() -> frozenset[str]:
 
     raw = (getattr(settings, "permission_ceiling", "") or "").strip()
     if not raw:
-        _CEILING_CACHE = frozenset(PERMISSION_BY_KEY)
+        # 空串 / 全空白：配置缺失或写坏了，按最小权限走（不是「全开」）。
+        _CEILING_CACHE = DEFAULT_PERMISSIONS
         return _CEILING_CACHE
 
     ceiling: set[str] = set()
@@ -259,8 +266,8 @@ def configured_ceiling() -> frozenset[str]:
 def default_granted() -> frozenset[str]:
     """未显式声明时的默认授权，同样受上限约束。
 
-    闸门在没有 deps（老调用点、部分测试）时也读这份值；两处若各写一遍，上限一收紧就会出现
-    「请求路径收紧了、兜底路径没紧」的缺口。
+    `AgentRunDeps` 的 `default_factory` 与请求路径上的「未传 `permissions`」都读这一份：
+    两处若各写一遍，上限一收紧就会出现「请求路径收紧了、兜底路径没紧」的缺口。
     """
     return DEFAULT_PERMISSIONS & configured_ceiling()
 
@@ -324,7 +331,10 @@ class AgentRunDeps:
     并发请求都不会共享隐式状态；审批闸门通过 `ctx.deps.permissions` 读取。
     """
 
-    permissions: frozenset[str] = field(default_factory=lambda: DEFAULT_PERMISSIONS)
+    # 默认值走 `default_granted()` 而不是直接给 `DEFAULT_PERMISSIONS`：不带 deps 的调用点
+    # （部分测试、evals、未来的内部调用）也必须是「请求路径那套上限裁过的集合」。两处各写一遍
+    # 的话，上限一收紧就会出现「路由收紧了、兜底路径没紧」的缺口——而闸门只看 deps。
+    permissions: frozenset[str] = field(default_factory=default_granted)
 
 
 __all__ = [

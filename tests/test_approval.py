@@ -33,7 +33,8 @@ from pydantic_ai.models.function import AgentInfo, DeltaToolCall, FunctionModel
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.usage import RunUsage
 
-from app.runtime.permissions import AgentRunDeps
+from app.config import settings
+from app.runtime.permissions import AgentRunDeps, reset_ceiling_cache
 from app.schemas.chat import ChatMessage, ReplayedToolCall
 from app.services.approval_flow import build_approval_event
 from app.services.chat_service import build_resume_results_for, convert_chat_history
@@ -50,6 +51,25 @@ from app.tools.registry import RiskLevel
 #: 写成别名是为了让签名与 `pydantic_ai.models.function.StreamFunctionDef` 对齐——
 #: `object` 不行，那让整个假模型与真协议脱钩，改协议时不会报错。
 StreamChunk = str | dict[int, DeltaToolCall]
+
+
+@pytest.fixture(autouse=True)
+def _open_permission_ceiling(monkeypatch):
+    """把上限放开：本文件测的是**闸门语义**，不是上限。
+
+    默认上限（`read,write,network,external`）刻意不含 `execute` / `manage` / `dangerous`，
+    而这里的用例大量围绕 `sandbox_exec` 的 `execute` 与 `sandbox_reset` 的 `manage` 展开。
+    不放开的话，「审批卡带上了哪些权限」这类断言会变成在测上限而无关于闸门。
+    上限自身的行为由 `tests/test_permissions.py` 与本文件两条 `*_ceiling` 用例单独钉住。
+    """
+    monkeypatch.setattr(
+        settings,
+        "permission_ceiling",
+        "read,write,execute,network,external,manage,dangerous",
+    )
+    reset_ceiling_cache()
+    yield
+    reset_ceiling_cache()
 
 
 # ---------------------------------------------------------------------
