@@ -14,10 +14,13 @@ on:
       - '.github/workflows/docs.yml'
   workflow_dispatch:
 
+# 工作流级只留读权限：`pages: write` / `id-token: write` 是**部署 job 专属**的能力，
+# 提到工作流级等于让每个 job（包括只跑 npm ci + 构建的 build）都拿到一个能写 Pages、
+# 能换取 OIDC 令牌的 token。构建 job 会执行仓库里的代码（postinstall、构建脚本），
+# 那是整条流水线里最可能被利用的一环——它不该同时握有发布能力。
+# 最小权限写在真正需要它的 job 上（见 deploy）。
 permissions:
   contents: read
-  pages: write
-  id-token: write
 
 # 同一 ref 只保留最新一轮：PR 上连续推送不必排长队；
 # 按 ref 分组也避免 PR 的构建取消 master 正在进行的部署。
@@ -25,21 +28,26 @@ concurrency:
   group: pages-${{ github.ref }}
   cancel-in-progress: true
 
+# `uses:` 全部钉到 40 位 SHA（理由与升级流程见 ci.yml 顶部同名注释）：
+# tag 可移动，SHA 不可移动。行尾注释保留版本号便于判断何时升级。
 jobs:
   build:
     name: 构建 VitePress
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    permissions:
+      # 构建只需要读仓库。写 HTML 产物走 artifact 上传，不需要 Pages 权限。
+      contents: read
     defaults:
       run:
         working-directory: docs
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           # VitePress 的 lastUpdated 走 git log；浅克隆会让未改动文件显示不出日期。
           fetch-depth: 0
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 22
           cache: npm
@@ -57,7 +65,7 @@ jobs:
         # 死链、frontmatter 错误、未解析的图片都会让 build 非 0 退出。
         run: npm run build
 
-      - uses: actions/upload-pages-artifact@v3
+      - uses: actions/upload-pages-artifact@56afc609e74202658d3ffba0e8f6dda462b719fa # v3
         with:
           path: docs/.vitepress/dist
 
@@ -67,9 +75,16 @@ jobs:
     # PR 只验证构建，不部署：fork 也没有 Pages 写权限。
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
+    # 部署 job 才是唯一需要发布能力的地方：写 Pages、用 OIDC 证明「我是这个工作流」。
+    # `id-token: write` 换来的是短期凭证，但它同时意味着这个 job 里跑的代码可以
+    # 冒充本仓库去换取云上信任——所以它只出现在这里，不出现在 build。
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
       - id: deployment
-        uses: actions/deploy-pages@v4
+        uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e # v4

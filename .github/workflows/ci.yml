@@ -18,6 +18,19 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+# ## 为什么 `uses:` 全是 40 位 SHA 而不是 `@v4`
+#
+# tag 与分支都是**可移动**的：任何人（包括上游仓库被接管、账号被盗、或者维护者按
+# 惯例 force-push 一个「安全补丁」）都能把 `v4` 指到任意提交，而工作流下一次运行
+# 就会执行那个提交里的代码——它在 runner 上持有 GITHUB_TOKEN 与全部 secrets。
+# SHA 是内容寻址的：改它就必须换 SHA，于是「你审过的代码」和「实际跑的代码」是同一份。
+#
+# 行尾注释保留版本号，便于人工判断该不该升级。升级时按同一流程取 SHA，不要凭记忆写：
+#
+#   git ls-remote https://github.com/<owner>/<repo> 'refs/tags/v4' 'refs/tags/v4^{}'
+#
+# 注解 tag 要取 `^{}` 那一行的 SHA（那是提交本体，不是 tag 对象）。
+
 jobs:
   backend:
     name: 后端（ruff + pytest）
@@ -27,9 +40,9 @@ jobs:
     # Redis 用进程内 fakeredis，数据库、对象存储、沙箱都不连。
     # 因此这里**不启动任何 service**——起服务只会掩盖「用例偷偷连了真实依赖」。
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - uses: astral-sh/setup-uv@v5
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
         with:
           enable-cache: true
 
@@ -56,6 +69,44 @@ jobs:
         # 覆盖率地板只在这里设：写进 addopts 会让本地跑单个测试文件也失败。
         run: uv run pytest --cov-fail-under=70
 
+  deploy-config:
+    # 「能构建、能过配置校验」必须在合并前就成立。
+    #
+    # 这条 job 存在的理由：`docker-compose.yml` / `docker-compose.secrets.yml` /
+    # `Dockerfile` 的错法几乎都是**语法级**的（缩进、叠加文件引用了未定义的 secret、
+    # 路径写错），而这类错误在部署那一刻才暴露，成本远高于在 PR 上跑 30 秒。
+    # `docker compose config -q` 会把两个文件合并、展开 `${...}` 插值、并校验
+    # secrets/volumes 的引用关系——正好覆盖「叠加文件有没有接上」这件事。
+    #
+    # **不接触任何真实密钥**：下面用 .env.example 当 env、用一次性随机值生成 secrets/，
+    # 全是临时文件且不进镜像层（.dockerignore 已排除 .env 与 secrets）。
+    name: 部署配置可构建（镜像 + compose）
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: 准备 env
+        # base compose 用 `${POSTGRES_PASSWORD:?...}` 做插值，缺了它 `config` 直接报错。
+        # .env.example 里的占位值足够让插值通过——这条 job 验的是配置形状，不是连通性。
+        run: cp .env.example .env
+
+      - name: 生成一次性密钥文件
+        # 叠加文件对每个 secret 都写了 `file: ./secrets/<name>`；文件不存在时
+        # `config` 会拒绝解析。这里用随机值现场生成，验完即弃（runner 一次性）。
+        run: bash scripts/setup_secrets.sh --force
+
+      - name: 构建镜像
+        run: docker build -t bennett-agent:ci .
+
+      - name: compose 配置校验（base）
+        run: docker compose --profile app config -q
+
+      - name: compose 配置校验（叠加密钥文件）
+        # 这条才是重点：单独校验 base 抓不到「叠加文件引用了拼错的 secret 名」
+        # 或「两份文件的服务名对不上」。
+        run: docker compose -f docker-compose.yml -f docker-compose.secrets.yml --profile app config -q
+
   quality:
     # 评测框架自己的测试必须**不依赖任何服务**：它要是需要 Postgres 才能跑，
     # 就没人会在改评测逻辑时跑它，而评测逻辑坏了会让后面所有结论失真。
@@ -64,9 +115,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - uses: astral-sh/setup-uv@v5
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
         with:
           enable-cache: true
 
@@ -84,9 +135,9 @@ jobs:
       run:
         working-directory: frontend
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 22
           cache: npm
@@ -122,9 +173,9 @@ jobs:
       run:
         working-directory: admin-frontend
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 22
           cache: npm

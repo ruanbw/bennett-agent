@@ -34,10 +34,18 @@
 #
 # ## 用法
 #
-#   cp .env.example .env      # 至少填 AUTH_SECRET / LITELLM_API_BASE / LITELLM_API_KEY
-#   docker compose --profile app up -d --build      # 生产：全部服务
+#   cp .env.example .env      # 只放非密钥配置（地址 / 开关 / 模型名）
 #   docker compose up -d                            # 开发：只起依赖
-#   docker compose logs -f app
+#
+# 生产（全部服务）：密钥走文件挂载，**不写进 .env**
+#
+#   bash scripts/setup_secrets.sh                   # 生成 secrets/*（权限 600）
+#   docker compose -f docker-compose.yml -f docker-compose.secrets.yml \
+#     --profile app up -d --build
+#
+# 不加叠加文件也可以起（`docker compose --profile app up -d --build`），此时密钥只能
+# 走 .env，也就是**留在进程环境里**（docker inspect / /proc/1/environ 可读）。那条路径
+# 保留是为了不破坏演示与本地全栈调试，不是生产推荐做法，见最后一段。
 #
 # 数据库/Redis/对象存储的数据都在命名卷里，`docker compose down` 不会删（加 `-v` 才会）。
 # 注意 `down -v` 会同时删掉对象存储里的沙箱产物与全部会话。
@@ -198,9 +206,23 @@ services:
     env_file:
       # 环境变量从 .env 加载（注意：env_file 只是把文件里的键值设成容器环境变量）。
       # 这与逐条写在 `environment:` 里没有区别——两者都会出现在 `docker inspect`、
-      # `docker exec env`、崩溃转储里，也都会被容器内任意子进程继承。
-      # 真正不能进环境的只有密钥：那部分请用 secret 文件挂载（把 SETTINGS_SECRETS_DIR
-      # 指向挂载目录，见 .env.example），不要写进 .env。
+      # `docker exec cat /proc/1/environ`、崩溃转储里，也都会被容器内任意子进程继承。
+      #
+      # 所以 **.env 只放非密钥配置**（地址、开关、超时、模型名）。
+      #
+      # 密钥（AUTH_SECRET / PROVIDER_KEY_SECRET / DATABASE_URL / LITELLM_API_KEY /
+      # TAVILY_API_KEY / S3_ACCESS_KEY / S3_SECRET_KEY）走文件挂载，生产用叠加文件：
+      #
+      #   docker compose -f docker-compose.yml -f docker-compose.secrets.yml \
+      #     --profile app up -d --build
+      #
+      # 叠加文件把 /run/secrets 挂进容器（`SETTINGS_SECRETS_DIR=/run/secrets`）、
+      # 并把这些同名环境变量**置空**，于是它们的值只存在于宿主上一个 600 权限的文件里，
+      # 不再出现在进程环境。为什么必须置空、以及 `POSTGRES_PASSWORD` 为什么仍要留在
+      # .env 里（只用于下面那行插值），见 docker-compose.secrets.yml 的注释。
+      #
+      # 不起叠加文件时行为完全不变：`docker compose up -d` 的开发流程不受影响，
+      # 也不会要求 secrets/ 目录里存在任何文件。
       - .env
     environment:
       # 服务地址与宿主机直跑不同，只能在这里覆盖。

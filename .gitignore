@@ -34,6 +34,14 @@ frontend/brand/.*.png
 !.env.example
 !frontend/.env
 
+# 部署密钥目录（docker-compose.secrets.yml 把这里的内容挂成 /run/secrets）。
+# 生产密钥是**文件**而不是 .env 里的一行：文件可以 chmod 600、不进进程环境、不进镜像层。
+# 整个目录忽略，只放行说明文档——README 里只有文件名与用途，没有任何值。
+# 写 `secrets/*` 而不是 `secrets/`：忽略目录本身会让 git 连 .gitignore 规则都没机会回溯，
+# 而逐项忽略的具体文件很难在新增密钥时记全。
+secrets/*
+!secrets/README.md
+
 # agent
 .pi
 .pi-loop
@@ -69,3 +77,4 @@ docs/.vitepress/cache/
 docs/.vitepress/dist/
 .coverage
 .coverage.*
+.alma-snapshots
