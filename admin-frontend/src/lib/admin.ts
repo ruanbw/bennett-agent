@@ -121,14 +121,52 @@ export class AdminApiError extends Error {
   }
 }
 
+/**
+ * 管理端数据请求的超时（毫秒）。
+ *
+ * 此前 `request()` 从不传 `timeoutMs`：`apiFetch` 在没有超时的时候把生死交给浏览器，
+ * 反代建连挂住、上游 TCP 半开、云 LB 黑洞时 fetch 永不 settle，管理面板就停在永久
+ * loading——用户既拿不到错误、也没有重试入口，只能刷新页面（而刷新后又卡在同一处）。
+ *
+ * 20s 宽于正常最慢的管理接口（用户列表分页、同步上游模型的**启动**那一段），又明显
+ * 短于耐心。比认证的 15s（`AUTH_TIMEOUT_MS`）宽松是有意的：登录是用户正盯着的动作，
+ * 该更早给结论；数据请求允许慢一点，但同样不能无限等。
+ */
+export const ADMIN_REQUEST_TIMEOUT_MS = 20_000;
+
+/** 超时的用户文案：与「后端拒绝」区分开，用户才知道该重试而不是去改数据。 */
+export const ADMIN_TIMEOUT_MESSAGE = `请求超时：服务器 ${ADMIN_REQUEST_TIMEOUT_MS / 1000} 秒内没有响应，请稍后重试`;
+
+/**
+ * 是否是「超时/中断」。
+ *
+ * `AbortSignal.timeout` 抛的是 name 为 `TimeoutError` 的 DOMException；老 WebView 走
+ * `api.ts` 里的降级实现，中止原因同样是 TimeoutError。顺带认 `AbortError`：部分浏览器
+ * 把它当成同一种中止，漏判就会退回那句没有信息量的兜底文案。
+ */
+function isTimeoutError(error: unknown): boolean {
+  const name = (error as { name?: unknown } | null)?.name;
+  return name === 'TimeoutError' || name === 'AbortError';
+}
+
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
-  const response = await apiFetch(path, {
-    ...init,
-    headers: {
-      ...(init?.body ? { 'Content-Type': 'application/json' } : {}),
-      ...(init?.headers ?? {}),
-    },
-  });
+  let response: Response;
+  try {
+    response = await apiFetch(path, {
+      ...init,
+      // 每个管理端数据请求都必须带超时：漏传一次，那个面板就会在反代挂住时永久 loading
+      timeoutMs: ADMIN_REQUEST_TIMEOUT_MS,
+      headers: {
+        ...(init?.body ? { 'Content-Type': 'application/json' } : {}),
+        ...(init?.headers ?? {}),
+      },
+    });
+  } catch (error) {
+    // 超时不是 HTTP 响应，没有 status/detail 可翻译：直接上抛的话 `describeFailure`
+    // 只能回「操作失败，请稍后重试」，用户分不清是网络卡了还是后端拒绝了。
+    if (isTimeoutError(error)) throw new AdminApiError(ADMIN_TIMEOUT_MESSAGE, 408);
+    throw error;
+  }
 
   if (!response.ok) {
     // 403 的 detail 是框架给的 "Forbidden"，翻成用户能懂的话；其余沿用后端文案

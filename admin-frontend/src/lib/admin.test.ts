@@ -1,19 +1,36 @@
-import { describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import {
+  ADMIN_REQUEST_TIMEOUT_MS,
+  ADMIN_TIMEOUT_MESSAGE,
   AdminApiError,
   buildModelPayload,
   buildProviderPayload,
   clampUsersOffset,
+  createProvider,
   CUSTOM_PRESET_KEY,
+  deleteProvider,
   describeAdminError,
   describeFailure,
   describeProviderSync,
   filterAdminModels,
   formatContextWindow,
+  listProviders,
+  listUsers,
   type ModelDraft,
   type ProviderDraft,
 } from './admin';
+
+/**
+ * `request()` 的超时只有把 `./api` 的 `apiFetch` 换掉才观察得到（断言「到底传了什么」）。
+ * 用 `importOriginal` 只替换 `apiFetch`，其余（`readErrorDetail` 等）保持真实实现。
+ */
+const apiMock = vi.hoisted(() => ({ apiFetch: vi.fn() }));
+
+vi.mock('./api', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('./api')>();
+  return { ...actual, apiFetch: apiMock.apiFetch };
+});
 import { pageWindow } from '../components/admin/table-parts';
 import {
   MAX_MODEL_DISPLAY_NAME_CHARS,
@@ -433,5 +450,86 @@ describe('clampUsersOffset / 分页越界的实际场景', () => {
     const requested = 20; // 管理员原本停在第 2 页
     const clamped = clampUsersOffset(requested, pageSize, total);
     expect(Math.floor(clamped / pageSize)).toBe(0);
+  });
+});
+
+describe('管理端请求超时', () => {
+  beforeEach(() => {
+    apiMock.apiFetch.mockReset();
+  });
+
+  /** 一次成功的 JSON 响应：`request()` 会读 `status` 与 `json()`。 */
+  const jsonResponse = (body: unknown) =>
+    new Response(JSON.stringify(body), {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    });
+
+  it('读接口把 ADMIN_REQUEST_TIMEOUT_MS 传给 apiFetch（否则反代挂住时面板永久 loading）', async () => {
+    apiMock.apiFetch.mockResolvedValue(jsonResponse([]));
+
+    await listProviders();
+
+    expect(apiMock.apiFetch).toHaveBeenCalledTimes(1);
+    const [path, init] = apiMock.apiFetch.mock.calls[0];
+    expect(path).toBe('/api/admin/providers');
+    expect(init.timeoutMs).toBe(ADMIN_REQUEST_TIMEOUT_MS);
+  });
+
+  it('写接口（POST/PATCH/DELETE）同样带超时，且保留既有的请求体与头部处理', async () => {
+    apiMock.apiFetch.mockResolvedValue(jsonResponse({ id: 'p1' }));
+
+    await createProvider({ name: 'DeepSeek', base_url: 'https://api.deepseek.com' });
+
+    const [path, init] = apiMock.apiFetch.mock.calls[0];
+    expect(path).toBe('/api/admin/providers');
+    expect(init.method).toBe('POST');
+    expect(init.timeoutMs).toBe(ADMIN_REQUEST_TIMEOUT_MS);
+    expect(init.headers).toMatchObject({ 'Content-Type': 'application/json' });
+
+    apiMock.apiFetch.mockReset();
+    apiMock.apiFetch.mockResolvedValue(new Response(null, { status: 204 }));
+    await deleteProvider('p1');
+
+    const [deletePath, deleteInit] = apiMock.apiFetch.mock.calls[0];
+    expect(deletePath).toBe('/api/admin/providers/p1');
+    expect(deleteInit.method).toBe('DELETE');
+    expect(deleteInit.timeoutMs).toBe(ADMIN_REQUEST_TIMEOUT_MS);
+  });
+
+  it('带查询串的接口也带超时', async () => {
+    apiMock.apiFetch.mockResolvedValue(jsonResponse({ items: [], total: 0, limit: 20, offset: 0 }));
+
+    await listUsers({ query: 'ab', status: 'active', limit: 20, offset: 20 });
+
+    const [path, init] = apiMock.apiFetch.mock.calls[0];
+    expect(path).toBe('/api/admin/users?query=ab&status=active&limit=20&offset=20');
+    expect(init.timeoutMs).toBe(ADMIN_REQUEST_TIMEOUT_MS);
+  });
+
+  it('超时被翻成可读的中文提示，而不是原始 DOMException / Failed to fetch', async () => {
+    apiMock.apiFetch.mockRejectedValue(new DOMException('signal timed out', 'TimeoutError'));
+
+    await expect(listProviders()).rejects.toMatchObject({
+      name: 'AdminApiError',
+      status: 408,
+      message: ADMIN_TIMEOUT_MESSAGE,
+    });
+    // 面板统一走 describeFailure：AdminApiError 直接展示它自己的文案
+    await expect(listProviders().catch(describeFailure)).resolves.toBe(ADMIN_TIMEOUT_MESSAGE);
+    expect(ADMIN_TIMEOUT_MESSAGE).toContain('超时');
+  });
+
+  it('AbortError 同样按超时处理（部分浏览器把中止报成 AbortError）', async () => {
+    apiMock.apiFetch.mockRejectedValue(new DOMException('aborted', 'AbortError'));
+
+    await expect(listProviders().catch(describeFailure)).resolves.toBe(ADMIN_TIMEOUT_MESSAGE);
+  });
+
+  it('普通网络故障原样上抛，不被误标成超时（两种情况该给的下一步不同）', async () => {
+    const boom = new TypeError('Failed to fetch');
+    apiMock.apiFetch.mockRejectedValue(boom);
+
+    await expect(listProviders()).rejects.toBe(boom);
   });
 });
