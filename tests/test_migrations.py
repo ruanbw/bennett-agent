@@ -31,17 +31,21 @@ def _script_directory() -> ScriptDirectory:
     return ScriptDirectory.from_config(cfg)
 
 
-def test_migration_chain_is_single_linear_chain_with_the_tombstone_gc_head():
+def test_migration_chain_is_single_linear_chain_with_the_latest_head():
     """迁移链必须是一条单链（无分叉多头），头是最后一个增量脚本。"""
     script = _script_directory()
 
-    assert script.get_heads() == ["0002_sync_tombstone_gc"]
+    assert script.get_heads() == ["0003_sanitize_context_window"]
 
-    # walk 从 base 到 head 恰好一条链：baseline 没有 down_revision，增量接在它后面。
+    # walk 从 base 到 head 恰好一条链：每个增量接在前一个后面。
     walked = list(script.walk_revisions())
-    assert [rev.revision for rev in walked] == ["0002_sync_tombstone_gc", "0001_baseline"]
+    assert [rev.revision for rev in walked] == [
+        "0003_sanitize_context_window",
+        "0002_sync_tombstone_gc",
+        "0001_baseline",
+    ]
     assert walked[-1].down_revision is None
-    assert walked[0].down_revision == "0001_baseline"
+    assert walked[0].down_revision == "0002_sync_tombstone_gc"
 
 
 def test_baseline_module_exports_alembic_identifiers():
@@ -58,6 +62,13 @@ def test_tombstone_gc_module_exports_alembic_identifiers():
 
     assert module.revision == "0002_sync_tombstone_gc"
     assert module.down_revision == "0001_baseline"
+
+
+def test_context_window_cleanup_module_exports_alembic_identifiers():
+    module = importlib.import_module("migrations.versions.0003_sanitize_context_window")
+
+    assert module.revision == "0003_sanitize_context_window"
+    assert module.down_revision == "0002_sync_tombstone_gc"
 
 
 class _RecordingBind:
@@ -163,6 +174,35 @@ def test_tombstone_gc_downgrade_drops_only_the_new_objects():
         "ALTER TABLE conversation DROP COLUMN IF EXISTS tombstoned_at",
     ]
     assert not [statement for statement in recorded.statements if "DELETE FROM conversation" in statement]
+
+
+def test_context_window_cleanup_nulls_only_unusably_small_windows():
+    """低于 4096 的窗口置 NULL（未知），让这些模型恢复可用；正常窗口一行不动。
+
+    改 schema 校验只能挡住新写入；库里已有的 1024/2048 仍会让该模型每轮都判超限。
+    置 NULL 会退回「窗口未知就放行」的路径，是可逆的；删模型则是不可逆的功能损失。
+    """
+    module = importlib.import_module("migrations.versions.0003_sanitize_context_window")
+    recorded = _RecordingBind(True)
+
+    with patch.object(module.op, "get_bind", return_value=recorded):
+        module.upgrade()
+
+    assert recorded.statements == [
+        "UPDATE provider_model SET context_window = NULL WHERE context_window IS NOT NULL AND context_window < 4096"
+    ]
+    assert ";" not in recorded.statements[0]
+
+
+def test_context_window_cleanup_downgrade_restores_nothing():
+    """原值已被证明不可用，也没有地方保存它；降级必须是空操作而不是猜一个值。"""
+    module = importlib.import_module("migrations.versions.0003_sanitize_context_window")
+    recorded = _RecordingBind(True)
+
+    with patch.object(module.op, "get_bind", return_value=recorded):
+        module.downgrade()
+
+    assert recorded.statements == []
 
 
 def _env_py_source() -> str:
