@@ -11,7 +11,7 @@ import logging
 from typing import Any
 from urllib.parse import urlsplit
 
-from app.services.metrics import metrics
+from app.services.metrics import REQUEST_BODY_TOO_LARGE_TOTAL, metrics
 
 logger = logging.getLogger(__name__)
 
@@ -33,6 +33,9 @@ def _declared_content_length(scope: dict[str, Any]) -> int | None:
 
 
 async def _send_413(send: Any) -> None:
+    # 正常路径的 413 也要计数：否则 `request_body_too_large_total` 只在「响应已开始、只能断连」
+    # 那一支增长，超限突发时面板上看不出真正的量级（那一支在线上几乎不发生）。
+    metrics.increment(REQUEST_BODY_TOO_LARGE_TOTAL, phase="before_response_started")
     body = json.dumps({"detail": "请求体过大，已拒绝"}, ensure_ascii=False).encode("utf-8")
     await send(
         {
@@ -96,6 +99,15 @@ class MaxBodySizeMiddleware:
             # 端点），此时只能让连接按异常关闭。
             if not response_started:
                 await _send_413(send)
+                return
+            # 静默断连等于「客户端看到半截响应就没了、服务端零线索」：既没法定位是哪个端点
+            # 在读 body，也没法和网络抖动区分。响应已经发出，413 补不了，至少留下日志与指标。
+            logger.warning(
+                "请求体超过上限 %d 字节，但响应已开始：只能关闭连接（path=%s）",
+                self.max_bytes,
+                scope.get("path", ""),
+            )
+            metrics.increment(REQUEST_BODY_TOO_LARGE_TOTAL, phase="after_response_started")
 
 
 # ---------------------------------------------------------------------

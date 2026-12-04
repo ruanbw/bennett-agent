@@ -209,6 +209,13 @@ TOOL_EXECUTIONS_TOTAL = "tool_executions_total"
 #: 备用模型切换。标签：`from`、`to`。
 FALLBACKS_TOTAL = "model_fallbacks_total"
 
+#: 请求体超过 `max_request_body_bytes` 被拒。标签：`phase`（before_response_started /
+#: after_response_started）。必须独立成一条指标而不是并进 `http_requests_total`：后者只按
+#: 状态码的百位分类，而 `phase="after_response_started"` 这一支**连状态码都没有**（响应已经发出，
+#: 连接只能直接断），在 `http_requests_total` 里根本无处可记；混进 4xx/5xx 分类又会让「超限」
+#: 与「鉴权失败」「服务端错误」共享一个标签值，超限突发在面板上就消失在其中。
+REQUEST_BODY_TOO_LARGE_TOTAL = "request_body_too_large_total"
+
 #: 因标签组合超限被丢弃的样本数。标签：`metric`（被丢弃样本所属的指标名）。
 #: 它由导出端点直接从注册表的 `_dropped` 渲染，**不经过 `increment`**：走 `increment`
 #: 自己也要占一条序列，满额时它自己就会被丢掉，等于「报警器跟着一起静默」。
@@ -227,6 +234,7 @@ __all__ = [
     "METRICS_SERIES_DROPPED_TOTAL",
     "MetricSample",
     "MetricsRegistry",
+    "REQUEST_BODY_TOO_LARGE_TOTAL",
     "TOOL_EXECUTIONS_TOTAL",
     "metrics",
 ]

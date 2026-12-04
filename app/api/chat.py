@@ -5,6 +5,7 @@
 from contextlib import AsyncExitStack
 from typing import Any
 
+import anyio
 from fastapi import APIRouter, Depends, HTTPException
 from sse_starlette.event import ServerSentEvent
 from sse_starlette.sse import EventSourceResponse
@@ -40,19 +41,61 @@ SSE_SEND_TIMEOUT_SECONDS = 30.0
 _limiter: object | None = None
 
 
+class InflightSlotReleaser:
+    """在途流名额的释放器：响应生命周期与生成器 `finally` 都会调，必须幂等。
+
+    为什么不能只靠生成器：客户端如果在首个 `__anext__` 之前断开，body iterator 一次都没启动，
+    `aclose()` 对未启动的异步生成器是空操作、GC 也不会去跑它的 `finally`，名额再也回不来——TTL
+    900s 内攒满 `CHAT_MAX_INFLIGHT_STREAMS` 次，该账号就永久 429。所以真正的兜底挂在响应对象上。
+    """
+
+    __slots__ = ("_released", "_stack")
+
+    def __init__(self, stack: AsyncExitStack) -> None:
+        self._stack = stack
+        self._released = False
+
+    @property
+    def released(self) -> bool:
+        return self._released
+
+    async def release(self) -> None:
+        """归还名额；重复调用是空操作（多还一次就是替别的流 DECR）。"""
+        if self._released:
+            return
+        # 先置位再 await：两者之间没有检查点，并发走到这里也只会有一个真正执行 aclose。
+        self._released = True
+        # 客户端断开时本次任务已被取消，普通 await 会在下一个检查点再次被取消、归还就丢了；
+        # 屏蔽取消范围只为把计数还回去（与 `inflight_stream_slot` 收尾同一理由）。
+        with anyio.CancelScope(shield=True):
+            await self._stack.aclose()
+
+
 class ChatEventSourceResponse(EventSourceResponse):
     """剥掉 sse-starlette 强制写入的 `Connection: keep-alive`（HTTP/2 禁止该标头，网关会重置流）。
     库在合并 headers 之后仍无条件写入（3.5.0 sse.py:317），只能从 `raw_headers` 删；改 `SSE_HEADERS` 拦不住。
+
+    另外把在途名额的释放挂到**响应对象**的生命周期上（`__call__` 的 finally）：生成器的 finally
+    只在「迭代已经开始」时才保证执行，而名额是在返回响应之前就占下的。
     """
 
-    def __init__(self, *args: Any, **kwargs: Any) -> None:  # noqa: ANN401
+    def __init__(self, *args: Any, capacity: InflightSlotReleaser | None = None, **kwargs: Any) -> None:  # noqa: ANN401
         # 所有 SSE 响应都拿到半开连接兜底，避免调用点漏传。
         kwargs.setdefault("send_timeout", SSE_SEND_TIMEOUT_SECONDS)
         super().__init__(*args, **kwargs)
+        self._capacity = capacity
 
         self.raw_headers = [(name, value) for name, value in self.raw_headers if name.lower() != b"connection"]
         # `Response.headers` 缓存了持有旧列表的 MutableHeaders，丢掉缓存才会按新 raw_headers 重建。
         self.__dict__.pop("_headers", None)
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:  # noqa: ANN401
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            # 无论是正常收尾、生成器抛错，还是「一个事件都没发出去」就被取消，都从这里兜住。
+            if self._capacity is not None:
+                await self._capacity.release()
 
 
 def get_chat_limiter():  # noqa: ANN201
@@ -153,10 +196,12 @@ async def chat_stream(request: ChatRequest, user: User = Depends(current_active_
     validate_reasoning_effort(snapshot, request.reasoning_effort)
 
     # 在途名额必须在返回响应之前占到：SSE 响应头一发出，超限就只能变成 200 + 断流（见
-    # `inflight_stream_slot`）。进入在处理器、退出在生成器的 finally——中间隔着 return，
-    # `async with` 包不住，用 `AsyncExitStack` 把两者连起来，收尾点仍然只有一处。
+    # `inflight_stream_slot`）。进入在处理器、退出在响应结束之后——中间隔着 return，`async with`
+    # 包不住，用 `AsyncExitStack` 把两者连起来，收尾点仍然只有一处（`InflightSlotReleaser` 保证幂等，
+    # 生成器 finally 与响应 __call__ 的 finally 各调一次也只有一次真正归还）。
     capacity = AsyncExitStack()
     await capacity.enter_async_context(inflight_stream_slot(str(user.id)))
+    releaser = InflightSlotReleaser(capacity)
 
     async def event_generator():
         try:
@@ -181,10 +226,13 @@ async def chat_stream(request: ChatRequest, user: User = Depends(current_active_
                 yield to_sse_frame(event)
         finally:
             # 无论正常收尾、异常还是客户端断开都要归还名额；不还就只能等 TTL 过期。
-            await capacity.aclose()
+            # 与响应的 finally 重复调用是安全的（幂等），这里只为「已经迭代起来」的常见路径
+            # 不依赖响应对象而保留一处就近的收尾。
+            await releaser.release()
 
     return ChatEventSourceResponse(
         event_generator(),
         media_type="text/event-stream",
         headers=SSE_HEADERS,
+        capacity=releaser,
     )

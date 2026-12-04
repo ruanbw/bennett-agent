@@ -4,9 +4,12 @@ Starlette/uvicorn 默认不限制 body；同步接口的单条 payload 校验发
 因此必须在 ASGI 层先挡住超大请求。直接用 ASGI 调用测试，不引入 HTTP 客户端。
 """
 
+import logging
+
 from app import server
 from app.config import settings
 from app.middleware import MaxBodySizeMiddleware
+from app.services.metrics import REQUEST_BODY_TOO_LARGE_TOTAL, metrics
 
 
 class _Received(Exception):
@@ -82,6 +85,53 @@ async def test_chunked_body_over_limit_aborts_with_413():
     )
 
     assert _status(sent) == 413
+
+
+async def test_normal_413_is_counted():
+    """正常路径的 413 也要进指标，否则超限突发时面板只看得到「几乎不发生」的那一支。"""
+    before = metrics.counter_value(REQUEST_BODY_TOO_LARGE_TOTAL, phase="before_response_started")
+
+    async def inner(scope, receive, send):  # noqa: ANN001
+        raise AssertionError("超限请求不该进应用")
+
+    app = MaxBodySizeMiddleware(inner, max_bytes=10)
+    sent = await _run(app, _scope(content_length=2048), [])
+
+    assert _status(sent) == 413
+    assert metrics.counter_value(REQUEST_BODY_TOO_LARGE_TOTAL, phase="before_response_started") == before + 1
+
+
+async def test_body_too_large_after_the_response_started_is_logged_and_counted(caplog):
+    """响应已经开始时补不了 413（只能断开连接），但不能静默吞掉。
+
+    无日志无指标时，现场只剩「客户端看到半截响应就没了」，既分不清是超限、是网络抖动，也不知道
+    是哪个端点在响应中途读 body——这条分支本身就不该存在，一旦出现必须有人能看见。
+    """
+    before = metrics.counter_value(REQUEST_BODY_TOO_LARGE_TOTAL, phase="after_response_started")
+
+    async def inner(scope, receive, send):  # noqa: ANN001
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        while True:
+            message = await receive()
+            if not message.get("more_body"):
+                break
+
+    app = MaxBodySizeMiddleware(inner, max_bytes=100)
+
+    with caplog.at_level(logging.WARNING, logger="app.middleware"):
+        sent = await _run(
+            app,
+            _scope(),
+            [
+                {"type": "http.request", "body": b"x" * 60, "more_body": True},
+                {"type": "http.request", "body": b"x" * 60, "more_body": False},
+            ],
+        )
+
+    assert _status(sent) == 200, "响应已经发出，不能再补 413"
+    warnings = [record.getMessage() for record in caplog.records if record.levelno == logging.WARNING]
+    assert any("响应已开始" in message for message in warnings)
+    assert metrics.counter_value(REQUEST_BODY_TOO_LARGE_TOTAL, phase="after_response_started") == before + 1
 
 
 async def test_body_within_limit_reaches_the_application():

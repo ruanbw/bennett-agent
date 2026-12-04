@@ -14,6 +14,7 @@
 """
 
 import asyncio
+from contextlib import AsyncExitStack, asynccontextmanager
 
 import httpx
 import pydantic
@@ -21,6 +22,7 @@ import pytest
 from pydantic_ai.exceptions import ModelAPIError, ModelHTTPError
 from pydantic_ai.messages import ModelRequest
 
+from app.api import chat as chat_api
 from app.config import settings
 from app.schemas.chat import ChatMessage
 from app.services import chat_service, title_service
@@ -1202,3 +1204,99 @@ async def test_stream_chat_events_uses_default_permissions_when_omitted(monkeypa
     deps = captured.get("deps")
     assert isinstance(deps, AgentRunDeps)
     assert deps.permissions == DEFAULT_PERMISSIONS
+
+
+# ---------------------------------------------------------------------
+# 在途名额的生命周期：必须挂在**响应对象**上，而不是只挂在生成器上
+# ---------------------------------------------------------------------
+def _sse_slot(exits: list[str]):  # noqa: ANN202
+    """一个「占/还名额」的替身：只记归还次数，不碰 Redis。"""
+
+    @asynccontextmanager
+    async def slot():  # noqa: ANN202
+        try:
+            yield
+        finally:
+            exits.append("released")
+
+    return slot()
+
+
+async def _never_sleep() -> dict[str, str]:
+    """让 `_listen_for_disconnect` 一直挂着：这个用例只关心流的收尾。"""
+    await asyncio.sleep(3600)
+    return {"type": "http.disconnect"}  # pragma: no cover - 睡不到这里
+
+
+async def test_inflight_slot_is_released_even_when_the_body_iterator_never_starts():
+    """客户端在首个 `__anext__` 之前断开时，body iterator 一次都没启动。
+
+    `aclose()` 对未启动的异步生成器是空操作、GC 也不会去跑它的 finally，只把归还挂在生成器上
+    就等于永久泄漏名额：TTL 900s 内攒满 `CHAT_MAX_INFLIGHT_STREAMS` 次，该账号永久 429。
+    """
+    exits: list[str] = []
+    stack = AsyncExitStack()
+    await stack.enter_async_context(_sse_slot(exits))
+    releaser = chat_api.InflightSlotReleaser(stack)
+
+    consumed: list[int] = []
+
+    async def body():  # noqa: ANN202
+        consumed.append(1)
+        yield "data: {}\r\n\r\n"
+
+    response = chat_api.ChatEventSourceResponse(
+        body(),
+        media_type="text/event-stream",
+        headers=chat_api.SSE_HEADERS,
+        capacity=releaser,
+    )
+
+    class ClientGone(Exception):
+        """模拟客户端在响应头之前断开（uvicorn 抛 ClientDisconnect / OSError）。"""
+
+    async def send(message):  # noqa: ANN001
+        if message["type"] == "http.response.start":
+            raise ClientGone
+
+    with pytest.raises(ClientGone):
+        await response({"type": "http", "path": "/api/chat", "headers": []}, _never_sleep, send)
+
+    assert consumed == [], "前提：body iterator 一次都没被消费"
+    assert exits == ["released"], "名额必须归还，而且只归还一次"
+    assert releaser.released is True
+
+    # 生成器的 finally 也会调一次：必须幂等，否则第二条流替别人 DECR。
+    await releaser.release()
+    assert exits == ["released"]
+
+
+async def test_inflight_slot_is_released_once_for_a_completed_stream():
+    """正常收尾时两个 finally（生成器 + 响应）都会跑：仍然只能归还一次。"""
+    exits: list[str] = []
+    stack = AsyncExitStack()
+    await stack.enter_async_context(_sse_slot(exits))
+    releaser = chat_api.InflightSlotReleaser(stack)
+
+    async def body():  # noqa: ANN202
+        try:
+            yield 'data: {"type": "content"}\r\n\r\n'
+        finally:
+            await releaser.release()
+
+    response = chat_api.ChatEventSourceResponse(
+        body(),
+        media_type="text/event-stream",
+        headers=chat_api.SSE_HEADERS,
+        capacity=releaser,
+    )
+
+    sent: list[dict] = []
+
+    async def send(message):  # noqa: ANN001
+        sent.append(message)
+
+    await response({"type": "http", "path": "/api/chat", "headers": []}, _never_sleep, send)
+
+    assert exits == ["released"]
+    assert any(message["type"] == "http.response.body" and message.get("body") for message in sent), "流确实发出去了"
