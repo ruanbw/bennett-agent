@@ -17,18 +17,27 @@ from __future__ import annotations
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, cast
 
 import pytest
+from pydantic import ValidationError
 from sqlalchemy.dialects import postgresql
 
 from app.config import settings
+from app.config.settings import (
+    SANDBOX_EXEC_TIMEOUT_CEILING_SECONDS,
+    SANDBOX_IDLE_OVER_EXEC_TIMEOUT_SECONDS,
+    Settings,
+)
 from app.db import SandboxLease
+from app.services.sandbox import artifacts, reaper
 from app.services.sandbox import lease as lease_repo
-from app.services.sandbox import reaper
 from app.services.sandbox.base import (
+    MAX_EXEC_TIMEOUT_S,
     ExecResult,
     SandboxCapacityError,
+    SandboxError,
     SandboxHandle,
     SandboxSpec,
 )
@@ -356,3 +365,123 @@ async def test_reaper_still_runs_when_redis_is_down(monkeypatch):
     monkeypatch.setattr(reaper, "get_redis", lambda: _BrokenRedis())
 
     assert await reaper._acquire_reaper_lease("a") is True
+
+
+# ---------------------------------------------------------------------
+# 5. 产物导出：清单先落盘，归档超预算时它就是产物
+# ---------------------------------------------------------------------
+class _ArtifactProvider:
+    """只回答导出链路的四条命令；`get_file` 按契约在超过 `max_bytes` 时抛 `SandboxError`。"""
+
+    name = "fake"
+
+    def __init__(self, *, workspace_bytes: int, archive_bytes: int, read_error: bool = False) -> None:
+        self.workspace_bytes = workspace_bytes
+        self.archive_bytes = archive_bytes
+        self.read_error = read_error
+        self.get_file_calls = 0
+
+    async def exec(self, ref: str, command: str, *, timeout_s: int = 120, workdir=None, owner_tag=None):  # noqa: ANN001, ANN201, ARG002
+        if command.startswith("du -sb"):
+            return ExecResult(exit_code=0, stdout=f"{self.workspace_bytes}\n", stderr="", duration_ms=1)
+        if command.startswith("find"):
+            return ExecResult(exit_code=0, stdout="12\tnotes.txt\n", stderr="", duration_ms=1)
+        if command.startswith("tar czf"):
+            return ExecResult(exit_code=0, stdout=f"{self.archive_bytes}\n", stderr="", duration_ms=1)
+        raise AssertionError(f"未预期的命令：{command}")
+
+    async def get_file(self, ref: str, path: str, *, max_bytes: int, owner_tag=None) -> bytes:  # noqa: ANN001, ARG002
+        self.get_file_calls += 1
+        if self.read_error or self.archive_bytes > max_bytes:
+            raise SandboxError("文件过大或读取失败")
+        return b"x" * self.archive_bytes
+
+
+class _RecordingArtifactStore:
+    """只记上传顺序与内容：导出链路的取舍就体现在「哪个键先落盘、失败后还剩什么」。"""
+
+    def __init__(self) -> None:
+        self.keys: list[str] = []
+        self.payloads: dict[str, bytes] = {}
+
+    async def put_file(self, key: str, path: str, content_type: str) -> None:  # noqa: ARG002
+        self.keys.append(key)
+        self.payloads[key] = Path(path).read_bytes()
+
+
+def _names(keys: list[str]) -> list[str]:
+    return [key.rsplit("/", 1)[-1] for key in keys]
+
+
+async def test_export_writes_the_manifest_before_the_archive(monkeypatch):
+    """清单先落盘：归档读不回来时它就是这次导出的产物，不能跟大文件一起被放弃。"""
+    store = _RecordingArtifactStore()
+    provider = _ArtifactProvider(workspace_bytes=500, archive_bytes=100)
+    monkeypatch.setattr(artifacts, "get_object_store", lambda: store)
+    monkeypatch.setattr(settings, "sandbox_artifact_max_bytes", 1000)
+
+    key = await artifacts.export_workspace(provider, _lease("sbx_export"), workdir="/w")
+
+    assert _names(store.keys) == ["manifest.txt", "workspace.tar.gz"]
+    assert key is not None and key.endswith("workspace.tar.gz")
+    assert b"notes.txt" in store.payloads[store.keys[0]]
+
+
+async def test_export_falls_back_to_the_manifest_when_the_archive_exceeds_the_budget(monkeypatch):
+    """归档超出读回预算时不能返回 None：清单已经写了，它就是唯一能交给用户的东西。"""
+    store = _RecordingArtifactStore()
+    provider = _ArtifactProvider(workspace_bytes=500, archive_bytes=2000)
+    monkeypatch.setattr(artifacts, "get_object_store", lambda: store)
+    monkeypatch.setattr(settings, "sandbox_artifact_max_bytes", 1000)
+
+    key = await artifacts.export_workspace(provider, _lease("sbx_export"), workdir="/w")
+
+    assert provider.get_file_calls == 0, "超预算的归档不该再读进内存"
+    assert _names(store.keys) == ["manifest.txt"]
+    assert key is not None and key.endswith("manifest.txt")
+
+
+async def test_export_keeps_the_manifest_when_the_archive_cannot_be_read(monkeypatch):
+    """归档读失败（SDK 异常 / 机器刚好被回收）同样退回清单，而不是让整次导出变成「没有产物」。"""
+    store = _RecordingArtifactStore()
+    provider = _ArtifactProvider(workspace_bytes=500, archive_bytes=100, read_error=True)
+    monkeypatch.setattr(artifacts, "get_object_store", lambda: store)
+    monkeypatch.setattr(settings, "sandbox_artifact_max_bytes", 1000)
+
+    key = await artifacts.export_workspace(provider, _lease("sbx_export"), workdir="/w")
+
+    assert provider.get_file_calls == 1
+    assert _names(store.keys) == ["manifest.txt"]
+    assert key is not None and key.endswith("manifest.txt")
+
+
+async def test_workspace_over_the_limit_exports_only_the_manifest(monkeypatch):
+    """体积量超限时只导清单，且清单头要说清「为什么只有清单」。"""
+    store = _RecordingArtifactStore()
+    provider = _ArtifactProvider(workspace_bytes=5000, archive_bytes=100)
+    monkeypatch.setattr(artifacts, "get_object_store", lambda: store)
+    monkeypatch.setattr(settings, "sandbox_artifact_max_bytes", 1000)
+
+    key = await artifacts.export_workspace(provider, _lease("sbx_export"), workdir="/w")
+
+    assert _names(store.keys) == ["manifest.txt"]
+    assert key is not None and key.endswith("manifest.txt")
+    assert "超过导出上限" in store.payloads[store.keys[0]].decode()
+
+
+# ---------------------------------------------------------------------
+# 6. 空闲阈值必须盖过单条命令的上限
+# ---------------------------------------------------------------------
+def test_sandbox_idle_floor_covers_the_longest_command():
+    """`last_activity` 只在命令结束时刷新：阈值比命令上限短时，跑着的命令会被回收循环拆掉机器。"""
+    floor = SANDBOX_EXEC_TIMEOUT_CEILING_SECONDS + SANDBOX_IDLE_OVER_EXEC_TIMEOUT_SECONDS
+
+    with pytest.raises(ValidationError, match="SANDBOX_IDLE_SECONDS"):
+        Settings(sandbox_idle_seconds=floor - 1, _env_file=None)
+    assert Settings(sandbox_idle_seconds=floor, _env_file=None).sandbox_idle_seconds == floor
+
+
+def test_sandbox_idle_floor_constants_match_their_sources():
+    """settings 里的复写值必须与 provider 契约、回收间隔一致（settings 反向 import 会成环）。"""
+    assert SANDBOX_EXEC_TIMEOUT_CEILING_SECONDS == MAX_EXEC_TIMEOUT_S
+    assert SANDBOX_IDLE_OVER_EXEC_TIMEOUT_SECONDS == reaper.REAP_INTERVAL_SECONDS

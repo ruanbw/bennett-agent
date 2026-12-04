@@ -390,8 +390,9 @@ async def _push_once(user_id: uuid.UUID, request: PushRequest) -> PushResult:
         deleted_ids: set[str] = {
             row_id for row_id, meta in existing_conversations.items() if meta.user_id == user_id and meta.deleted
         }
-        # 只统计未删除会话：墓碑是删除信号，不该永久占用会话数配额。新墓碑不落库，
-        # 故墓碑行只可能来自「删除已有会话」，其上限天然被 live 配额约束（L-11/H-02）。
+        # 只统计未删除会话：墓碑是删除信号，不该永久占用会话数配额——删掉一个会话必须能再建一个。
+        # 墓碑行因此可以累积（新建→删除反复做，或直接推未知 id 的墓碑）；这不是新问题，只由 push 的
+        # 速率限制与单批行数上限约束，不由 live 配额约束。
         live_count = int(
             await session.scalar(
                 select(func.count())
@@ -435,12 +436,9 @@ async def _push_once(user_id: uuid.UUID, request: PushRequest) -> PushResult:
                     rejected.append(_reject("conversation", row.id, "quota_exceeded"))
                     continue
                 quota_left -= 1
-            else:
-                # 新墓碑（服务端没有这条会话）不写库：没有设备同步过它，墓碑无处传播；
-                # 而允许为任意新 id 写墓碑，等于让别人预占会话 id，也能靠它无限刷行（L-11/H-02）。
-                deleted_ids.add(row.id)
-                accepted_conversations += 1
-                continue
+            # 服务端没有这条会话的墓碑也落到下面的 upsert：离线期间「新建又删除」的会话，删除行
+            # 可能先于创建行到达；不落墓碑时后到的创建会把它复活（用户删掉的东西自己回来了）。
+            # 为任意 id 写墓碑并不比「为任意 id 创建会话」多给攻击者什么：两种都能预占 id、都能刷行。
 
             version = await _next_version(session, user_id)
             statement = (

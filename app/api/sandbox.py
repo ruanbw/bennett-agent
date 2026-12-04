@@ -141,13 +141,11 @@ async def _describe_artifacts(artifact_uri: str) -> list[SandboxArtifact]:
 
     两次导出（`sandbox_reset` 后重建）可能各留一个；探测比再存一张产物表便宜，也不用迁移。
     """
-    from app.services.storage import ObjectStoreError, StorageNotConfigured, get_object_store
+    from app.services.storage import ObjectStoreError, get_object_store
 
-    try:
-        store = get_object_store()
-    except StorageNotConfigured:
-        logger.info("沙箱产物：对象存储未配置，产物清单为空")
-        return []
+    # `get_object_store()` 只构造实例、不碰凭据；缺配置的异常要到 `stat_size` 里才抛，
+    # 由下面的 `ObjectStoreError` 分支接住（`StorageNotConfigured` 是它的子类）。
+    store = get_object_store()
 
     prefix = artifact_uri.rsplit("/", 1)[0]
     expires_in = settings.s3_presign_expiry_seconds

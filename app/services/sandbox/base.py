@@ -89,7 +89,8 @@ class ExecResult:
 class SandboxProvider(Protocol):
     """沙箱后端。实现必须幂等、并发安全，并自己保证资源不泄漏。"""
 
-    #: 落库用（`sandbox_lease.provider`）。换后端时旧租约要靠它判断该找谁回收。
+    #: 落库用（`sandbox_lease.provider`）。目前只有 `opensandbox` 一种实现，回收与操作一律用当前
+    #: 配置的后端；多后端时再按这一列分派（旧租约要靠它找到该让谁回收）。
     name: str
 
     async def create(self, spec: SandboxSpec) -> SandboxHandle:

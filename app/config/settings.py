@@ -129,6 +129,17 @@ def secrets_dir_from_env() -> str | None:
     return raw or None
 
 
+#: 单条沙箱命令的最长执行时间（秒），与 `app/services/sandbox/base.MAX_EXEC_TIMEOUT_S` 同值。
+#: 复写一份而不是 import：`app.services.sandbox` 反过来 import 本模块，模块导入期会成环；
+#: 一致性由 `tests/test_sandbox_lease.py` 锁住。
+SANDBOX_EXEC_TIMEOUT_CEILING_SECONDS = 300
+
+#: 空闲阈值在命令上限之外还要留的余量（秒），取回收循环的一轮间隔
+#: （`app/services/sandbox/reaper.REAP_INTERVAL_SECONDS`）。余量小于一轮没有意义：
+#: 回收判定与命令结束之间隔着一次扫描。
+SANDBOX_IDLE_OVER_EXEC_TIMEOUT_SECONDS = 60
+
+
 class Settings(BaseSettings):
     """全局应用配置"""
 
@@ -841,6 +852,20 @@ class Settings(BaseSettings):
                 f"APP_ENV 必须是 {allowed} 之一（当前值：{normalised!r}），拼错会导致 .env 文件静默不加载。"
             )
         return normalised
+
+    @model_validator(mode="after")
+    def _sandbox_idle_must_outlast_a_command(self) -> "Settings":
+        """空闲阈值必须盖过单条命令的上限：`last_activity` 只在命令**结束时**刷新，
+        阈值比命令短时，回收循环会在命令跑到一半时把机器拆掉（工具随后只看到「机器不存在」）。
+        """
+        floor = SANDBOX_EXEC_TIMEOUT_CEILING_SECONDS + SANDBOX_IDLE_OVER_EXEC_TIMEOUT_SECONDS
+        if self.sandbox_idle_seconds < floor:
+            raise ValueError(
+                f"SANDBOX_IDLE_SECONDS={self.sandbox_idle_seconds} 太小：单条命令最长 "
+                f"{SANDBOX_EXEC_TIMEOUT_CEILING_SECONDS} 秒，而活动时间只在命令结束时刷新，"
+                f"空闲阈值必须 ≥ {floor}（命令上限 + 一轮回收间隔），否则长命令会被回收循环拆掉机器。"
+            )
+        return self
 
     @model_validator(mode="after")
     def _reject_placeholder_secret_in_production(self) -> "Settings":

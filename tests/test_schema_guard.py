@@ -1,7 +1,7 @@
 """结构守卫与建库脚本的一致性：零基础设施（不连库、不连网）。
 
 `verify_schema_at_head` 的完整动作要有 PostgreSQL 才跑得起来，所以这里只锁两件能离线验证的事：
-①索引/唯一约束的名称比对逻辑（纯函数，直接喂集合）；②模型 metadata 与 `sql/init.sql` 是同一份事实
+①索引/唯一约束/CHECK 约束的名称比对逻辑（纯函数，直接喂集合）；②模型 metadata 与 `sql/init.sql` 是同一份事实
 ——后者才是漂移的真正来源，而 CI 是空库，永远走不到「库已存在」那条分支。
 """
 
@@ -10,16 +10,12 @@ from __future__ import annotations
 import inspect
 import re
 import typing
-from datetime import datetime, timedelta, timezone
-from types import SimpleNamespace
 
 import pytest
 from sqlalchemy import CheckConstraint, ForeignKeyConstraint, create_engine
-from sqlalchemy.dialects import postgresql
 
 import main
 from app.db import base as db_base
-from app.db import maintenance
 from app.db import schema as db_schema
 from app.db.base import Base
 from app.db.models.provider import AUTH_STYLES as MODEL_AUTH_STYLES
@@ -39,6 +35,7 @@ from app.services.sandbox import lease as lease_service
 _INDEX_DDL = "CREATE UNIQUE INDEX ux_sandbox_lease_one_per_user ON sandbox_lease (user_id) WHERE state IN (...);"
 _PLAIN_INDEX_DDL = "CREATE INDEX ix_message_pull ON message (user_id, version);"
 _UNIQUE_DDL = "ALTER TABLE message ADD CONSTRAINT uq_message_conversation_seq UNIQUE (conversation_id, seq);"
+_CHECK_DDL = "ALTER TABLE message ADD CONSTRAINT ck_message_role CHECK (role IN ('user', 'assistant'));"
 
 
 def test_missing_named_objects_reports_missing_index():
@@ -64,6 +61,17 @@ def test_missing_named_objects_is_empty_when_everything_matches():
     assert db_schema._missing_named_objects(expected, set(expected)) == []
 
 
+def test_missing_named_objects_reports_missing_check_constraint():
+    """CHECK 约束丢了没有运行期症状：拼错的 role 会一路走到前端渲染的默认分支。
+
+    索引有 `IF NOT EXISTS` 兜底，CHECK 只在 `CREATE TABLE IF NOT EXISTS` 首次建表时生效，
+    存量表缺了它就等于枚举兜底不存在。
+    """
+    expected = {"ck_message_role": _CHECK_DDL, "ix_message_pull": _PLAIN_INDEX_DDL}
+
+    assert db_schema._missing_named_objects(expected, {"ix_message_pull"}) == [("ck_message_role", _CHECK_DDL)]
+
+
 def test_expected_named_objects_covers_partial_index_and_composite_unique():
     """两项最容易被当成「普通索引」漏掉的结构：带谓词的部分唯一索引、复合唯一约束。
 
@@ -75,6 +83,21 @@ def test_expected_named_objects_covers_partial_index_and_composite_unique():
     assert expected["uq_message_conversation_seq"].endswith("UNIQUE (conversation_id, seq);")
     # 保留字表名要带引号，否则复制粘贴出来的修复语句自己就报语法错。
     assert '"user"' in expected["ix_user_email"]
+
+
+def test_expected_named_objects_covers_every_named_check_constraint():
+    """模型里的具名 CHECK 必须全部进入比对集，否则枚举列的库层兜底等于没被守护。"""
+    expected = db_schema._expected_named_objects()
+    named = {
+        str(constraint.name)
+        for table in Base.metadata.sorted_tables
+        for constraint in table.constraints
+        if isinstance(constraint, CheckConstraint) and constraint.name
+    }
+
+    assert named - set(expected) == set()
+    assert expected["ck_message_role"].startswith("ALTER TABLE message ADD CONSTRAINT ck_message_role CHECK (")
+    assert "role IN ('user', 'assistant')" in expected["ck_message_role"]
 
 
 # ---------------------------------------------------------------------
@@ -235,68 +258,6 @@ def test_pool_checkout_duration_is_observed_on_checkin():
     assert len(samples) == 1
     assert samples[0].count == 1
     assert samples[0].sum_seconds >= 0
-
-
-# ---------------------------------------------------------------------
-# 沙箱历史保留期
-# ---------------------------------------------------------------------
-class _RecordingSession:
-    """记录 execute 到的语句的替身会话（不连库）。"""
-
-    def __init__(self, rowcount: int = 3) -> None:
-        self.statements = []
-        self.rowcount = rowcount
-        self.committed = False
-
-    async def __aenter__(self) -> _RecordingSession:
-        return self
-
-    async def __aexit__(self, *exc_info) -> bool:  # noqa: ANN002
-        return False
-
-    async def execute(self, statement):  # noqa: ANN001, ANN201
-        self.statements.append(statement)
-        return SimpleNamespace(rowcount=self.rowcount)
-
-    async def commit(self) -> None:
-        self.committed = True
-
-
-async def test_cleanup_sandbox_history_deletes_only_terminal_leases_past_retention(monkeypatch):
-    """只删「已结束 + 过了保留期」的租约，并且按 `destroyed_at` 判保留期。"""
-    session = _RecordingSession(rowcount=3)
-    monkeypatch.setattr(maintenance, "async_session_maker", lambda: session)
-
-    removed = await maintenance.cleanup_sandbox_history(older_than_days=7)
-
-    assert removed == 3
-    assert session.committed
-    (statement,) = session.statements
-    compiled = statement.compile(dialect=postgresql.dialect())
-    sql = str(compiled)
-    assert "DELETE FROM sandbox_lease" in sql
-    assert "destroyed_at <" in sql
-    # 三种终态都带上了；活动状态（ready 等）一个都不能出现在参数里。
-    (states,) = [value for key, value in compiled.params.items() if key.startswith("state_")]
-    assert set(states) == set(maintenance.TERMINAL_LEASE_STATES)
-    (cutoff,) = [value for key, value in compiled.params.items() if key.startswith("destroyed_at_")]
-    assert abs(cutoff - (datetime.now(timezone.utc) - timedelta(days=7))) < timedelta(minutes=1)
-
-
-@pytest.mark.parametrize("days", [0, -1])
-async def test_cleanup_sandbox_history_rejects_non_positive_retention(days):
-    """保留期 0/负值等于「清空全部历史」，与过期会话清理同一条底线：拒绝而不是尽力而为。"""
-    with pytest.raises(ValueError, match="必须 > 0"):
-        await maintenance.cleanup_sandbox_history(days)
-
-
-def test_terminal_lease_states_match_lease_service():
-    """维护动作里的终态集合必须与状态机常量一致（两份都在用，任一边改名都会让清理失效）。"""
-    assert set(maintenance.TERMINAL_LEASE_STATES) == {
-        lease_service.STATE_DESTROYED,
-        lease_service.STATE_FAILED,
-        lease_service.STATE_DESTROY_FAILED,
-    }
 
 
 def test_run_all_leaves_schema_verification_to_the_lifespan():

@@ -1,5 +1,6 @@
 """销毁前把 workspace 导出到对象存储：机器可以重建，用户算出来的结果不行。
 导出失败也要继续销毁（否则对象存储抖一下就永久占着内存）；导出必须有硬上限，超限退化成清单。
+清单先写、归档后写：归档超预算或读不回来时，清单就是这次导出的产物，不能跟大文件一起被放弃。
 """
 
 from __future__ import annotations
@@ -13,7 +14,7 @@ import tempfile
 from app.config import settings
 from app.services.sandbox.base import SandboxError, SandboxProvider
 from app.services.sandbox.lease import LeaseView
-from app.services.storage import ObjectStoreError, StorageNotConfigured, get_object_store
+from app.services.storage import ObjectStoreError, get_object_store
 from app.services.storage.base import _validate_key
 
 logger = logging.getLogger(__name__)
@@ -45,9 +46,16 @@ async def export_workspace(provider: SandboxProvider, lease: LeaseView, *, workd
 
     if size is None or size > limit:
         # 太大或量不出来都只导清单：把「读不到」当成「很小」正是会把控制面读爆的那一次。
-        return await _export_manifest(provider, lease, workdir, owner, size=size)
+        return await _export_manifest(provider, lease, workdir, owner, size=size, over_limit=True)
 
-    return await _export_archive(provider, lease, workdir, owner, size=size)
+    # 清单先落盘：它体积恒定，归档超预算或读不回来时用户至少还能看到「有什么」。
+    try:
+        manifest = await _export_manifest(provider, lease, workdir, owner, size=size)
+    except SandboxError as exc:
+        logger.warning("沙箱产物：写清单失败，继续尝试归档 (lease=%s)：%s", lease.id, exc)
+        manifest = None
+
+    return await _export_archive(provider, lease, workdir, owner, size=size, fallback=manifest)
 
 
 async def _workspace_size(provider: SandboxProvider, ref: str, workdir: str, owner: str) -> int | None:
@@ -74,8 +82,9 @@ async def _export_manifest(
     owner: str,
     *,
     size: int | None,
+    over_limit: bool = False,
 ) -> str | None:
-    """只导出文件清单：「有总比没有好」的降级路径。"""
+    """导出文件清单：「有总比没有好」的降级路径，也是归档超预算时的唯一产物。"""
     result = await provider.exec(
         ref=lease.provider_ref or "",
         command=(
@@ -85,7 +94,11 @@ async def _export_manifest(
         workdir=workdir,
         owner_tag=owner,
     )
-    header = "工作目录超过导出上限，以下只是文件清单（按大小降序）。\n"
+    header = (
+        "工作目录超过导出上限，以下只是文件清单（按大小降序）。\n"
+        if over_limit
+        else "工作目录文件清单（按大小降序）。\n"
+    )
     if size is not None:
         header += f"总量约 {size} 字节。\n"
     body = header + (result.stdout or "")
@@ -101,6 +114,7 @@ async def _export_archive(
     owner: str,
     *,
     size: int,
+    fallback: str | None,
 ) -> str | None:
     ref = lease.provider_ref or ""
     packed = await provider.exec(
@@ -113,26 +127,41 @@ async def _export_archive(
     )
     if packed.exit_code not in (0, None) or packed.timed_out:
         logger.warning("沙箱产物：打包失败 (lease=%s) exit=%s", lease.id, packed.exit_code)
-        return None
+        return fallback
 
     # 压缩后通常更小；给 1.5 倍余量，但最终仍由配置上限兜住。
     budget = min(settings.sandbox_artifact_max_bytes, int(size * 1.5) + 1024 * 1024)
+    archive_size = _parse_size(packed.stdout)
+    if archive_size is not None and archive_size > budget:
+        # 归档超出读回预算：清单已经落盘，它就是这次导出的产物。
+        logger.info("沙箱产物：归档 %d 字节超过预算 %d，只保留清单 (lease=%s)", archive_size, budget, lease.id)
+        return fallback
     try:
         blob = await provider.get_file(ref, ARCHIVE_PATH, max_bytes=budget, owner_tag=owner)
     except SandboxError as exc:
         logger.warning("沙箱产物：取回归档失败 (lease=%s)：%s", lease.id, exc)
-        return None
+        return fallback
 
-    return await _upload(_artifact_key(lease, "workspace.tar.gz"), blob, "application/gzip")
+    uploaded = await _upload(_artifact_key(lease, "workspace.tar.gz"), blob, "application/gzip")
+    return uploaded or fallback
+
+
+def _parse_size(stdout: str | None) -> int | None:
+    """`stat -c%s` 的输出；拿不到或不是整数时返回 None（当作未知，交给 `get_file` 的上限判定）。"""
+    text = (stdout or "").strip().splitlines()
+    if not text:
+        return None
+    try:
+        return int(text[0].strip())
+    except ValueError:
+        return None
 
 
 async def _upload(key: str, data: bytes, content_type: str) -> str | None:
     """上传字节。对象存储未配置或抖动时只告警——销毁不能被它挡住。"""
-    try:
-        store = get_object_store()
-    except StorageNotConfigured:
-        logger.warning("沙箱产物：对象存储未配置，跳过导出")
-        return None
+    # `get_object_store()` 只构造实例、不碰凭据，缺配置的异常要到第一次调用才抛
+    # （`StorageNotConfigured` 是 `ObjectStoreError` 的子类，由下面的分支接住）。
+    store = get_object_store()
 
     directory = None
     try:

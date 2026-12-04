@@ -75,7 +75,7 @@ description: 文档别处没直接回答的 15 个问题：会话镜像与回放
 
 ### 沙箱里的文件怎么拿到本地？
 
-只有销毁前的产物导出这一条路，而且只在**回收循环**里发生：空闲回收或硬 TTL 到点时把 workspace 打包成 `workspace.tar.gz`（超过 `SANDBOX_ARTIFACT_MAX_BYTES`，默认 200 MB，就只导 `manifest.txt` 文件清单）传到对象存储，再由 `GET /api/sandbox/artifacts?session_id=...` 换成预签名直链下载。用户主动调 `sandbox_reset` 走的是另一条路径：直接销毁，不导出产物。运行中的机器没有文件下载接口；没配对象存储时这个端点返回空列表而不是报错。
+只有销毁前的产物导出这一条路，而且只在**回收循环的空闲回收**分支里发生：空闲回收时把 workspace 打包成 `workspace.tar.gz`（超过 `SANDBOX_ARTIFACT_MAX_BYTES`，默认 200 MB，就只导 `manifest.txt` 文件清单；清单总是先写，归档超预算时它就是产物）传到对象存储，再由 `GET /api/sandbox/artifacts?session_id=...` 换成预签名直链下载。硬 TTL 到点的那条路径上**没有产物**：provider 侧的 `timeout` 与 `SANDBOX_HARD_TTL_SECONDS` 同源，回收循环看到候选时机器已经被杀掉了。用户主动调 `sandbox_reset` 走的是另一条路径：直接销毁，不导出产物。运行中的机器没有文件下载接口；没配对象存储时这个端点返回空列表而不是报错。
 
 依据：`app/services/sandbox/reaper.py:220-243`、`app/tools/sandbox.py:sandbox_reset`、`app/api/sandbox.py:sandbox_artifacts`、`app/services/sandbox/artifacts.py`、`app/config/settings.py:sandbox_artifact_max_bytes`。
 

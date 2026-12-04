@@ -234,6 +234,42 @@ async def test_messages_cannot_be_written_into_a_deleted_conversation(user_id):
     assert [row.reason for row in result.rejected] == ["conversation_deleted"]
 
 
+async def test_a_tombstone_for_an_unknown_conversation_blocks_the_later_create(user_id):
+    """离线期间「新建又删除」的会话，删除行可能先于创建行到达。
+
+    墓碑不落库时这条删除会被「接受但丢弃」，后到的创建照常插入，用户删掉的会话自己回来了。
+    """
+    from app.services import sync_service
+
+    deleted = await sync_service.push(
+        user_id,
+        PushRequest(conversations=[conversation("sess_ghost", rev=2, deleted=True)]),
+    )
+    created = await sync_service.push(user_id, PushRequest(conversations=[conversation("sess_ghost", rev=1)]))
+
+    assert deleted.rejected == []
+    assert [row.reason for row in created.rejected] == ["conversation_deleted"]
+    pulled = await sync_service.pull(user_id, 0)
+    assert [(row.id, row.deleted) for row in pulled.conversations] == [("sess_ghost", True)]
+
+
+async def test_a_tombstone_does_not_consume_the_conversation_quota(monkeypatch, user_id):
+    """墓碑不占 live 配额：删掉一个会话必须能再建一个，否则用户会被自己删过的会话锁死。"""
+    from app.config import settings
+    from app.services import sync_service
+
+    monkeypatch.setattr(settings, "sync_max_conversations_per_user", 1)
+    await sync_service.push(user_id, PushRequest(conversations=[conversation("sess_live")]))
+    ghost = await sync_service.push(
+        user_id,
+        PushRequest(conversations=[conversation("sess_ghost", rev=2, deleted=True)]),
+    )
+    over = await sync_service.push(user_id, PushRequest(conversations=[conversation("sess_new")]))
+
+    assert ghost.rejected == []
+    assert [row.reason for row in over.rejected] == ["quota_exceeded"]
+
+
 # ---------------------------------------------------------------------
 # 4. 配额按 seq_counter 计
 # ---------------------------------------------------------------------

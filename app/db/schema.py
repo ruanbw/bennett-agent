@@ -2,7 +2,7 @@
 
 import logging
 
-from sqlalchemy import UniqueConstraint, text
+from sqlalchemy import CheckConstraint, UniqueConstraint, text
 from sqlalchemy.dialects import postgresql
 
 from app.config import settings
@@ -47,11 +47,13 @@ async def verify_schema_at_head() -> None:
     if missing_indexes:
         detail = "\n".join(f"  {create_sql}" for _, create_sql in missing_indexes)
         raise RuntimeError(
-            "数据库结构已漂移：模型里有这些索引/唯一约束，库里没有——索引级别的 IF NOT EXISTS 是"
-            "真会补建的，所以走到这里通常意味着 `sql/init.sql` 漏写了对应的 CREATE。请重建开发库"
+            "数据库结构已漂移：模型里有这些索引/唯一约束/CHECK 约束，库里没有。索引与唯一约束在"
+            "`sql/init.sql` 里带 IF NOT EXISTS，会真的补建，走到这里通常意味着脚本漏写了对应的 CREATE；"
+            "CHECK 约束只随 `CREATE TABLE IF NOT EXISTS` 首次建表生效，既有表不会被补上——枚举列的库层"
+            "兜底等于不存在（拼错的 role / state 静默通过）。请重建开发库"
             "（docker compose down -v && docker compose up -d postgres），"
             "或在生产上手工执行（存量表上建索引建议改成 CREATE INDEX CONCURRENTLY，"
-            "它不能进事务块）：\n" + detail
+            "它不能进事务块；加 CHECK 约束要先 ADD CONSTRAINT ... NOT VALID 再 VALIDATE）：\n" + detail
         )
     logger.info("数据库结构已就绪")
 
@@ -82,11 +84,12 @@ async def _missing_columns() -> list[tuple[str, str]]:
 
 
 async def _missing_indexes() -> list[tuple[str, str]]:
-    """模型里显式命名的索引/唯一约束、库里没有的，返回 `[(名称, 建它用的 SQL)]`。
+    """模型里显式命名的索引 / 唯一约束 / CHECK 约束、库里没有的，返回 `[(名称, 建它用的 SQL)]`。
 
     只按**名称**比对：本仓库的索引与约束全部显式命名（匿名约束在 PG 侧是自动起名，无从比对），
     名字对不上就是漂移。丢失的后果都是静默的：`ux_sandbox_lease_one_per_user` 没了会让同一用户
-    开出两台机器（重复计费），`uq_message_conversation_seq` 没了会让 `seq` 重号、跨设备顺序错乱。
+    开出两台机器（重复计费），`uq_message_conversation_seq` 没了会让 `seq` 重号、跨设备顺序错乱，
+    `ck_message_role` 没了会让拼错的 role 一路走到前端渲染的默认分支。
     """
     expected = _expected_named_objects()
 
@@ -101,6 +104,7 @@ async def _missing_indexes() -> list[tuple[str, str]]:
                 continue
             names.update(index["name"] for index in inspector.get_indexes(table.name) if index.get("name"))
             names.update(item["name"] for item in inspector.get_unique_constraints(table.name) if item.get("name"))
+            names.update(item["name"] for item in inspector.get_check_constraints(table.name) if item.get("name"))
         return names
 
     async with engine.connect() as connection:
@@ -112,14 +116,14 @@ def _missing_named_objects(expected: dict[str, str], existing: set[str]) -> list
     """`expected`（名称 → 建它用的 SQL）里未出现在 `existing` 的项，按名称排序。
 
     纯函数：没有数据库也能测（单测直接喂两个集合）。这是整个守卫唯一能被自动化验证的部分，
-    比对逻辑留在这里而不是塞进 `run_sync` 的闭包里，就是为了让「缺索引 / 缺唯一约束 / 全齐」
-    三种情形都有用例。排序只为让报错顺序稳定（集合的迭代顺序随版本变化，日志不好比对）。
+    比对逻辑留在这里而不是塞进 `run_sync` 的闭包里，就是为了让「缺索引 / 缺唯一约束 / 缺 CHECK
+    约束 / 全齐」四种情形都有用例。排序只为让报错顺序稳定（集合的迭代顺序随版本变化，日志不好比对）。
     """
     return [(name, create_sql) for name, create_sql in sorted(expected.items()) if name not in existing]
 
 
 def _expected_named_objects() -> dict[str, str]:
-    """模型里显式命名的索引与唯一约束 → 建它用的 SQL（只用于报错文案，不执行）。"""
+    """模型里显式命名的索引、唯一约束与 CHECK 约束 → 建它用的 SQL（只用于报错文案，不执行）。"""
     preparer = postgresql.dialect().identifier_preparer
     expected: dict[str, str] = {}
     for table in Base.metadata.sorted_tables:
@@ -134,13 +138,20 @@ def _expected_named_objects() -> dict[str, str]:
                 f"CREATE {unique}INDEX {preparer.quote(index_name)} ON {quoted_table} ({columns}){suffix};"
             )
         for constraint in table.constraints:
-            if not isinstance(constraint, UniqueConstraint) or not constraint.name:
-                continue
-            columns = ", ".join(preparer.quote(column.name) for column in constraint.columns)
-            constraint_name = str(constraint.name)
-            expected[constraint_name] = (
-                f"ALTER TABLE {quoted_table} ADD CONSTRAINT {preparer.quote(constraint_name)} UNIQUE ({columns});"
-            )
+            if isinstance(constraint, UniqueConstraint) and constraint.name:
+                columns = ", ".join(preparer.quote(column.name) for column in constraint.columns)
+                constraint_name = str(constraint.name)
+                expected[constraint_name] = (
+                    f"ALTER TABLE {quoted_table} ADD CONSTRAINT {preparer.quote(constraint_name)} UNIQUE ({columns});"
+                )
+            elif isinstance(constraint, CheckConstraint) and constraint.name:
+                # 枚举列的库层兜底（`app/db/base.py:enum_check`）。它同样只在首次建表时生效，
+                # 存量库缺了它没有任何运行期症状，只能靠这里比出来。
+                constraint_name = str(constraint.name)
+                expected[constraint_name] = (
+                    f"ALTER TABLE {quoted_table} ADD CONSTRAINT {preparer.quote(constraint_name)} "
+                    f"CHECK ({constraint.sqltext});"
+                )
     return expected
 
 
