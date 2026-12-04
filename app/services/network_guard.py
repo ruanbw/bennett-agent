@@ -15,10 +15,13 @@ litellm / registry / provider_sync（实测首次导入 1.4 秒），工具层�
 
 import asyncio
 import ipaddress
+import logging
 import socket
 from urllib.parse import urlsplit
 
 from app.config import settings
+
+logger = logging.getLogger(__name__)
 
 
 class UnsafeOutboundTargetError(RuntimeError):
@@ -34,6 +37,12 @@ CLOUD_METADATA_ADDRESSES: frozenset[ipaddress.IPv4Address | ipaddress.IPv6Addres
         ipaddress.ip_address("fd00:ec2::254"),
     }
 )
+
+#: 域名解析的预算（秒）。`getaddrinfo` 是唯一没有自带超时的出站调用：解析器不可达、
+#: 或回退到 DNS-over-TCP 时会阻塞数秒到几十秒。而它在**每轮对话**的热点路径上
+#: （`registry._build_target` 每次都调）且跑在默认线程池里——挂住既吃掉首字延迟，
+#: 也会把 `min(32, cpu+4)` 个线程占满，连带堵住其它 `to_thread` 调用。
+DNS_RESOLVE_TIMEOUT_SECONDS = 3.0
 
 #: NAT64 前缀（RFC 6052 / RFC 8215）：最后 32 位是内嵌的 IPv4。
 _NAT64_NETWORKS = (
@@ -103,8 +112,17 @@ def _is_internal_address(address: ipaddress.IPv4Address | ipaddress.IPv6Address)
 
 
 async def resolve_addresses(host: str) -> list[ipaddress.IPv4Address | ipaddress.IPv6Address]:
-    """把主机名解析成 IP 列表；字面量 IP 直接返回，解析失败返回空列表。
+    """把主机名解析成 IP 列表；字面量 IP 直接返回，解析失败或超时返回空列表。
+
     不能只认字面量：十进制写法（`http://2130706433/`）在解析层等价于 127.0.0.1。
+
+    解析失败与超时都按「无法判定」返回空列表、放行，与既有口径一致：解析不出来时连也连不上，
+    在这里拒绝只会把一次解析抖动变成「所有对话都失败」——失败关闭要留给确定的内网/元数据地址，
+    不留给「这次没答上来」。
+
+    已知残余（两处，都是这一层修不了的）：一是 `wait_for` 只让**调用方**不再等，
+    `getaddrinfo` 仍在线程池里跑到操作系统放弃，连续的慢解析依然会占线程；二是判定与连接
+    之间仍隔着一次解析（TOCTOU），真要堵住得在传输层连到「刚才校验过的那个 IP」。
     """
     try:
         return [ipaddress.ip_address(host)]
@@ -112,7 +130,13 @@ async def resolve_addresses(host: str) -> list[ipaddress.IPv4Address | ipaddress
         pass
 
     try:
-        infos = await asyncio.to_thread(socket.getaddrinfo, host, None)
+        infos = await asyncio.wait_for(
+            asyncio.to_thread(socket.getaddrinfo, host, None),
+            timeout=DNS_RESOLVE_TIMEOUT_SECONDS,
+        )
+    except (TimeoutError, asyncio.TimeoutError):
+        logger.warning("域名解析超时，按「无法判定」放行 (host=%s, %.1fs)", host, DNS_RESOLVE_TIMEOUT_SECONDS)
+        return []
     except OSError:
         return []
 
