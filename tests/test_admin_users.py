@@ -16,7 +16,7 @@
 from __future__ import annotations
 
 import uuid
-from typing import Any
+from typing import Any, cast
 
 import pytest
 from fastapi import HTTPException
@@ -61,10 +61,11 @@ class _FakeSession:
 
 def make_user(role: str = "user", *, active: bool = True, user_id: uuid.UUID | None = None) -> User:
     """造一个未落库的 `User`：`role_level` 是从 `role` 派生的，不需要数据库。"""
-    user = User()
+    user = User(
+        email=f"{role}-{uuid.uuid4().hex[:6]}@example.com",
+        hashed_password="x",
+    )
     user.id = user_id or uuid.uuid4()
-    user.email = f"{role}-{uuid.uuid4().hex[:6]}@example.com"
-    user.hashed_password = "x"
     user.role = role
     user.is_active = active
     user.is_superuser = role == "superadmin"
@@ -98,7 +99,7 @@ async def test_admin_cannot_ban_themselves():
     session = _FakeSession(make_user())
 
     with pytest.raises(HTTPException) as exc:
-        await admin_api.ban_user(admin.id, admin=admin, session=session)  # type: ignore[arg-type]
+        await admin_api.ban_user(admin.id, admin=admin, session=cast(Any, session))
 
     assert exc.value.status_code == 400
     assert "当前登录" in exc.value.detail
@@ -112,7 +113,7 @@ async def test_ban_refuses_equal_and_higher_roles():
     for target_role, expected in (("admin", "同级"), ("superadmin", "超级管理员")):
         session = _FakeSession(make_user(target_role))
         with pytest.raises(HTTPException) as exc:
-            await admin_api.ban_user(uuid.uuid4(), admin=admin, session=session)  # type: ignore[arg-type]
+            await admin_api.ban_user(uuid.uuid4(), admin=admin, session=cast(Any, session))
         assert exc.value.status_code == 400
         assert expected in exc.value.detail
         assert session.commits == 0
@@ -123,7 +124,7 @@ async def test_ban_normal_user_deactivates_and_revokes(_stubs):
     target = make_user("user")
     session = _FakeSession(target)
 
-    result = await admin_api.ban_user(target.id, admin=admin, session=session)  # type: ignore[arg-type]
+    result = await admin_api.ban_user(target.id, admin=admin, session=cast(Any, session))
 
     assert target.is_active is False
     assert session.commits == 1
@@ -140,13 +141,13 @@ async def test_unban_is_symmetric_with_ban():
     for target_role in ("admin", "superadmin"):
         session = _FakeSession(make_user(target_role, active=False))
         with pytest.raises(HTTPException) as exc:
-            await admin_api.unban_user(uuid.uuid4(), admin=admin, session=session)  # type: ignore[arg-type]
+            await admin_api.unban_user(uuid.uuid4(), admin=admin, session=cast(Any, session))
         assert exc.value.status_code == 400
         assert session.commits == 0
 
     target = make_user("user", active=False)
     session = _FakeSession(target)
-    await admin_api.unban_user(target.id, admin=admin, session=session)  # type: ignore[arg-type]
+    await admin_api.unban_user(target.id, admin=admin, session=cast(Any, session))
     assert target.is_active is True
     assert session.commits == 1
 
@@ -155,7 +156,7 @@ async def test_ban_missing_user_is_404():
     admin = make_user("admin")
 
     with pytest.raises(HTTPException) as exc:
-        await admin_api.ban_user(uuid.uuid4(), admin=admin, session=_FakeSession(None))  # type: ignore[arg-type]
+        await admin_api.ban_user(uuid.uuid4(), admin=admin, session=cast(Any, _FakeSession(None)))
 
     assert exc.value.status_code == 404
 
@@ -172,7 +173,7 @@ async def test_role_change_rejects_self():
             admin.id,
             RoleUpdate(role="user"),
             admin=admin,
-            session=session,  # type: ignore[arg-type]
+            session=cast(Any, session),
         )
 
     assert exc.value.status_code == 400
@@ -188,7 +189,7 @@ async def test_role_change_rejects_banned_target():
             uuid.uuid4(),
             RoleUpdate(role="admin"),
             admin=admin,
-            session=session,  # type: ignore[arg-type]
+            session=cast(Any, session),
         )
 
     assert exc.value.status_code == 400
@@ -201,7 +202,7 @@ async def test_role_change_is_idempotent_and_never_revokes_sessions(_stubs):
     target = make_user("admin")
     session = _FakeSession(target)
 
-    await admin_api.set_user_role(target.id, RoleUpdate(role="admin"), admin=admin, session=session)  # type: ignore[arg-type]
+    await admin_api.set_user_role(target.id, RoleUpdate(role="admin"), admin=admin, session=cast(Any, session))
 
     assert session.commits == 0
     assert _stubs["tokens"] == []
@@ -218,7 +219,7 @@ async def test_demoting_the_last_superadmin_is_refused_by_the_atomic_guard(_stub
     session = _FakeSession(target, rowcount=0)
 
     with pytest.raises(HTTPException) as exc:
-        await admin_api.set_user_role(target.id, RoleUpdate(role="user"), admin=admin, session=session)  # type: ignore[arg-type]
+        await admin_api.set_user_role(target.id, RoleUpdate(role="user"), admin=admin, session=cast(Any, session))
 
     assert exc.value.status_code == 400
     assert "最后一个" in exc.value.detail
@@ -235,7 +236,7 @@ async def test_demoting_a_superadmin_sends_one_atomic_update(_stubs):
     target = make_user("superadmin")
     session = _FakeSession(target, rowcount=1)
 
-    await admin_api.set_user_role(target.id, RoleUpdate(role="user"), admin=admin, session=session)  # type: ignore[arg-type]
+    await admin_api.set_user_role(target.id, RoleUpdate(role="user"), admin=admin, session=cast(Any, session))
 
     assert len(session.executed) == 1
     sql = str(session.executed[0].compile(compile_kwargs={"literal_binds": True}))
@@ -251,7 +252,7 @@ async def test_promoting_a_user_writes_role_and_revokes_sessions(_stubs):
     target = make_user("user")
     session = _FakeSession(target)
 
-    await admin_api.set_user_role(target.id, RoleUpdate(role="admin"), admin=admin, session=session)  # type: ignore[arg-type]
+    await admin_api.set_user_role(target.id, RoleUpdate(role="admin"), admin=admin, session=cast(Any, session))
 
     assert target.role == "admin"
     # `is_superuser` 是「admin 及以上」的镜像（`role_assignment`），不是「只有 superadmin」

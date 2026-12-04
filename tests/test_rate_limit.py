@@ -437,7 +437,9 @@ async def test_inflight_acquire_sets_a_ttl_atomically_with_the_increment():
     assert 0 < ttl <= 60, f"拿到槽位却没有 TTL：{ttl}"
 
     assert await limiter.acquire(key) is False
-    assert int(await get_redis().get(limiter._key(key))) == 1, "被拒的那次必须把自增减回去"
+    raw = await get_redis().get(limiter._key(key))
+    assert raw is not None, "键不该在占槽后被删掉"
+    assert int(raw) == 1, "被拒的那次必须把自增减回去"
 
 
 async def test_inflight_stream_slot_returns_429_for_the_next_stream():
@@ -463,7 +465,9 @@ async def test_inflight_stream_slot_returns_429_for_the_next_stream():
             pass
 
     assert excinfo.value.status_code == 429
-    assert excinfo.value.headers["Retry-After"] == str(INFLIGHT_RETRY_AFTER_SECONDS)
+    headers = excinfo.value.headers
+    assert headers is not None
+    assert headers["Retry-After"] == str(INFLIGHT_RETRY_AFTER_SECONDS)
     assert "同时进行的对话太多" in excinfo.value.detail
 
     await held.aclose()

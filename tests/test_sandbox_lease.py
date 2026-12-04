@@ -17,6 +17,7 @@ from __future__ import annotations
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from typing import Any, cast
 
 import pytest
 from sqlalchemy.dialects import postgresql
@@ -272,7 +273,9 @@ async def test_capacity_counts_destroy_failed_machines():
     assert STATE_DESTROY_FAILED not in LIVE_STATES, "LIVE_STATES 喂部分唯一索引，不能让该用户开不出新机器"
 
     session = _RecordingSession(counts=[0, 0])
-    await lease_repo._reject_if_at_capacity(session, uuid.uuid4())  # noqa: SLF001 - 容量判定本身就是要锁的行为
+    # 替身只实现真正用到的那几个会话方法（模块 docstring 的「零基础设施」约定），
+    # 所以这里显式断言成 `AsyncSession`，而不是让类型检查把每个用例都标红。
+    await lease_repo._reject_if_at_capacity(cast(Any, session), uuid.uuid4())  # noqa: SLF001 - 容量判定本身就是要锁的行为
 
     assert len(session.statements) == 2, "每用户一次 + 全站一次"
     for statement in session.statements:
@@ -284,7 +287,7 @@ async def test_per_user_capacity_still_rejects_over_the_limit():
     session = _RecordingSession(counts=[settings.sandbox_max_per_user, 0])
 
     with pytest.raises(SandboxCapacityError):
-        await lease_repo._reject_if_at_capacity(session, uuid.uuid4())  # noqa: SLF001
+        await lease_repo._reject_if_at_capacity(cast(Any, session), uuid.uuid4())  # noqa: SLF001
 
 
 async def test_ban_list_includes_destroy_failed_machines():
@@ -303,7 +306,7 @@ async def test_ban_list_includes_destroy_failed_machines():
     )
     session = _RecordingSession(rows=[row])
 
-    leases = await list_active_for_user(session, user_id=user_id)
+    leases = await list_active_for_user(cast(Any, session), user_id=user_id)
 
     assert [lease.id for lease in leases] == ["sbx_left_behind"]
     assert "'destroy_failed'" in _sql(session.statements[0])
