@@ -14,6 +14,7 @@
 """
 
 import asyncio
+import re
 import time
 from typing import Any
 
@@ -270,8 +271,45 @@ def test_result_text_is_delimited_as_untrusted():
 def test_long_result_is_truncated():
     wrapped = sanitize_result_text("x" * (MAX_MCP_RESULT_CHARS * 2))
 
-    assert len(wrapped) <= MAX_MCP_RESULT_CHARS + len(UNTRUSTED_PREFIX) + 40
+    assert len(wrapped) <= MAX_MCP_RESULT_CHARS
     assert "已截断" in wrapped
+
+
+def test_truncated_result_never_exceeds_its_limit():
+    """上限说的是**最终字符串**的长度：定界符、换行与省略标记都算在配额里。
+
+    旧实现只把头尾压到 limit，前缀和标记额外加在外面，于是「截断到 8000」从来不成立——
+    多段结果共享总配额时每一段都偷偷超一点，加起来就是被上游 400 拒掉的那类请求。
+    """
+    wrapped = sanitize_result_text("x" * 100_000, limit=8_000)
+
+    assert len(wrapped) <= 8_000
+    assert wrapped.startswith(UNTRUSTED_PREFIX)
+    assert "已截断" in wrapped
+
+
+def test_exhausted_quota_returns_nothing():
+    """`limit <= 0` 表示配额已经用完：必须返回空串。
+
+    旧实现返回一句「（已截断）」——配额用尽之后凭空多出一段内容，总长上限当场失效。
+    """
+    assert sanitize_result_text("x" * 100, limit=0) == ""
+    assert sanitize_result_text("x" * 100, limit=-5) == ""
+
+
+def test_quota_smaller_than_the_delimiters_returns_nothing():
+    """连定界符都放不下时同样返回空：非空返回值一定会超 limit。"""
+    assert sanitize_result_text("hello", limit=len(UNTRUSTED_PREFIX)) == ""
+
+
+def test_result_that_exactly_fills_the_quota_is_not_truncated():
+    """刚好填满配额的结果不该被标记为截断（否则模型会以为后面还有内容）。"""
+    text = "y" * (MAX_MCP_RESULT_CHARS - len(UNTRUSTED_PREFIX) - 1)
+
+    wrapped = sanitize_result_text(text)
+
+    assert len(wrapped) == MAX_MCP_RESULT_CHARS
+    assert "已截断" not in wrapped
 
 
 def test_long_result_keeps_the_tail_so_the_real_error_survives():
@@ -280,12 +318,20 @@ def test_long_result_keeps_the_tail_so_the_real_error_survives():
 
     wrapped = sanitize_result_text(text)
 
+    assert len(wrapped) <= MAX_MCP_RESULT_CHARS
     assert "HEAD-MARK" in wrapped
     assert "TAIL-ERROR: assertion failed at line 42" in wrapped
     assert "MIDDLE-MARK" not in wrapped
-    omitted = len(text) - MAX_MCP_RESULT_CHARS
-    assert f"{omitted:,}" in wrapped
     assert "中间省略" in wrapped
+
+    # 标记里的数字必须是「实际被丢掉的正文」：数字与真实丢字量对不上时，模型会按错的数量
+    # 去估要不要缩小范围重跑。
+    body = wrapped[len(UNTRUSTED_PREFIX) + 1 :]
+    marker = re.search(r"\n……（中间省略 ([\d,]+) 个字符，已截断）……\n", body)
+    assert marker is not None
+    omitted = int(marker.group(1).replace(",", ""))
+    kept = len(body) - len(marker.group(0))
+    assert len(text) - kept == omitted
 
 
 def test_untrusted_marker_inside_content_is_neutralized():
@@ -381,7 +427,8 @@ async def test_multi_part_result_shares_one_total_quota():
     result = await make_result_processor(config)(None, call_tool, "dump", {})
 
     total = sum(len(part) for part in result)
-    assert total <= MAX_MCP_RESULT_CHARS + len(UNTRUSTED_PREFIX) + 40
+    # 每段都严格不超自己的配额，总长才有意义：旧实现每段都多出前缀与标记那几十个字符。
+    assert total <= MAX_MCP_RESULT_CHARS
     # 配额用尽后的段被丢弃：它们进上下文只会挤掉真正的对话内容
     assert len(result) == 1
 

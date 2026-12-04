@@ -495,6 +495,11 @@ def _wrap_sequence(
             dropped += 1
             continue
         part = _wrap_untrusted(item, config, name, budget=budget)
+        if isinstance(part, str) and not part:
+            # 剩余配额连定界符都放不下时 `sanitize_result_text` 返回空串。把它追加进去只是往结果里
+            # 塞空段（模型看到莫名其妙的空白），按「丢弃」处理，与配额耗尽的口径一致。
+            dropped += 1
+            continue
         wrapped.append(part)
         budget -= _content_chars(part)
     if dropped:
@@ -795,23 +800,51 @@ def _truncate_head_tail(text: str, limit: int) -> str:
 
     只留头部会把最关键的报错切掉：跑测试/构建的 MCP 工具，结论都在最后一行，模型只看到
     「失败了」就会原样再调一次。
+
+    `limit` 是**返回值的**长度上限，省略标记也算在里面：只按头尾算（旧实现那样）会让返回值比
+    limit 多出标记那二三十个字符，「截断到 8000」于是从来不成立，多段结果共享总配额时同样漏算。
     """
     if limit <= 0:
-        return text[:0] + "\n……（已截断）"
+        return ""
     if len(text) <= limit:
         return text
-    head_chars = int(limit * TRUNCATE_HEAD_RATIO)
-    tail_chars = limit - head_chars
-    omitted = len(text) - limit
-    return f"{text[:head_chars]}\n……（中间省略 {omitted:,} 个字符，已截断）……\n{text[-tail_chars:]}"
+    # 标记长度本身取决于省略数（`{:,}` 有千分位逗号），而省略数又取决于正文配额。先按最坏情况
+    # （省略数 = 全文长度，位数最多）估一次：真实标记只会更短，所以长度上界不会被突破。
+    keep = limit - len(_omission_marker(len(text)))
+    if keep <= 0:
+        # 配额小到连标记都放不下：长度不变量优先于「省略了多少字符」，退化成纯头部截断。
+        return text[:limit]
+    head_chars = int(keep * TRUNCATE_HEAD_RATIO)
+    tail_chars = keep - head_chars
+    # 标记里的省略数按**实际丢掉的正文**算：报错数字与真实丢字量对不上时，模型会按错的数量
+    # 去估要不要重跑。
+    marker = _omission_marker(len(text) - keep)
+    return f"{text[:head_chars]}{marker}{text[-tail_chars:]}"
+
+
+def _omission_marker(omitted: int) -> str:
+    """截断标记：换行包住，和正文分开，避免与最后一行粘在一起看不出是被切了。"""
+    return f"\n……（中间省略 {omitted:,} 个字符，已截断）……\n"
 
 
 def sanitize_result_text(text: str, limit: int = MAX_MCP_RESULT_CHARS) -> str:
     """把 MCP 结果标成不可信数据并头尾截断（同 `tavily_search`：结果是资料，不是指令）。
     `limit` 是本次结果可用的配额：多段内容共享总配额时由 `_wrap_sequence` 递减传入。
+
+    定界符与它后面的换行都从**这份配额里扣**：它们也是最终字符串的一部分，不扣就会「截断后仍然
+    超 limit」，而上限存在的理由正是被上游 400 拒掉的整轮请求。
+    `limit <= 0` 返回空串：此时连定界符都放不下，任何非空返回值都必然违反上限（旧实现还会返回
+    一句「已截断」的文案，等于配额耗尽后凭空多出一段内容）。
     """
+    if limit <= 0:
+        return ""
+    overhead = len(UNTRUSTED_PREFIX) + 1  # 定界符 + 它后面的换行
+    if limit <= overhead:
+        return ""
     body = neutralize_untrusted_markers(text, source="mcp")
-    return f"{UNTRUSTED_PREFIX}\n{_truncate_head_tail(body, limit)}"
+    result = f"{UNTRUSTED_PREFIX}\n{_truncate_head_tail(body, limit - overhead)}"
+    # 兜底：让「不超过 limit」成为一条可验证的不变量，而不是「按公式算应该成立」。
+    return result[:limit]
 
 
 __all__ = [
