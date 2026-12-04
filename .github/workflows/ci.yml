@@ -53,7 +53,8 @@ jobs:
       - name: 测试
         # 不需要真实模型网关、数据库、Redis 或对象存储：涉及上游的用例替换掉客户端或生成器，
         # Redis 用进程内 fakeredis，其余协作者传替身。
-        run: uv run pytest
+        # 覆盖率地板只在这里设：写进 addopts 会让本地跑单个测试文件也失败。
+        run: uv run pytest --cov-fail-under=70
 
   quality:
     # 评测框架自己的测试必须**不依赖任何服务**：它要是需要 Postgres 才能跑，
