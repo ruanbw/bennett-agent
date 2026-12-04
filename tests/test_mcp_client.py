@@ -549,6 +549,14 @@ async def test_discovery_skip_a_broken_server_but_keep_the_good_one(monkeypatch)
             exposed=raw.prefixed("good"),
         )
 
+    # 出站守卫在这里放行：本用例只锁「坏的跳过、好的照常」这一条语义，守卫本身由第 6 节
+    # 覆盖。不能让 `_screen_outbound` 去解析 `*.example`——那取决于跑测试的机器 DNS：
+    # CI 上解析失败（失败关闭）会把 good 也算成 blocked，用例拿到空列表；而某些运营商的
+    # DNS 会把不存在的域名解析到广告页，于是本地又「碰巧通过」。同一份代码两种结果。
+    async def allow_all(url: str) -> None:
+        return None
+
+    monkeypatch.setattr(mcp_client, "reject_unsafe_target", allow_all)
     monkeypatch.setattr(mcp_client, "build_toolset", fake_build)
     registry = McpRegistry(configs=configs)
 
