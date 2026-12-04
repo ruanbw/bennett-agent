@@ -145,24 +145,6 @@ async def wait_for_change(user_id: uuid.UUID, since: int, timeout: float) -> Non
 # ---------------------------------------------------------------------
 
 
-async def _next_version(session: AsyncSession, user_id: uuid.UUID) -> int:
-    """原子发号：一条语句完成「没有就建、有就 +1 并返回」。
-
-    单发语义保留给「一次只需要一个号」的调用方；push 的循环已改用 `_VersionBlocks`（块分配），
-    逐行单发在 200 行的批次上是 600 次往返，而这些往返全程都持着该用户的 advisory lock。
-    """
-    statement = (
-        pg_insert(SyncCounter)
-        .values(user_id=user_id, version=1)
-        .on_conflict_do_update(
-            index_elements=[SyncCounter.user_id],
-            set_={SyncCounter.version: SyncCounter.version + 1},
-        )
-        .returning(SyncCounter.version)
-    )
-    return int((await session.execute(statement)).scalar_one())
-
-
 async def _counter_state(session: AsyncSession, user_id: uuid.UUID) -> tuple[int, int]:
     """一次取出该用户的 (当前版本 head, 已回收墓碑的最大版本 purged_before)。
 
@@ -183,7 +165,7 @@ async def _counter_state(session: AsyncSession, user_id: uuid.UUID) -> tuple[int
 class _VersionBlocks:
     """按块向 `sync_counter` 要版本号，push 的循环里从本地块取（每次取号不再往返）。
 
-    与 `_next_version` 的单发语义等价：分配出去的值唯一且严格递增，且仍与业务写入同事务
+    与单发语义等价：分配出去的值唯一且严格递增，且仍与业务写入同事务
     （回滚时整块一起回滚）。区别只是「提前一次要 64 个」——被浪费的号留成空洞，无害。
     """
 
@@ -205,7 +187,7 @@ class _VersionBlocks:
     async def _refill(self) -> None:
         """一次拿到一整块 `[high - n + 1, high]`，`n = _ISSUE_BLOCK`。
 
-        语句形状与 `_next_version` 完全相同（`INSERT ... ON CONFLICT DO UPDATE ... RETURNING`），
+        语句形状与「+1 发号」相同（`INSERT ... ON CONFLICT DO UPDATE ... RETURNING`），
         只是 +n 而不是 +1：行锁的语义不变，并发 push 依然拿不到同一批号。首次插入取
         `version=n` 而不是 0，这样第一块正好是 `[1, n]`——版本 0 永远表示「什么都没有」，
         与 `parse_cursor("")` 的起点保持一致。
@@ -348,7 +330,7 @@ class _ConversationMeta:
     model: str | None
     reasoning_effort: str | None
     is_pinned: bool
-    #: 会话内已发过号的消息条数（`_next_seq` 每次插入 +1）。不读它就只能对每次 push
+    #: 会话内已发过号的消息条数（每插入一条消息 +1）。不读它就只能对每次 push
     #: 做一次 `COUNT(*) GROUP BY conversation_id`——而客户端**每条消息**都 push。
     seq_counter: int
 
@@ -446,25 +428,6 @@ def _conversation_signature(value: ConversationIn | _ConversationMeta) -> tuple:
         bool(value.is_pinned),
         bool(value.deleted),
     )
-
-
-async def _next_seq(session: AsyncSession, conversation_id: str) -> int:
-    """会话内顺序发号（单发）。与消息插入同事务：回滚时序号一起回滚。
-
-    push 的循环已改用 `_SeqBlocks`（按块取号）；这里保留单发语义给「一次只要一个号」的调用方，
-    也留作块分配器的参照实现。
-    """
-    statement = (
-        update(Conversation)
-        .where(Conversation.id == conversation_id)
-        .values(seq_counter=Conversation.seq_counter + 1)
-        .returning(Conversation.seq_counter)
-    )
-    value = (await session.execute(statement)).scalar_one_or_none()
-    if value is None:
-        # 调用方已经校验过会话存在；走到这里说明数据在事务里被并发删掉了。
-        raise SyncError(f"会话不存在，无法分配顺序号：{conversation_id}")
-    return int(value)
 
 
 # ---------------------------------------------------------------------
