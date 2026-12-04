@@ -500,14 +500,24 @@ async def stream_chat_events(
     # `ctx.tool_call_approved is True`，无法分辨那是用户点出来的还是编出来的）。
     # 校验的是**重建出的历史**里的 (id, 工具名, 入参)，不是 `approvals` 的键：只签 id 的话，
     # 拿一条真实批准过的 id 把工具名与入参换掉再续跑，签名照样对得上（见 `approval_token.py`）。
+    # 回执同时绑定本轮 `session_id`、有 TTL、只能消费一次：所以这里必须把本轮会话传进去，
+    # 否则签发时绑的是空串、校验时又是空串，会话隔离形同虚设。
     # 没有待批调用（claims 为空）时不必校验：那一轮不会被当成续跑，闸门也不会看到任何批准。
     # `user_id` 为 None 只可能是测试或非 HTTP 调用方，那时不做校验。
     claims = approval_claims(history)
-    if resuming and user_id is not None and claims and not verify_approvals(user_id, claims, approval_token):
-        logger.warning("审批回执缺失或不匹配，拒绝续跑 (model=%s, ids=%d)", model_name, len(claims))
+    if (
+        resuming
+        and user_id is not None
+        and claims
+        and not await verify_approvals(user_id, claims, approval_token, session_id=session_id)
+    ):
+        # 回执是一次性的：重试同一个请求不会再成功（那一份回执的 jti 已经被用掉），所以
+        # 文案必须明确要求「重新审批」而不是让用户反复点重试。仍标 retryable：重新发起一轮
+        # 是用户的正常下一步，把它标成不可重试只会让前端连「再试一次」的入口都不给。
+        logger.warning("审批回执缺失、失效、不匹配或已使用，拒绝续跑 (model=%s, ids=%d)", model_name, len(claims))
         _record_rejected_stream("approval_unverified")
         yield StreamError(
-            message="审批信息已失效，请重新发起这一轮对话",
+            message="审批信息已失效或已被使用，请重新发起这一轮对话并重新审批",
             retryable=True,
         )
         return
@@ -652,6 +662,9 @@ async def stream_chat_events(
                             granted_permissions=run_deps.permissions,
                             # 回执按用户签，换个人拿同一组 id 也验不过
                             user_id=user_id,
+                            # 回执同时绑定本轮会话：另一个会话里回放同一份回执会算不出签名
+                            # （回执另有 TTL 与一次性消费，见 `approval_token.py`）。
+                            session_id=session_id,
                         )
                         break
 

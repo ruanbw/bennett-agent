@@ -60,6 +60,7 @@ def build_approval_event(
     catalog: ToolCatalog | None = None,
     granted_permissions: Sequence[str] | frozenset[str] | None = None,
     user_id: uuid.UUID | None = None,
+    session_id: str | None = None,
 ) -> ApprovalRequiredEvent:
     """把待审批请求翻译成前端事件，补上工具说明、风险等级与**尚未授予**的权限。
 
@@ -68,6 +69,10 @@ def build_approval_event(
 
     `granted_permissions` 用来过滤掉已授予的权限：审批卡上的「本次会话允许」只该展示
     真正能解决这次拦截的权限。`None` 表示不做过滤（老调用点/测试按全部所需权限展示）。
+
+    `session_id` 进回执的 MAC：回执只在这一轮会话里有效。它**不是**授权凭据（客户端可以
+    谎报，见 `app/api/chat.py`），只用来把同一用户的两个会话隔开——旧会话里泄漏出去的回执
+    不该在新会话里换成命令执行。
     """
     source = catalog if catalog is not None else get_catalog()
     calls: list[ApprovalToolCall] = []
@@ -102,9 +107,10 @@ def build_approval_event(
             )
         )
         claims.append((tool_call_id, tool_name, getattr(part, "args", None)))
-    # 回执覆盖「本次待批的 (id, 工具名, 入参)」：续跑时客户端只能原样带回，换工具或换参数都算不出这个值。
+    # 回执覆盖「本次待批的 (id, 工具名, 入参) + 会话 + 签发时间 + jti」：续跑时客户端只能原样带回，
+    # 换工具、换参数、换会话、拖过 TTL、或把同一份回执再放一遍都过不了（见 `approval_token.py`）。
     # `user_id` 缺省（老调用点/测试）时给空串——那种事件用不了续跑，不会放开任何东西。
-    token = sign_approvals(user_id, claims) if user_id is not None else ""
+    token = sign_approvals(user_id, claims, session_id=session_id) if user_id is not None else ""
     return ApprovalRequiredEvent(tool_calls=calls, approval_token=token)
 
 

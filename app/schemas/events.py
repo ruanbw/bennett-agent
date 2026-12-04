@@ -153,9 +153,10 @@ class ApprovalRequiredEvent(BaseModel):
     type: Literal["approval_required"] = "approval_required"
     #: 待批准的调用。**顺序即模型发起顺序**，用户可按同序逐条决定。
     tool_calls: list[ApprovalToolCall]
-    #: 审批回执（HMAC，覆盖 user_id 与本次待批的 id 集合）。续跑时必须原样带回：
-    #: 没有它，客户端自己编一条含工具调用的历史 + `approvals{id:true}` 就能让闸门放行，
-    #: 「每次询问」形同虚设。空串表示老服务端，本字段加入后不会再出现。
+    #: 审批回执（HMAC，覆盖 user_id、会话、签发时间与本次待批的 (id, 工具名, 入参)）。
+    #: 续跑时必须原样带回：没有它，客户端自己编一条含工具调用的历史 + `approvals{id:true}`
+    #: 就能让闸门放行，「每次询问」形同虚设。回执同时限时并一次性消费（见
+    #: `app/services/approval_token.py`）。空串表示老服务端，本字段加入后不会再出现。
     approval_token: str = ""
 
 
