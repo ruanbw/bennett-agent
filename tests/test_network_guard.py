@@ -149,6 +149,9 @@ def test_timeout_budget_is_short_enough_for_the_hot_path():
         "[fd00:ec2::254]",  # AWS IPv6 IMDS（URL 里的 IPv6 必须带方括号）
         "[64:ff9b::a9fe:a9fe]",  # NAT64 里内嵌的 169.254.169.254
         "[::ffff:169.254.169.254]",  # IPv4-mapped
+        "[fd00:ec2::254%eth0]",  # 带 zone id：scope id 参与哈希/相等比较，不剥就被放行
+        "[::ffff:a9fe:a9fe]",  # IPv4-mapped 的十六进制写法
+        "[::ffff:0:a9fe:a9fe]",  # IPv4-translated：`ipv4_mapped` 认不出，外层 is_global=True
     ],
 )
 def test_metadata_targets_are_rejected_in_every_configuration(host):
@@ -174,6 +177,47 @@ def test_private_targets_are_allowed_unless_strict_mode_is_on(monkeypatch):
     monkeypatch.setattr(settings, "provider_block_private_targets", True)
     with pytest.raises(UnsafeOutboundTargetError):
         asyncio_run(reject_unsafe_target("http://192.168.1.10:8000/v1"))
+
+
+# ---------------------------------------------------------------------
+# zone id / IPv4-translated：分类层的两条绕过路径
+# ---------------------------------------------------------------------
+@pytest.mark.parametrize(
+    "text",
+    [
+        "fd00:ec2::254%eth0",
+        "fe80::1%en0",
+        "::ffff:a9fe:a9fe",
+        "::ffff:0:a9fe:a9fe",
+    ],
+)
+def test_zone_id_and_translated_forms_are_classified_as_metadata(text):
+    """这两个形态以前都能过：scope id 让相等比较失败，IPv4-translated 的 `ipv4_mapped` 是 None。
+
+    `fd00:ec2::254%eth0` 是链路本地/ULA 地址的正常写法（运维手填 zone id 很常见）；
+    `::ffff:0:a9fe:a9fe` 的外层 `is_global` 还是 True——只看外层就是放行 169.254.169.254。
+    """
+    assert network_guard._is_metadata_range(_addr(text)) is True
+
+
+def test_zone_id_stripping_does_not_widen_the_metadata_set():
+    """剥 zone id 只为了比较，不能把普通公网地址也判成元数据族。"""
+    assert network_guard._is_metadata_range(_addr("93.184.216.34")) is False
+    assert network_guard._is_metadata_range(_addr("2606:4700:4700::1111")) is False
+    # 带 zone id 的公网地址（写法古怪但合法）同样不该被当成元数据
+    assert network_guard._is_metadata_range(_addr("2606:4700:4700::1111%eth0")) is False
+
+
+def test_public_targets_are_still_allowed(monkeypatch):
+    """补完这两条判据后，正常出站必须照旧放行（误拒绝等于所有对话都失败）。"""
+
+    def _explode(*_args, **_kwargs):  # noqa: ANN002, ANN003
+        raise AssertionError("字面量 IP 不该触发 DNS 解析")
+
+    monkeypatch.setattr(socket, "getaddrinfo", _explode)
+
+    asyncio_run(reject_unsafe_target("http://93.184.216.34/v1"))
+    asyncio_run(reject_unsafe_target("http://[2606:4700:4700::1111]/v1"))
 
 
 def asyncio_run(coro):  # noqa: ANN001, ANN201

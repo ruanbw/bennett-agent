@@ -64,6 +64,11 @@ _NAT64_NETWORKS = (
     ipaddress.ip_network("64:ff9b:1::/48"),
 )
 
+#: IPv4-translated 前缀（`::ffff:0:a.b.c.d`，SIIT / RFC 2765 的翻译形态）。
+#: 它长得像 IPv4-mapped 但**不是**：`ipv4_mapped` 对它是 None，且外层 `is_global` 为 True，
+#: 只判外层就等于放行 `::ffff:0:a9fe:a9fe` → 169.254.169.254。内嵌 IPv4 同样在最后 32 位。
+_IPV4_TRANSLATED_NETWORK = ipaddress.ip_network("::ffff:0:0:0/96")
+
 
 def _embedded_ipv4(
     address: ipaddress.IPv4Address | ipaddress.IPv6Address,
@@ -86,6 +91,9 @@ def _embedded_ipv4(
     for network in _NAT64_NETWORKS:
         if address in network:
             return ipaddress.IPv4Address(packed & 0xFFFFFFFF)
+    # IPv4-translated `::ffff:0:a.b.c.d`：`ipv4_mapped` 认不出它，而它的 `is_global` 是 True。
+    if address in _IPV4_TRANSLATED_NETWORK:
+        return ipaddress.IPv4Address(packed & 0xFFFFFFFF)
     # IPv4-compatible ::a.b.c.d（:: 与 ::1 除外）同样按内嵌 IPv4 处理。
     if (packed >> 32) == 0 and packed not in (0, 1):
         return ipaddress.IPv4Address(packed & 0xFFFFFFFF)
@@ -103,11 +111,29 @@ def _classify_addresses(
     return addresses
 
 
+def _strip_zone_id(
+    address: ipaddress.IPv4Address | ipaddress.IPv6Address,
+) -> ipaddress.IPv4Address | ipaddress.IPv6Address:
+    """剥掉 IPv6 的 scope id（`fd00:ec2::254%eth0` → `fd00:ec2::254`）。
+
+    scope id 参与哈希与相等比较（`IPv6Address('fd00:ec2::254%eth0') != IPv6Address('fd00:ec2::254')`
+    且 hash 不同），所以带着它去和 `CLOUD_METADATA_ADDRESSES` 比**永远不等**，
+    一个 `%eth0` 后缀就能把元数据地址放行——而运维写 zone id 是链路本地地址的正常写法。
+    `ip_address()` 对不带 zone 的写法是幂等的，所以这里无条件重建。
+    """
+    try:
+        return ipaddress.ip_address(str(address).split("%", 1)[0])
+    except ValueError:  # pragma: no cover - 入参已经是 ip_address 构造过的对象
+        return address
+
+
 def _is_metadata_range(address: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
     """元数据族：任何配置下都不接受的出站目标（链路本地 / 未指定 / 组播 / 云元数据地址）。
     内嵌 IPv4 也要拆开判，它是盲 SSRF 里唯一不需要先拿到凭据的攻击面。
     """
-    for candidate in _classify_addresses(address):
+    for raw in _classify_addresses(address):
+        # 判定前统一剥 zone id：见 `_strip_zone_id`，不剥就等于给元数据拦截留了一个后缀绕过。
+        candidate = _strip_zone_id(raw)
         if candidate in CLOUD_METADATA_ADDRESSES:
             return True
         if candidate.is_link_local or candidate.is_unspecified or candidate.is_multicast:

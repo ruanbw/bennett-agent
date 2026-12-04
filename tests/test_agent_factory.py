@@ -475,6 +475,69 @@ def test_provider_injects_the_no_redirect_client():
     assert provider.client._client.follow_redirects is False
 
 
+# ---------------------------------------------------------------------
+# 装配期 httpx 客户端的生命周期
+#
+# 装配点是同步的 `lru_cache`，没有任何地方能 `await client.aclose()`：不登记、不关闭的话，
+# 每个缓存槽各留一条连接池，`--reload` / worker 回收后旧连接一直挂在宿主上。
+# ---------------------------------------------------------------------
+def test_created_upstream_clients_are_tracked():
+    """新建的客户端必须登记进追踪集合，否则停机时没人知道要关它。"""
+    provider = agent_factory.build_provider()
+
+    assert provider.client._client in agent_factory._AGENT_HTTP_CLIENTS
+
+
+def test_tracking_uses_weak_references():
+    """用 `WeakSet` 而不是列表：缓存反复换槽后旧 Agent 不可达，弱引用让它们随 GC 消失。
+
+    换成列表就是内存泄漏（32 个槽、每个带一条连接池），而且列表里躺着的都是已死的客户端。
+    """
+    import weakref
+
+    assert isinstance(agent_factory._AGENT_HTTP_CLIENTS, weakref.WeakSet)
+
+
+async def test_aclose_agent_clients_closes_tracked_clients():
+    """`aclose_agent_clients()` 是这些客户端唯一的关闭点（生产路径是 lifespan 的 finally）。"""
+    provider = agent_factory.build_provider()
+    client = provider.client._client
+    assert client.is_closed is False
+
+    await agent_factory.aclose_agent_clients()
+
+    assert client.is_closed is True
+
+
+async def test_one_client_failing_to_close_does_not_block_the_others():
+    """关闭是 best-effort：一个客户端抛异常不能让其余客户端漏关。"""
+
+    class _FakeClient:
+        def __init__(self, *, fail: bool) -> None:
+            self._fail = fail
+            self.closed = False
+
+        @property
+        def is_closed(self) -> bool:
+            return self.closed
+
+        async def aclose(self) -> None:
+            if self._fail:
+                raise RuntimeError("连接已坏")
+            self.closed = True
+
+    healthy = _FakeClient(fail=False)
+    broken = _FakeClient(fail=True)
+    agent_factory._AGENT_HTTP_CLIENTS.add(healthy)
+    agent_factory._AGENT_HTTP_CLIENTS.add(broken)
+
+    await agent_factory.aclose_agent_clients()
+
+    assert healthy.closed is True
+    # 关闭后集合被清空：再调一次不该重复 aclose
+    assert len(agent_factory._AGENT_HTTP_CLIENTS) == 0
+
+
 def test_system_prompt_survives_the_second_turn():
     """系统提示词必须在**第 2 轮**的请求里仍然存在（Must-1 的回归锁）。
 

@@ -5,6 +5,7 @@
 """
 
 import logging
+import weakref
 from collections.abc import Callable, Sequence
 from functools import lru_cache
 from typing import Any
@@ -153,6 +154,14 @@ def _settings_cache_key() -> tuple[object, ...]:
     )
 
 
+#: 装配期创建过的 httpx 客户端，供停机时统一 `aclose`。
+#: 用 `WeakSet` 而不是列表：`lru_cache` 淘汰、`reset_agent_cache()` 之后旧 Agent 连同它的
+#: 模型/客户端一起不可达，弱引用让它被 GC 回收；列表会在 32 个缓存槽反复换槽后无限增长。
+#: 注意弱引用**不等于**已关闭：`httpx.AsyncClient` 的 `__del__` 不会关连接池，
+#: 所以仍在缓存里的那些必须由 `aclose_agent_clients()` 显式关闭。
+_AGENT_HTTP_CLIENTS: weakref.WeakSet[httpx.AsyncClient] = weakref.WeakSet()
+
+
 def _build_upstream_http_client() -> httpx.AsyncClient:
     """对话链路的 httpx 客户端：不跟随重定向。
 
@@ -160,7 +169,7 @@ def _build_upstream_http_client() -> httpx.AsyncClient:
     base_url 首跳：主机返回 307/303 时请求会被发到 `Location` 指向的内网或元数据地址（M-02）。
     """
     timeout = build_upstream_timeout()
-    return httpx.AsyncClient(
+    client = httpx.AsyncClient(
         follow_redirects=False,
         timeout=timeout if timeout is not None else None,
         # 池上限与共享客户端 `http_client.DEFAULT_LIMITS` 同口径：每个 provider 各建一份
@@ -168,6 +177,28 @@ def _build_upstream_http_client() -> httpx.AsyncClient:
         # 上游挂掉时未限量的池会把打向已不可用地址的句柄攒到超时才回收。
         limits=DEFAULT_LIMITS,
     )
+    # 登记后由 lifespan 的 `aclose_agent_clients()` 统一关闭：装配点是被 `lru_cache` 包的
+    # 同步函数，没有地方能 `await client.aclose()`，不登记就永远没人关。
+    _AGENT_HTTP_CLIENTS.add(client)
+    return client
+
+
+async def aclose_agent_clients() -> None:
+    """关闭本模块装配时创建的全部 httpx 客户端；由 `app/server.py` 的 lifespan 在停机时调用。
+
+    为什么需要显式关闭：每个缓存槽（`AGENT_CACHE_SIZE`）各带一个客户端与一条连接池，
+    `AsyncClient` 被 GC 时不会关连接，进程退出时也只是把 TCP 交给内核，而 `--reload` /
+    worker 回收后旧连接会一直挂在宿主上。单个客户端关不掉只记警告，不遮蔽其它客户端。
+    """
+    clients = list(_AGENT_HTTP_CLIENTS)
+    _AGENT_HTTP_CLIENTS.clear()
+    for client in clients:
+        if client.is_closed:
+            continue
+        try:
+            await client.aclose()
+        except Exception:  # noqa: BLE001 - 关闭是 best-effort，一个失败不能挡住其它
+            logger.warning("关闭装配期的 httpx 客户端失败", exc_info=True)
 
 
 def build_provider(target: ModelTarget | None = None) -> LiteLLMProvider:
@@ -561,7 +592,14 @@ def build_summary_agent(model_name: str, *, target: ModelTarget | None = None) -
 
 
 def reset_agent_cache() -> None:
-    """清空装配缓存。供测试与「改了配置想立刻生效」的场景使用。"""
+    """清空装配缓存。供测试与「改了配置想立刻生效」的场景使用。
+
+    只清缓存，**不关客户端**：这里是被同步调用的（`lru_cache` 的 `cache_clear` 也是同步的），
+    而 `aclose()` 是协程——在这个位置 `await` 不了，`asyncio.run()` 又会把事件循环换掉，
+    绑在旧 loop 上的连接照样关不掉。清缓存后旧客户端只是变成不可达，随 GC 释放内存、
+    连接由进程退出回收；需要立刻关连接时走 `aclose_agent_clients()`（生产路径是
+    `app/server.py` 的 lifespan，停机时统一关闭）。
+    """
     _build_agent_cached.cache_clear()
     _build_title_agent_cached.cache_clear()
     _build_summary_agent_cached.cache_clear()

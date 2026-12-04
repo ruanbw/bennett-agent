@@ -301,3 +301,83 @@ def test_login_route_carries_the_ip_rate_limit_and_logout_does_not():
 
     assert enforce_auth_rate_limit in dependant_calls["/api/auth/login"]
     assert enforce_auth_rate_limit not in dependant_calls["/api/auth/logout"]
+
+
+# ---------------------------------------------------------------------
+# 停机：装配期的 httpx 客户端必须被关闭
+# ---------------------------------------------------------------------
+async def _noop(*_args, **_kwargs):  # noqa: ANN002, ANN003, ANN202
+    return None
+
+
+def _stub_lifespan(monkeypatch, steps: list[str], *, agent_close_raises: bool = False) -> None:
+    """把 lifespan 的启动/停机副作用全部换成记录器，只留「谁被调用、顺序对不对」。
+
+    真正的启动要连库、连对象存储、连 MCP，这些都与本条规则无关；这里关心的是
+    `finally` 段里每个资源都有人关，且互相不遮蔽。
+    """
+
+    async def _close_agents() -> None:
+        steps.append("agent_clients")
+        if agent_close_raises:
+            raise RuntimeError("aclose 失败")
+
+    async def _seed() -> bool:
+        return False
+
+    class _FakeEngine:
+        """`AsyncEngine.dispose` 是只读属性，只能在 server 模块里换掉整个 engine。"""
+
+        async def dispose(self) -> None:
+            steps.append("engine")
+
+    def _record(name):  # noqa: ANN001, ANN202
+        async def _closure(*_args, **_kwargs):  # noqa: ANN002, ANN003
+            steps.append(name)
+
+        return _closure
+
+    monkeypatch.setattr(server, "validate_prompts", lambda: None)
+    monkeypatch.setattr(server, "verify_schema_at_head", _noop)
+    monkeypatch.setattr(server, "seed_default_provider", _seed)
+    monkeypatch.setattr(server, "_cleanup_expired_sessions_on_startup", _noop)
+    monkeypatch.setattr(server, "_sweep_sync_tombstones_on_startup", _noop)
+    monkeypatch.setattr(server, "_warn_if_auth_rate_limit_is_global", lambda: None)
+    monkeypatch.setattr(server, "_warn_if_provider_keys_are_undecryptable", _noop)
+    monkeypatch.setattr(server, "_ensure_object_storage", _noop)
+    monkeypatch.setattr(server, "_discover_mcp_tools", _noop)
+    monkeypatch.setattr(server, "run_reaper", _noop)
+    monkeypatch.setattr(server, "run_tombstone_sweeper", _noop)
+    monkeypatch.setattr(server, "aclose_agent_clients", _close_agents)
+    monkeypatch.setattr(server, "close_http_client", _record("shared_http"))
+    monkeypatch.setattr(server, "close_redis", _record("redis"))
+    monkeypatch.setattr(server, "_close_mcp_clients", _record("mcp"))
+    monkeypatch.setattr(server, "engine", _FakeEngine())
+
+
+async def test_lifespan_closes_agent_clients_on_shutdown(monkeypatch):
+    """装配期每个缓存槽各建过一个 `httpx.AsyncClient`（`_build_upstream_http_client`）。
+
+    它们不归共享客户端管，`reset_agent_cache()` 又是同步函数（关不了协程资源），
+    所以唯一的关闭点就是 lifespan 的 `finally`。漏掉它的表现是连接池随缓存槽位放大、
+    `--reload` / worker 回收后连接一直挂在宿主上——没有任何功能性用例会因此变红。
+    """
+    steps: list[str] = []
+    _stub_lifespan(monkeypatch, steps)
+
+    async with server.lifespan(server.app):
+        assert steps == [], "启动阶段不该有停机动作"
+
+    assert "agent_clients" in steps
+
+
+async def test_agent_client_close_failure_does_not_mask_other_cleanup(monkeypatch):
+    """`finally` 里的几段清理互不遮蔽：一个 aclose 抛异常不能让数据库连接池漏掉。"""
+    steps: list[str] = []
+    _stub_lifespan(monkeypatch, steps, agent_close_raises=True)
+
+    async with server.lifespan(server.app):
+        pass
+
+    # 关闭顺序：共享 HTTP → 装配期客户端 → Redis → MCP → 数据库
+    assert steps == ["shared_http", "agent_clients", "redis", "mcp", "engine"]

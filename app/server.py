@@ -32,6 +32,7 @@ from app.db import (
 from app.middleware import MaxBodySizeMiddleware, OriginGuardMiddleware, SecurityHeadersMiddleware
 from app.observability import HttpMetricsMiddleware, RequestContextMiddleware
 from app.prompts import prompt_manager
+from app.services.agent_factory import aclose_agent_clients
 from app.services.http_client import close_http_client
 from app.services.model_service import seed_default_provider
 from app.services.redis_client import close_redis
@@ -184,6 +185,14 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
             await close_http_client()
         except Exception:  # noqa: BLE001 - 单个资源关闭失败不能遮蔽另一个资源
             logger.warning("关闭共享 HTTP 客户端失败", exc_info=True)
+        try:
+            # 装配期每个缓存槽各建过一个 `httpx.AsyncClient`（见 `agent_factory`）。它们不归
+            # 共享客户端管，`reset_agent_cache()` 又是同步函数关不了协程资源，所以停机时必须
+            # 在这里逐个 aclose：否则连接池随缓存槽位数放大，`--reload` / worker 回收后
+            # 旧连接一直挂在宿主上。
+            await aclose_agent_clients()
+        except Exception:  # noqa: BLE001 - 同上，互不遮蔽
+            logger.warning("关闭装配期的 HTTP 客户端失败", exc_info=True)
         try:
             await close_redis()
         except Exception:  # noqa: BLE001 - 同上，几个清理动作互不遮蔽

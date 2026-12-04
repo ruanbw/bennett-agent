@@ -26,6 +26,15 @@ _client: Any = None
 #: `us-east-1` 不能传 `CreateBucketConfiguration`，传了会被拒为 `InvalidLocationConstraint`。
 _DEFAULT_REGION = "us-east-1"
 
+#: `get_bytes` 的默认上限（64MB）。整对象读进内存的接口必须有个上限：键漂移（前缀写错指到别的大对象）
+#: 或对象被污染时，无上限的 `body.read()` 会直接把 API 进程的常驻内存顶上去直到 OOM——
+#: 这是「一个坏对象拖垮整个服务」的形态。真实调用方都只读小对象，64MB 足够宽松。
+DEFAULT_MAX_BYTES = 64 * 1024 * 1024
+
+#: 未声明 `Content-Length` 时的分块大小。分块是为了能在超限那一刻停下并关掉 body，
+#: 而不是先收完整个流再判长度（那就等于没有上限）。
+_READ_CHUNK_BYTES = 1024 * 1024
+
 
 def _require_credentials() -> None:
     """凭据缺失时尽早失败，并说清缺什么。
@@ -169,12 +178,48 @@ class S3ObjectStore:
             },
         )
 
-    async def get_bytes(self, key: str) -> bytes:  # noqa: ANN401
+    async def get_bytes(self, key: str, *, max_bytes: int = DEFAULT_MAX_BYTES) -> bytes:  # noqa: ANN401
+        """读取整个对象，超过 `max_bytes` 时抛 `ObjectStoreError`。
+
+        先看 `ContentLength`：声明超限就一个字节都不读（脏对象连带宽都不该占）。
+        未声明长度（部分网关的分块响应缺这个头）时按块读，一旦累计超限立刻中止并关 body——
+        无上限的 `body.read()` 在键漂移或对象被污染时会让 API 进程 OOM，而同一层的
+        `opensandbox.get_file` 已经用 Range 挡住了同类风险。
+
+        残余：声明长度很小、实际流更长时，读回来的数据才暴露真相。这里在读完后再判一次长度，
+        至少不会把它当合法结果返回（代价是这段时间的内存已经花掉了）。
+        """
         response = await self._call("get_object", Bucket=self.bucket, Key=key)
         body = response["Body"]
         try:
-            return await asyncio.to_thread(body.read)
+            declared = response.get("ContentLength")
+            if declared is not None:
+                size = int(declared)
+                if size > max_bytes:
+                    raise ObjectStoreError(
+                        f"对象过大：{key!r} 声明 {size} 字节，超过上限 {max_bytes} 字节，已拒绝读取。"
+                    )
+                data = await asyncio.to_thread(body.read)
+                if len(data) > max_bytes:
+                    raise ObjectStoreError(f"对象过大：{key!r} 实际返回 {len(data)} 字节，超过上限 {max_bytes} 字节。")
+                return data
+
+            def read_capped() -> bytes:
+                chunks: list[bytes] = []
+                total = 0
+                while True:
+                    chunk = body.read(_READ_CHUNK_BYTES)
+                    if not chunk:
+                        return b"".join(chunks)
+                    total += len(chunk)
+                    if total > max_bytes:
+                        # 中止：已读的部分直接丢掉，不返回截断结果（截断的 JSON/归档只会在下游炸）
+                        raise ObjectStoreError(f"对象过大：{key!r} 未声明长度，读取超过上限 {max_bytes} 字节，已中止。")
+                    chunks.append(chunk)
+
+            return await asyncio.to_thread(read_capped)
         finally:
+            # 异常路径也要关 body：不关会占着连接池里的连接，直到连接被回收。
             await asyncio.to_thread(body.close)
 
     async def delete(self, key: str) -> None:
