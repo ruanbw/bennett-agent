@@ -7,6 +7,8 @@
 import logging
 from dataclasses import dataclass, replace
 
+from sqlalchemy.ext.asyncio import AsyncSession
+
 from app.config import settings
 from app.db import ModelProvider, ProviderModel, async_session_maker
 from app.schemas.chat import ModelItem, ModelListResponse
@@ -88,12 +90,12 @@ async def resolve_chat_model(requested_key: str | None) -> ChatModelSnapshot:
     备用模型只在同一提供商内找：跨提供商的参数兼容性无法保证（如思考等级词表不同）。
     """
     async with async_session_maker() as session:
-        if not await registry_configured(session):
-            rows: list[tuple[ProviderModel, ModelProvider]] = []
-            registry_managed = False
-        else:
-            rows = await enabled_model_rows(session)
-            registry_managed = True
+        # 先取可用模型：有行就已经能确定「库接管了」，不必再查 registry 标记与"存在任意提供商"
+        # 那两条 SQL。远端库一个 RTT 2ms、还带 `pool_pre_ping`，这两条全落在 TTFT 之前。
+        rows: list[tuple[ProviderModel, ModelProvider]] = await enabled_model_rows(session)
+        # 只有"零个可用模型"时才有歧义：「库已接管但全部停用」与「从未配置 → 环境变量兑底」。
+        # 行非空不可能属于后者（那时库里根本没有提供商行）。
+        registry_managed = bool(rows) or await registry_configured(session)
 
     if not registry_managed:
         return await _resolve_from_gateway(requested_key)
@@ -211,9 +213,12 @@ def _default_key_of(rows: list[tuple[ProviderModel, ModelProvider]]) -> str | No
     return None
 
 
-async def _public_models() -> ModelListResponse:
-    async with async_session_maker() as session:
-        rows = await enabled_model_rows(session)
+async def _public_models(session: AsyncSession | None = None) -> ModelListResponse:
+    if session is None:
+        async with async_session_maker() as own_session:
+            return await _public_models(own_session)
+
+    rows = await enabled_model_rows(session)
 
     if not rows:
         return ModelListResponse(models=[], default_model="")
@@ -247,9 +252,14 @@ async def _public_models() -> ModelListResponse:
 
 
 async def fetch_available_models(*, use_cache: bool = True) -> ModelListResponse:
-    """获取可用模型列表：库已接管时只看后台开关（不缓存），否则走环境变量兜底网关。"""
-    if await provider_config_exists():
-        return await _public_models()
+    """获取可用模型列表：库已接管时只看后台开关（不缓存），否则走环境变量兜底网关。
+
+    只开一个 session：原先 `provider_config_exists()` 与 `_public_models()` 各开一个，
+    同样的探测做两遍，而这是每次页面加载都会打的端点。
+    """
+    async with async_session_maker() as session:
+        if await registry_configured(session):
+            return await _public_models(session)
 
     result, _ = await gateway._load_models(use_cache=use_cache)
     return result
