@@ -244,9 +244,11 @@ X-Accel-Buffering: no
 服务端只看历史形状，不看客户端声明：历史里「有调用、无结果」的 id 才需要决定，
 **缺失的一律按拒绝处理**。权限键由服务端目录校验，未知键 422。
 
-`approval_token` 是对 `(user_id, 本次待批的 id 集合)` 的 HMAC（`app/services/approval_token.py`）：
+`approval_token` 是对 `(user_id, 本次待批调用的 [id, 工具名, 规范化入参])` 的 HMAC（`app/services/approval_token.py`）：
 没有它，客户端自己拼一条含工具调用的历史 + `approvals{id: true}` 就能让闸门放行——闸门只看
-`ctx.tool_call_approved`，分辨不出那是用户点的还是编的。验不过时本轮以 `error` 结束，
+`ctx.tool_call_approved`，分辨不出那是用户点的还是编的。签的是**工具名与入参**，不只是 id：
+只签 id 的话，拿一条真实批准过的 id 把 `tool_name` 或 `args` 换掉再续跑，签名照样对得上——
+审批卡上批的是 `ls`，执行的是 `rm -rf`。验不过时本轮以 `error` 结束，
 提示「审批信息已失效，请重新发起这一轮对话」，不执行任何工具。
 
 ## 错误映射

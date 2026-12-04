@@ -33,6 +33,7 @@ from app.services.agent_factory import build_agent, build_summary_agent
 from app.services.approval_flow import (
     _pending_from_result,
     _remember_deferred,
+    approval_claims,
     build_approval_event,
     build_resume_results_for,
 )
@@ -476,9 +477,13 @@ async def stream_chat_events(
     # 续跑必须带回服务端签发的审批回执：否则客户端自己拼一条含工具调用的历史 +
     # `approvals{id:true}` 就能让闸门放行，「每次选择询问」形同虚设（闸门只看
     # `ctx.tool_call_approved is True`，无法分辨那是用户点出来的还是编出来的）。
+    # 校验的是**重建出的历史**里的 (id, 工具名, 入参)，不是 `approvals` 的键：只签 id 的话，
+    # 拿一条真实批准过的 id 把工具名与入参换掉再续跑，签名照样对得上（见 `approval_token.py`）。
+    # 没有待批调用（claims 为空）时不必校验：那一轮不会被当成续跑，闸门也不会看到任何批准。
     # `user_id` 为 None 只可能是测试或非 HTTP 调用方，那时不做校验。
-    if resuming and user_id is not None and not verify_approvals(user_id, (approvals or {}).keys(), approval_token):
-        logger.warning("审批回执缺失或不匹配，拒绝续跑 (model=%s, ids=%d)", model_name, len(approvals or {}))
+    claims = approval_claims(history)
+    if resuming and user_id is not None and claims and not verify_approvals(user_id, claims, approval_token):
+        logger.warning("审批回执缺失或不匹配，拒绝续跑 (model=%s, ids=%d)", model_name, len(claims))
         _record_rejected_stream("approval_unverified")
         yield StreamError(
             message="审批信息已失效，请重新发起这一轮对话",

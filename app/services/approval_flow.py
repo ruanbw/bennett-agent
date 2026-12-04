@@ -17,13 +17,13 @@ from pydantic_ai import (
     ToolApproved,
     ToolDenied,
 )
-from pydantic_ai.messages import ModelMessage
+from pydantic_ai.messages import ModelMessage, ModelResponse, ToolCallPart
 
 from app.runtime.approval import DENIED_RESULT, all_deferred_ids
 from app.runtime.catalog import ToolCatalog, get_catalog
 from app.runtime.permissions import missing_permissions, permission_label
 from app.schemas.events import ApprovalRequiredEvent, ApprovalToolCall
-from app.services.approval_token import sign_approvals
+from app.services.approval_token import CallClaim, sign_approvals
 from app.services.event_translation import _serialize_tool_args
 
 logger = logging.getLogger(__name__)
@@ -71,6 +71,8 @@ def build_approval_event(
     """
     source = catalog if catalog is not None else get_catalog()
     calls: list[ApprovalToolCall] = []
+    # 回执签的对象：事件里下发的每条调用的 (id, 工具名, 入参)，与下面填充 `calls` 同源。
+    claims: list[CallClaim] = []
     for part in requests.approvals:
         tool_call_id = getattr(part, "tool_call_id", "") or ""
         tool_name = getattr(part, "tool_name", "") or ""
@@ -94,9 +96,10 @@ def build_approval_event(
                 permission_labels=[label_by_key.get(key, permission_label(key)) for key in permission_keys],
             )
         )
-    # 回执覆盖「本次待批的 id 集合」：续跑时客户端只能原样带回，伪造 id 算不出这个值。
+        claims.append((tool_call_id, tool_name, getattr(part, "args", None)))
+    # 回执覆盖「本次待批的 (id, 工具名, 入参)」：续跑时客户端只能原样带回，换工具或换参数都算不出这个值。
     # `user_id` 缺省（老调用点/测试）时给空串——那种事件用不了续跑，不会放开任何东西。
-    token = sign_approvals(user_id, [call.tool_call_id for call in calls]) if user_id is not None else ""
+    token = sign_approvals(user_id, claims) if user_id is not None else ""
     return ApprovalRequiredEvent(tool_calls=calls, approval_token=token)
 
 
@@ -120,6 +123,25 @@ def _describe_permissions(tool_name: str, catalog: ToolCatalog) -> tuple[list[st
         logger.warning("读取工具权限失败 (tool=%s)", tool_name, exc_info=True)
         return ([], [])
     return ([str(key) for key in (keys or [])], [str(label) for label in (labels or [])])
+
+
+def approval_claims(history: list[ModelMessage]) -> list[CallClaim]:
+    """从重建出的历史里取「待批调用」的 `(id, 工具名, 入参)`——回执校验的对象。
+
+    只取悬空的那几条（有调用、无结果）：回执覆盖的是本次待批集合，不是整条历史。
+    历史形状是唯一权威判据（`all_deferred_ids`），所以这里不需要看客户端的 `approvals`。
+    """
+    pending = all_deferred_ids(history)
+    if not pending:
+        return []
+    claims: list[CallClaim] = []
+    for message in history:
+        if not isinstance(message, ModelResponse):
+            continue
+        for part in message.parts:
+            if isinstance(part, ToolCallPart) and part.tool_call_id in pending:
+                claims.append((part.tool_call_id, part.tool_name, part.args))
+    return claims
 
 
 def build_resume_results_for(

@@ -131,14 +131,22 @@ class AgentRunDeps:
       "permission_labels": ["执行命令"]
     }
   ],
-  "approval_token": "v1.9f2c…"
+  "approval_token": "v2.9f2c…"
 }
 ```
 
-`approval_token` 是对 `(user_id, 本次待批的 id 集合)` 的 HMAC（`app/services/approval_token.py`），
+`approval_token` 是对 `(user_id, 本次待批调用的 [id, 工具名, 规范化入参])` 的 HMAC（`app/services/approval_token.py`），
 续跑时必须原样带回。原因很直接：服务端无状态，闸门只看「这次调用被标记为已批准」，分辨不出
 那是用户点的批准还是客户端编的。没有回执时，自己拼一条含工具调用的历史 +
-`approvals{id: true}` 就能执行任意 `DANGEROUS` 工具。集合里多一个或少一个 id，签名就对不上。
+`approvals{id: true}` 就能执行任意 `DANGEROUS` 工具。
+
+签的是 `(id, 工具名, 规范化入参)` 三元组，所以多一个 id、换一个工具、改一个参数，签名都对不上。
+入参先规范化再进 MAC：客户端回放的是 JSON 文本、签发时是模型给的对象，`{"a":1}` 与 `{"a": 1}`
+是同一个调用，不该因此判成伪造。
+
+**这层的边界要先说清**：`permissions` 同样是客户端在请求体里声明的，服务端不保存「谁批准过什么」。
+一个被攻陷的客户端直接声明全部权限就够了，不需要伪造审批。所以审批闸门防的是模型被诱导
+（提示注入让它去调 `sandbox_reset`）、以及历史被篡改；不防本机客户端被攻陷。
 
 `permissions` 是**尚未授予**的权限（已授予的会被过滤掉）：如果拦截来自未知风险等级而非权限，
 这个列表为空，前端不会展示「本次会话允许」按钮——授了也解决不了这次拦截。
