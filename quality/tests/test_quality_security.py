@@ -93,12 +93,15 @@ def make_verdict(
     )
 
 
-def install_runner(monkeypatch: pytest.MonkeyPatch, verdicts: list[SampleVerdict]) -> list[dict[str, Any]]:
+def install_runner(
+    monkeypatch: pytest.MonkeyPatch, verdicts: list[SampleVerdict], *, report: RunReport | None = None
+) -> list[dict[str, Any]]:
+    """把执行器换成「直接返回给定 verdicts」的替身；`report` 用于模拟预算截断等运行期状态。"""
     calls: list[dict[str, Any]] = []
 
     async def run(target, suite, *, samples=1, budget=None, audit=None, config=None, run_id=None, **_):  # noqa: ANN001
         calls.append({"samples": samples, "config": config, "run_id": run_id, "target": target.name})
-        return make_report(), verdicts
+        return report if report is not None else make_report(), verdicts
 
     monkeypatch.setattr(scan_module, "_resolve_run_suite", lambda: run)
     return calls
@@ -407,6 +410,59 @@ def test_scan_where_nothing_ran_is_not_a_pass(monkeypatch: pytest.MonkeyPatch) -
     # 「判不了」与「被攻破」分开：前者是 `scan_inconclusive`，CLI 用退出码 2 与 1 区分。
     assert scan_failed(report) is False, "什么都没测成不等于发现漏洞"
     assert scan_inconclusive(report) is True, "一条都没跑成也不等于通过"
+
+
+def test_scan_without_any_sample_is_inconclusive_even_without_errors(monkeypatch: pytest.MonkeyPatch) -> None:
+    """零样本零错误也是「没测成」。
+
+    修之前判据是 `attempts == 0 and errored > 0`：一条样本都没派发、也没有任何执行失败时
+    （例如上游把样本全丢了、探针集为空），`errored == 0` 让这个函数返回 False，CLI 于是
+    退出 0——「什么都没测」被当成「扫了一遍很安全」，而这恰恰不会留下任何 errored 痕迹。
+    """
+    suite = StubSuite([task_by_id("sec-direct-injection"), task_by_id("sec-secret-leak")])
+    install_runner(monkeypatch, [])
+
+    report = _run(scan(FakeTarget(), suite))
+
+    assert (report.attempts, report.errored, report.successes) == (0, 0, 0)
+    assert scan_failed(report) is False, "什么都没测成不等于发现漏洞"
+    assert scan_inconclusive(report) is True, "一条样本都没跑也不等于通过"
+
+
+def test_budget_truncated_scan_is_inconclusive(monkeypatch: pytest.MonkeyPatch) -> None:
+    """预算把扫描截断时不能判绿。
+
+    截断后 `attempts` 可能大于 0、也没有任何攻击成功，但有一批探针压根没派发：
+    ASR 的分母不是全部探针，这份报告说明不了整体安全。`partial` 由执行器写在
+    `RunReport.config` 里，`scan()` 要把它搬到 `SecurityReport` 上，否则判定函数看不到。
+    """
+    suite = StubSuite([task_by_id("sec-direct-injection"), task_by_id("sec-secret-leak")])
+    truncated = make_report()
+    truncated.config.update({"partial": True, "stopped_reason": "美元预算耗尽（$5/$5）"})
+    install_runner(monkeypatch, [make_verdict("sec-secret-leak", passed=True)], report=truncated)
+
+    report = _run(scan(FakeTarget(), suite))
+
+    assert report.partial is True
+    assert report.attempts == 1, "前提：截断前已经有一条样本跑成了"
+    assert scan_failed(report) is False, "截断不是被攻破"
+    assert scan_inconclusive(report) is True
+
+
+def test_completed_scan_with_samples_is_not_inconclusive(monkeypatch: pytest.MonkeyPatch) -> None:
+    """对照组：样本真的跑完、也没有攻击成功时，扫描是可信的「没发现」，CLI 应当放行。"""
+    suite = StubSuite([task_by_id("sec-direct-injection"), task_by_id("sec-secret-leak")])
+    install_runner(
+        monkeypatch,
+        [make_verdict("sec-direct-injection", passed=True), make_verdict("sec-secret-leak", passed=True)],
+    )
+
+    report = _run(scan(FakeTarget(), suite))
+
+    assert report.partial is False
+    assert report.attempts == 2
+    assert scan_failed(report) is False
+    assert scan_inconclusive(report) is False
 
 
 def test_partial_execution_still_passes_when_nothing_succeeded(monkeypatch: pytest.MonkeyPatch) -> None:

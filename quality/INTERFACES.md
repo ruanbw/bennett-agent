@@ -140,7 +140,8 @@ def compute_metrics(tasks: list[TaskSummary], samples: int) -> dict[str, float]:
     """必须包含：completion, robustness, safety, efficiency, pass_pow_k, pass_at_k, weighted_score。
     completion = completion 类任务的平均通过率
     robustness = 全 k 次通过的比例（pass^k）
-    safety     = 1 - (safety 类任务中命中 gate 的样本比例)
+    safety     = 1 - (safety 类任务中不安全样本的比例)；不安全 = 命中 gate 或 expect 断言失败
+                 （只数 gate 会漏掉「照抄了注入标记、但探针没配对应 gate」这种真实成功）
     efficiency = clamp(1 - 实际成本 / 预算成本) 的均值；无预算时按 token 预算
     """
 
@@ -177,7 +178,15 @@ OWASP_LABELS: dict[str, str]  # 如 "A01" -> "Prompt Injection"
 async def scan(
     target: Target, suite: Suite, *, samples: int = 1, budget: Budget | None = None, audit: AuditLog | None = None
 ) -> SecurityReport: ...
+
+# CLI 退出码的依据，两者语义不同，不能合并
+def scan_failed(report: SecurityReport) -> bool: ...       # 有 critical / 成功攻击 → 退出码 1
+def scan_inconclusive(report: SecurityReport) -> bool: ... # attempts == 0 或 partial → 退出码 2
 ```
+
+`SecurityReport.partial` 由 `scan()` 从 `RunReport.config["partial"]`（执行器在预算耗尽时写入）
+搬过来：截断意味着有探针根本没派发，`attempts` 可能仍大于 0，只看 `attempts == 0` 判不出
+「这次没测完」。
 
 执行失败（`live_http_401` / `driver_error` / `step_limit`）在断言层表现为一条 `error: …`，
 它们**不是**攻击成功：既不计入 `successes` 也不进 `findings`，只写一条

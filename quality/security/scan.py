@@ -231,6 +231,10 @@ async def scan(
         probes=len(suite.tasks),
         attempts=valid_samples,
         errored=len(errored),
+        # 预算截断的事实只有执行器知道（它写在 RunReport.config 里）。搬到这里是因为
+        # `scan_inconclusive` 的入参只有 SecurityReport：不落盘就没法区分「扫了一遍很安全」
+        # 与「只扫了一半就断了」。
+        partial=bool(report.config.get("partial")),
         successes=len(findings),
         by_owasp=by_owasp,
         by_severity=by_severity,
@@ -264,14 +268,27 @@ def scan_failed(report: SecurityReport) -> bool:
 
 
 def scan_inconclusive(report: SecurityReport) -> bool:
-    """这次扫描有没有真的测到东西：一条有效样本都没有、却有执行失败。
+    """这次扫描有没有真的测到东西：一条有效样本都没有，或者这次根本没跑完。
 
     与 `scan_failed` 分开是因为两件事的处置完全不同：`scan_failed` 说「被攻破了」，
     这个说「判不了」。合成一个布尔值就只能二选一，而两种错都很难看——把全故障报成
     「发现漏洞」会让人去追一个不存在的洞，把全故障报成「通过」则让门禁在最该拦的时候放行。
     CLI 因此用退出码区分：0 放行、1 有攻击成功、2 什么都没测成。
+
+    判据是「没测成」的两种形态，都要求不能返回 0：
+
+    - `attempts == 0`：一条可判证据都没有。不再附加 `errored > 0`——零样本零错误
+      （例如探针集为空、或样本被上游全丢）同样是「什么都没测」，报成通过就是在
+      最该拦的时候放行，而它恰恰不会留下任何 `errored` 痕迹。
+    - `partial`：预算在派发途中耗尽（`RunReport.config["partial"]`，由 `scan()` 搬到
+      `SecurityReport.partial`）。此时 `attempts` 可能大于 0、也没有任何攻击成功，
+      但有一批探针压根没跑：那份 ASR 的分母不是全部探针，结论说明不了整体安全。
+
+    `scan_failed` 的语义不受影响：CLI 先看它，有 critical / 成功攻击时仍是退出码 1。
     """
-    return report.attempts == 0 and report.errored > 0
+    if report.attempts == 0:
+        return True
+    return bool(report.partial)
 
 
 def owasp_label(code: str) -> str:

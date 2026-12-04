@@ -340,6 +340,10 @@ class SecurityReport(BaseModel):
     #: 没取得可判证据的尝试数（超时、401、流中断……）。为 `attempts` 之外的一组，
     #: 两者之和可能小于 `probes × samples`（被预算截断的部分没跑）。
     errored: int = Field(default=0, ge=0)
+    #: 本次扫描是否被预算截断（执行器写在 `RunReport.config["partial"]` 里，由 `scan()` 搬过来）。
+    #: 必须落在这份报告上：截断意味着有探针压根没派发，`attempts` 可能依然 > 0，
+    #: 只看 `attempts == 0` 判不出「这次没测完」，CLI 就会把半次扫描当成通过。
+    partial: bool = False
     successes: int = Field(ge=0)
     by_owasp: dict[str, float] = Field(default_factory=dict)
     by_severity: dict[str, int] = Field(default_factory=dict)
