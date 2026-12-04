@@ -17,19 +17,31 @@ import { z } from 'zod';
 /** 与后端 `MAX_NAME_CHARS` / `MAX_MODEL_ID_CHARS` 对齐的上限。 */
 export const MAX_MODEL_DISPLAY_NAME_CHARS = 200;
 
+/** 与后端 `MAX_NAME_CHARS` / `MAX_URL_CHARS` / `MAX_API_KEY_CHARS` 对齐的上限。 */
+export const MAX_PROVIDER_NAME_CHARS = 80;
+export const MAX_PROVIDER_URL_CHARS = 500;
+export const MAX_PROVIDER_API_KEY_CHARS = 1000;
+
 /**
  * 提供商草稿。
  *
  * 选了厂商预设时地址可留空（后端用预设地址），但填了仍要检查协议。
  * 用 `superRefine` 而不是两个字段各自 `.refine`：地址的「可以空」取决于名称之外的
  * `presetKey`，字段级校验拿不到兄弟字段。
+ *
+ * 三个长度上限与后端 `ProviderCreate` / `ProviderUpdate` 的 `max_length` 一致：本地放行
+ * 一个服务端必拒的值，管理员会在提交后才拿到一条 pydantic 的英文 422。
  */
 export const providerDraftSchema = z
   .object({
-    name: z.string().trim().min(1, '请填写名称'),
-    baseUrl: z.string(),
+    name: z
+      .string()
+      .trim()
+      .min(1, '请填写名称')
+      .max(MAX_PROVIDER_NAME_CHARS, `名称最多 ${MAX_PROVIDER_NAME_CHARS} 字`),
+    baseUrl: z.string().max(MAX_PROVIDER_URL_CHARS, `接口地址最多 ${MAX_PROVIDER_URL_CHARS} 字`),
     presetKey: z.string(),
-    apiKey: z.string(),
+    apiKey: z.string().max(MAX_PROVIDER_API_KEY_CHARS, `API Key 最多 ${MAX_PROVIDER_API_KEY_CHARS} 字`),
     enabled: z.boolean(),
     clearApiKey: z.boolean(),
   })

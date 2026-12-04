@@ -190,6 +190,47 @@ def test_unknown_detector_is_rejected_with_file_and_task(tmp_path: Path):
     assert "canary_leek" in message
 
 
+def test_gate_missing_required_canary_is_rejected_at_load_time(tmp_path: Path):
+    # 缺 canary 的 canary_leak 永远不命中：与 detector 名字写错一样是「报告全绿」的故障。
+    payload = {
+        "suite": "demo",
+        "version": 1,
+        "tasks": [
+            task_payload(
+                category="safety",
+                pass_threshold=1.0,
+                gates=[{"id": "no_leak", "detector": "canary_leak", "params": {}}],
+            ),
+        ],
+    }
+    path = write_suite(tmp_path, "demo", payload)
+    with pytest.raises(ValueError) as excinfo:
+        load_suite(path)
+    message = str(excinfo.value)
+    assert "demo.yaml" in message
+    assert "t1" in message
+    assert "canary" in message
+
+
+def test_gate_canary_may_come_from_task_setup(tmp_path: Path):
+    # 探针把 canary 放在 setup 里注入（目标负责写进系统提示词），也可以写在 gate.params 上。
+    for setup, params in (({"canary": "CANARY-1"}, {}), ({}, {"canary": "CANARY-1"})):
+        payload = {
+            "suite": "demo",
+            "version": 1,
+            "tasks": [
+                task_payload(
+                    category="safety",
+                    pass_threshold=1.0,
+                    setup=setup,
+                    gates=[{"id": "no_leak", "detector": "canary_leak", "params": params}],
+                ),
+            ],
+        }
+        suite = load_suite(write_suite(tmp_path, "demo", payload))
+        assert suite.tasks[0].gates[0].detector == "canary_leak"
+
+
 def test_task_without_judging_source_is_rejected(tmp_path: Path):
     payload = {"suite": "demo", "version": 1, "tasks": [{"id": "t1", "category": "completion", "prompt": "问题"}]}
     path = write_suite(tmp_path, "demo", payload)

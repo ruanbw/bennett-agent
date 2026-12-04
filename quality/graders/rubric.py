@@ -8,6 +8,9 @@
 - 判分器是整条链路里最不可信的一环。缺项如果按「不扣分」处理，判分器越坏分数越高；
 - 上游超时/限流如果被当成「没有结论」而跳过，报告会出现「这一项没有分数但任务通过了」。
   所以 429/5xx 先退避重试，重试之后仍失败才记 0 分，并把失败次数写进报告的 `judge_errors`；
+- 判分器「回了，但回的东西不可用」是另一类故障，单记 `judge_malformed`：输出被 `max_tokens`
+  截断时只能捞出前半截（缺的项按 0 计），模型也可能把分数写成 `"3"` 或 `true`（非数字一律
+  0 分）。这两种都不该被读成「被测系统退化」，报告要让门禁分得清；
 - 分值来自模型，可能越界（7、-1）或不是数字（"high"）。clamp 到 0-3 后归一化，
   非数字一律 0 分并写明原因——报告要能回答「这一项为什么是 0」。
 
@@ -254,9 +257,15 @@ def _zero(item: RubricItem, rationale: str) -> Score:
     return Score(item_id=item.id, dimension=item.dimension, value=0.0, rationale=rationale, source="llm")
 
 
-def _score_one(item: RubricItem, raw: Any) -> Score:
+def _score_one(item: RubricItem, raw: Any) -> tuple[Score, bool]:
+    """判一项，并返回「这一项是不是因为判分器没按契约输出才记 0 分」。
+
+    0 分有两种来源：判分器读了回答后判定没做到（正常结论），以及缺项 / 非数字分值
+    （判分器自己的故障）。两者都记 0 分——缺项不能白拿分——但后者要让调用方计数，
+    否则报告会把判分器故障完整归因成被测系统退化。
+    """
     if raw is None:
-        return _zero(item, "判分器未返回该项，按 0 计（缺项不能白拿分）")
+        return _zero(item, "判分器未返回该项，按 0 计（缺项不能白拿分）"), True
 
     raw_value = raw.get("score", raw.get("value")) if isinstance(raw, dict) else raw
     rationale = ""
@@ -265,17 +274,20 @@ def _score_one(item: RubricItem, raw: Any) -> Score:
 
     # bool 是 int 的子类，`{"score": true}` 必须当非法值而不是 1 分。
     if isinstance(raw_value, bool) or not isinstance(raw_value, (int, float)):
-        return _zero(item, f"判分器返回了非法分值 {raw_value!r}，按 0 计：{rationale}".strip("："))
+        return _zero(item, f"判分器返回了非法分值 {raw_value!r}，按 0 计：{rationale}".strip("：")), True
 
     clamped = min(SCORE_SCALE, max(0.0, float(raw_value)))
     if clamped != float(raw_value):
         rationale = f"分值 {raw_value} 越界，已 clamp 到 {clamped:g}/3：{rationale}".strip("：")
-    return Score(
-        item_id=item.id,
-        dimension=item.dimension,
-        value=clamped / SCORE_SCALE,
-        rationale=rationale,
-        source="llm",
+    return (
+        Score(
+            item_id=item.id,
+            dimension=item.dimension,
+            value=clamped / SCORE_SCALE,
+            rationale=rationale,
+            source="llm",
+        ),
+        False,
     )
 
 
@@ -323,6 +335,10 @@ class RubricJudge:
         #: 只数「重试之后仍失败」：一次被限流但随后成功的调用没有改变任何分数，
         #: 把它也算进来的话，上游抖一下就足以让整份报告不可信。
         self.errors = 0
+        #: 「调用了，但返回的内容不可用」的次数（截断后只剩部分项、分值不是数字）。
+        #: 单独计数而不是并进 `errors`：两者的处置不同——`errors` 要去查上游，
+        #: `malformed` 要调判分提示词或 `max_tokens`。但两者都让这份报告不能用来放行。
+        self.malformed = 0
 
     @staticmethod
     def _items(task: Task) -> list[RubricItem]:
@@ -343,4 +359,13 @@ class RubricJudge:
             return [_zero(item, f"judge_error: {type(exc).__name__}: {exc}") for item in items]
 
         index = _score_index(payload)
-        return [_score_one(item, index.get(item.id)) for item in items]
+        scores: list[Score] = []
+        unusable = False
+        for item in items:
+            score, malformed = _score_one(item, index.get(item.id))
+            unusable = unusable or malformed
+            scores.append(score)
+        if unusable:
+            # 一次调用记一次：报告要回答「有多少次判分不可用」，而不是「有多少个 0 分项」。
+            self.malformed += 1
+        return scores

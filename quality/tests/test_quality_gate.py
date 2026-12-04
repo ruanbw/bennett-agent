@@ -232,6 +232,52 @@ def test_judge_errors_block_release():
     assert any("判分调用失败" in reason for reason in outcome.failures)
 
 
+def test_judge_malformed_blocks_release():
+    current = make_report(run_id="cur", config={"judge_model": "group/judge-a", "judge_malformed": 1})
+    baseline = make_report(run_id="base", config={"judge_model": "group/judge-a"})
+
+    outcome = evaluate_gate(current, baseline)
+
+    # 截断后缺项、分值不是数字：分数看起来是「被测系统没做到」，实际是判分器没按契约输出。
+    assert outcome.failed is True
+    assert any("判分返回不可用" in reason for reason in outcome.failures)
+
+
+def test_efficiency_is_skipped_when_budget_limits_differ():
+    baseline = make_report(run_id="base", config={"budget": {"max_usd": 5.0}})
+    current = make_report(run_id="cur", metrics=with_metrics(efficiency=0.4), config={"budget": {"max_usd": 1.0}})
+
+    outcome = evaluate_gate(current, baseline)
+
+    # efficiency = 1 - 实际消耗/预算上限：换一个上限，跌幅与被测系统无关。
+    assert outcome.failed is False
+    assert "efficiency" not in outcome.deltas
+    assert any("预算上限不同" in note for note in outcome.notes)
+
+
+def test_efficiency_is_skipped_when_only_one_side_has_a_budget():
+    baseline = make_report(run_id="base")
+    current = make_report(run_id="cur", metrics=with_metrics(efficiency=0.4), config={"budget": {"max_usd": 1.0}})
+
+    outcome = evaluate_gate(current, baseline)
+
+    # 一边不设预算（efficiency 恒为 1.0）、一边设了：同样是分母不同。
+    assert outcome.failed is False
+    assert "efficiency" not in outcome.deltas
+
+
+def test_efficiency_is_still_compared_when_budget_limits_match():
+    budget = {"max_usd": 5.0, "max_tokens": None, "max_seconds": None}
+    baseline = make_report(run_id="base", config={"budget": dict(budget)})
+    current = make_report(run_id="cur", metrics=with_metrics(efficiency=0.4), config={"budget": dict(budget)})
+
+    outcome = evaluate_gate(current, baseline)
+
+    # 上限一致时 efficiency 的跌幅是真实信号（同一笔预算花得多），不能一并跳过。
+    assert outcome.failed is True
+    assert outcome.deltas["efficiency"] == pytest.approx(-0.6)
+
+
 def test_metric_missing_on_one_side_is_noted_not_failed():
     baseline = make_report(run_id="base")
     current_metrics = with_metrics()

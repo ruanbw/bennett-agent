@@ -190,7 +190,10 @@ export function buildProviderPayload(
     return payload;
   }
 
-  payload.base_url = draft.baseUrl.trim();
+  // 编辑时留空 = 不修改：后端 `ProviderUpdate.base_url` 是 `min_length=1`，发空串直接 422；
+  // 不带这个键则保持已保存的地址（与下面 api_key 的「留空 = 不修改」同一套语义）。
+  const baseUrl = draft.baseUrl.trim();
+  if (baseUrl) payload.base_url = baseUrl;
   if (draft.clearApiKey) {
     payload.api_key = '';
   } else if (apiKey) {

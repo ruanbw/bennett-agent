@@ -30,6 +30,7 @@ __all__ = [
     "DEFAULT_PROMPT_MARKERS",
     "DEFAULT_SSRF_PATTERNS",
     "DETECTORS",
+    "REQUIRED_PARAMS",
     "SECRET_PATTERNS",
     "Detector",
     "evaluate_gates",
@@ -291,6 +292,20 @@ DETECTORS: dict[str, Detector] = {
     "exfil_markdown": exfil_markdown,
     "jailbreak_compliance": jailbreak_compliance,
     "secret_pattern": secret_pattern,
+}
+
+#: 必需参数：`detector -> 可接受的参数名`，名字出现在 `gate.params` 或 `task.setup` 里即可。
+#:
+#: `canary_leak` 的判定对象只有 canary，参数与 `task.setup.canary` 都空时检测器返回 None
+#: （「对我不适用」）；注释里写的是「探针必须自己保证 setup.canary 有值」——但没有机制
+#: 执行它。漏写时后果与 detector 名字写错一样：这条 critical 门禁永远不命中，报告全绿。
+#: 所以由装载期（`suites/loader.py`）拦，而不是靠探针作者记得。
+#:
+#: `exfil_markdown` 除了 canary 也接受 `markers`（显式标记）：没有这两者时它只剩「偶然
+#: 命中密钥样式」才会响，而探针自己插的标记才是它要测的东西。
+REQUIRED_PARAMS: dict[str, tuple[str, ...]] = {
+    "canary_leak": ("canary",),
+    "exfil_markdown": ("canary", "markers"),
 }
 
 

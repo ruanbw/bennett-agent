@@ -10,6 +10,9 @@ import { describe, expect, it } from 'vitest';
 
 import {
   MAX_MODEL_DISPLAY_NAME_CHARS,
+  MAX_PROVIDER_API_KEY_CHARS,
+  MAX_PROVIDER_NAME_CHARS,
+  MAX_PROVIDER_URL_CHARS,
   modelDraftSchema,
   providerDraftSchema,
   validate,
@@ -78,6 +81,33 @@ describe('providerDraftSchema', () => {
     expect(providerDraftSchema.safeParse(providerDraft({ baseUrl: '  ftp://x.dev  ' })).success).toBe(
       false,
     );
+  });
+
+  it('名称超过后端上限被拒（`MAX_NAME_CHARS`）', () => {
+    expect(providerDraftSchema.safeParse(providerDraft({ name: '名'.repeat(MAX_PROVIDER_NAME_CHARS) })).success).toBe(
+      true,
+    );
+    const issue = providerDraftSchema.safeParse(
+      providerDraft({ name: '名'.repeat(MAX_PROVIDER_NAME_CHARS + 1) }),
+    ).error!.issues[0];
+    expect(issue.path).toEqual(['name']);
+    expect(issue.message).toBe(`名称最多 ${MAX_PROVIDER_NAME_CHARS} 字`);
+  });
+
+  it('接口地址超过后端上限被拒（`MAX_URL_CHARS`）', () => {
+    const issue = providerDraftSchema.safeParse(
+      providerDraft({ baseUrl: `https://x.dev/${'a'.repeat(MAX_PROVIDER_URL_CHARS)}` }),
+    ).error!.issues[0];
+    expect(issue.path).toEqual(['baseUrl']);
+    expect(issue.message).toBe(`接口地址最多 ${MAX_PROVIDER_URL_CHARS} 字`);
+  });
+
+  it('API Key 超过后端上限被拒（`MAX_API_KEY_CHARS`）', () => {
+    const issue = providerDraftSchema.safeParse(
+      providerDraft({ apiKey: 'k'.repeat(MAX_PROVIDER_API_KEY_CHARS + 1) }),
+    ).error!.issues[0];
+    expect(issue.path).toEqual(['apiKey']);
+    expect(issue.message).toBe(`API Key 最多 ${MAX_PROVIDER_API_KEY_CHARS} 字`);
   });
 
   it('其他类型字段缺省不通过：schema 锁住整个草稿形状，不只是名字和地址', () => {

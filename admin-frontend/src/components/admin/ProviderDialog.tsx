@@ -185,6 +185,13 @@ export function ProviderDialog({ open, onOpenChange, provider, onSaved }: Provid
 
   const nameError = formState.errors.name?.message;
   const baseUrlError = formState.errors.baseUrl?.message;
+  // 编辑时留空 = 不修改（`buildProviderPayload` 不发 base_url，后端保持原值）；
+  // 新增时留空 = 用预设地址。两种语义不同，提示必须分开写，否则管理员会以为清空等于用预设。
+  const baseUrlHint = selectedPreset
+    ? isEdit
+      ? '已按厂商预设填充；留空则保留已保存的地址。改成代理/镜像地址时认证方式仍按该厂商处理。'
+      : '已按厂商预设填充；留空则使用预设地址。改成代理/镜像地址时认证方式仍按该厂商处理。'
+    : '必须是以 http:// 或 https:// 开头的 OpenAI 兼容地址。';
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
@@ -316,11 +323,7 @@ export function ProviderDialog({ open, onOpenChange, provider, onSaved }: Provid
                 {baseUrlError}
               </p>
             ) : (
-              <p className="text-[11px] text-muted-foreground">
-                {selectedPreset
-                  ? '已按厂商预设填充；留空则使用预设地址。改成代理/镜像地址时认证方式仍按该厂商处理。'
-                  : '必须是以 http:// 或 https:// 开头的 OpenAI 兼容地址。'}
-              </p>
+              <p className="text-[11px] text-muted-foreground">{baseUrlHint}</p>
             )}
           </div>
 

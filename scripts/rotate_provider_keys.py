@@ -16,7 +16,7 @@
     uv run python scripts/rotate_provider_keys.py --apply
     # 4) 输出里不再有「解不开」的行后，删掉 PROVIDER_KEY_SECRET_PREVIOUS
 
-退出码：0 全部就绪（含试运行且无待办）；1 有行解不开或写库失败。
+退出码：0 全部就绪（含试运行且无待办）；1 有行解不开、写库失败，或执行期间被后台修改而跳过。
 
 必须走原始 SQL：经过 `EncryptedText` 后读到的是明文，分不清「没配密钥」与「已经是当前密钥」
 （见 `app/db/maintenance.audit_provider_key_decryption` 的同一理由）。
@@ -51,6 +51,8 @@ class _Pending:
     provider_id: uuid.UUID
     name: str
     ciphertext: str
+    #: 读到的原密文。写回时带上它做条件，见 `_apply`。
+    expected_ciphertext: str
 
 
 async def _collect() -> tuple[list[_Pending], list[tuple[str, str]], int]:
@@ -81,19 +83,47 @@ async def _collect() -> tuple[list[_Pending], list[tuple[str, str]], int]:
         if secret_box.decrypt_secret(reencrypted) != plaintext:
             broken.append((str(provider_id), str(name)))
             continue
-        pending.append(_Pending(provider_id=provider_id, name=str(name), ciphertext=reencrypted))
+        pending.append(
+            _Pending(
+                provider_id=provider_id,
+                name=str(name),
+                ciphertext=reencrypted,
+                expected_ciphertext=str(raw),
+            )
+        )
     return pending, broken, up_to_date
 
 
-async def _apply(pending: list[_Pending]) -> None:
-    """一次事务写完全部行：失败就整体回滚，不留「一半新密钥、一半旧密钥」的中间态。"""
+async def _apply(pending: list[_Pending]) -> list[_Pending]:
+    """一次事务写完全部行：失败就整体回滚，不留「一半新密钥、一半旧密钥」的中间态。
+
+    条件里带上原密文（乐观锁）：`_collect` 与写库之间管理员可能在后台改了某个 key，
+    无条件的 `WHERE id` 会把那次更新覆盖成「旧明文的新密文」——新密钥静默丢失，而库里
+    是一份密码学上合法、上游却 401 的密文。rowcount=0 说明这行已被改过，跳过并报出来。
+
+    返回被跳过的行，调用方负责报出来。
+    """
+    skipped: list[_Pending] = []
     async with async_session_maker() as session:
         for item in pending:
-            await session.execute(
-                text("UPDATE model_provider SET api_key = :api_key WHERE id = :provider_id"),
-                {"api_key": item.ciphertext, "provider_id": item.provider_id},
+            result = await session.execute(
+                text(
+                    "UPDATE model_provider SET api_key = :api_key "
+                    "WHERE id = :provider_id AND api_key = :expected_ciphertext"
+                ),
+                {
+                    "api_key": item.ciphertext,
+                    "provider_id": item.provider_id,
+                    "expected_ciphertext": item.expected_ciphertext,
+                },
             )
+            # `Session.execute` 的静态返回类型是 `Result`，但 UPDATE 实际给的是有 `rowcount` 的
+            # `CursorResult`。用 `getattr` 而不是 `assert isinstance(...)`：`-O` 下断言会被剥掉
+            # （同 `app/services/model_service/provider_repo.py` 的写法）。
+            if int(getattr(result, "rowcount", 0) or 0) == 0:
+                skipped.append(item)
         await session.commit()
+    return skipped
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -134,20 +164,35 @@ async def run(args: argparse.Namespace) -> int:
 
     if not args.apply:
         print("试运行结束，未写库。确认无误后加 --apply。")
+        # 写回是「先读后写」：中间被后台改过的行会被乐观锁跳过（多跑一次就好），
+        # 但先把话说在前面，省得把一次轮换拆成两趟。
+        print("  执行期间请在管理后台停止修改提供商密钥。", file=sys.stderr)
         return EXIT_OK if not broken else EXIT_FAILED
 
     if pending:
         try:
-            await _apply(pending)
+            skipped = await _apply(pending)
         except Exception as exc:  # noqa: BLE001 - 脚本的出口，错误信息要原样给运维看
             print(f"错误：写库失败，已回滚，没有行被修改（{type(exc).__name__}: {exc}）", file=sys.stderr)
             return EXIT_FAILED
-        print(f"✓ 已重加密 {len(pending)} 行。")
+        applied = len(pending) - len(skipped)
+        if applied:
+            print(f"✓ 已重加密 {applied} 行。")
+        for item in skipped:
+            print(
+                f"  ! {item.name} ({item.provider_id}) 在执行期间被修改过，已跳过："
+                "它的密钥不是本次读到的那个，重跑一次即可",
+                file=sys.stderr,
+            )
     else:
+        skipped = []
         print("没有需要重加密的行。")
 
-    if broken:
-        print("仍有解不开的行，见上文；处理完之前不要删 PROVIDER_KEY_SECRET_PREVIOUS。", file=sys.stderr)
+    if broken or skipped:
+        if broken:
+            print("仍有解不开的行，见上文；处理完之前不要删 PROVIDER_KEY_SECRET_PREVIOUS。", file=sys.stderr)
+        if skipped:
+            print("有行因执行期间被修改而未重加密，重跑本脚本即可；未完成之前不要删旧密钥。", file=sys.stderr)
         return EXIT_FAILED
     print("全部行都已使用当前密钥，可以删除 PROVIDER_KEY_SECRET_PREVIOUS。")
     return EXIT_OK

@@ -24,6 +24,7 @@ from __future__ import annotations
 import json
 import sys
 from pathlib import Path
+from typing import NoReturn
 
 # 脚本在 <仓库根>/scripts/ 下,parents[1] 即仓库根;这样无论从哪个
 # working-directory 调用(比如 CI 里 job 默认 working-directory 是 frontend/),
@@ -34,6 +35,15 @@ PACKAGES = ("frontend", "admin-frontend")
 #: lock 里顶层依赖的键前缀。嵌套副本的键形如 `a/node_modules/b`,必须排除:
 #: 那是某个包的私有副本,不是「两个前端装了什么」。
 _LOCK_PREFIX = "node_modules/"
+
+#: 「没法检查」的退出码。与「发现不一致」的 1 分开：前者要修守卫（例如把 lock 提交上来），
+#: 后者要对齐版本。`raise SystemExit("文案")` 的退出码是 1，做不到这个区分。
+EXIT_UNCHECKABLE = 2
+
+
+def _uncheckable(message: str) -> NoReturn:
+    print(message, file=sys.stderr)
+    sys.exit(EXIT_UNCHECKABLE)
 
 
 def _read_json(path: Path) -> dict:
@@ -46,11 +56,11 @@ def _read_json(path: Path) -> dict:
         with path.open(encoding="utf-8") as f:
             data = json.load(f)
     except OSError as exc:
-        raise SystemExit(f"无法读取 {path}：{exc}") from exc
+        _uncheckable(f"无法读取 {path}：{exc}")
     except json.JSONDecodeError as exc:
-        raise SystemExit(f"{path} 不是合法 JSON：{exc}") from exc
+        _uncheckable(f"{path} 不是合法 JSON：{exc}")
     if not isinstance(data, dict):
-        raise SystemExit(f"{path} 的顶层不是对象")
+        _uncheckable(f"{path} 的顶层不是对象")
     return data
 
 

@@ -461,6 +461,88 @@ def test_optimize_writes_candidates_and_audit(
     assert any('"tune.end"' in line for line in actions)
 
 
+def test_optimize_rejects_candidate_whose_report_is_partial(
+    _isolated_runs_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """预算耗尽时未跑的任务被丢掉，残报告的满分是「分母变小」的产物。
+
+    只剩一条任务全过的报告会显示 `weighted_score=1.0`、`safety=1.0`，在择优里稳赢；
+    `runner/gate.py` 对同样的报告是拒绝放行的，调优不能把门禁会拦下的候选选出来。
+    """
+
+    async def run(target, suite, *, samples=1, budget=None, audit=None, config=None, run_id=None, **_):  # noqa: ANN001
+        if "PARTIAL" in target.prompt_text:
+            report = failing_run(weighted=1.0, safety=1.0)
+            report.config.update({"partial": True, "stopped_reason": "美元预算耗尽（$5/$5）"})
+            return report, failing_verdicts()
+        return failing_run(weighted=0.90, safety=1.0), failing_verdicts()
+
+    monkeypatch.setattr(loop, "_resolve_run_suite", lambda: run)
+    proposer = ScriptedProposer(
+        lambda prompt_text, _index: [
+            line_patch(prompt_text, "- 时间类问题先调用 get_current_time。", cid="p-time"),
+            line_patch(prompt_text, "- 残报告标记 PARTIAL。", cid="p-partial"),
+        ]
+    )
+
+    report = _run(
+        optimize(
+            FakeTarget,
+            StubSuite(),
+            failing_run(),
+            failing_verdicts(),
+            proposer=proposer,
+            prompt_text=PROMPT,
+            iterations=1,
+        )
+    )
+
+    partial = next(candidate for candidate in report.candidates if candidate.id == "c02")
+    assert partial.metrics["weighted_score"] == 1.0
+    assert partial.passed is False
+    assert report.selected == "c01"
+
+
+def test_optimize_rejects_candidate_with_judge_errors(
+    _isolated_runs_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """判分器故障记下的 0 分会把候选压成「退化」，反之也可能是假分数：两边都不能入选。"""
+
+    async def run(target, suite, *, samples=1, budget=None, audit=None, config=None, run_id=None, **_):  # noqa: ANN001
+        if "JUDGE_BROKEN" in target.prompt_text:
+            report = failing_run(weighted=1.0, safety=1.0)
+            report.config["judge_errors"] = 2
+            return report, failing_verdicts()
+        return failing_run(weighted=0.90, safety=1.0), failing_verdicts()
+
+    monkeypatch.setattr(loop, "_resolve_run_suite", lambda: run)
+    proposer = ScriptedProposer(
+        lambda prompt_text, _index: [
+            line_patch(prompt_text, "- 时间类问题先调用 get_current_time。", cid="p-time"),
+            line_patch(prompt_text, "- 判分器故障标记 JUDGE_BROKEN。", cid="p-broken"),
+        ]
+    )
+
+    report = _run(
+        optimize(
+            FakeTarget,
+            StubSuite(),
+            failing_run(),
+            failing_verdicts(),
+            proposer=proposer,
+            prompt_text=PROMPT,
+            iterations=1,
+        )
+    )
+
+    broken = next(candidate for candidate in report.candidates if candidate.id == "c02")
+    assert broken.metrics["weighted_score"] == 1.0
+    assert broken.passed is False
+    assert report.selected == "c01"
+
+
 def test_optimize_stops_when_budget_exhausted(monkeypatch: pytest.MonkeyPatch) -> None:
     runner, calls = make_runner(lambda prompt_text: (0.90, 1.0))
     monkeypatch.setattr(loop, "_resolve_run_suite", lambda: runner)
@@ -584,3 +666,51 @@ def test_optimize_reuses_the_same_graders_for_candidates(
     )
 
     assert seen == [graders], "候选重跑没有收到基线的判分器"
+
+
+def test_optimize_records_judge_failures_on_candidate_reports(
+    _isolated_runs_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """候选报告要自带判分器故障计数，否则 `judge_errors > 0` 这条门槛永远不会触发。
+
+    命令行层（`_record_judge`）只写 `run` 的报告；调优闭环自己跑候选，得自己记。
+    """
+
+    class CountingJudge:
+        id = "llm"
+        errors = 0
+        malformed = 0
+
+        async def grade(self, task, trace):  # noqa: ANN001 - 与 Grader 协议同形
+            return []
+
+    judge = CountingJudge()
+
+    async def run(target, suite, *, samples=1, graders=None, budget=None, audit=None, config=None, run_id=None, **_):  # noqa: ANN001
+        assert graders == [judge], "候选重跑没拿到基线的判分器"
+        report = failing_run(weighted=0.99, safety=1.0)
+        # 这次重跑里判分器挂了一次：0 分来自判分器，不是提示词。
+        judge.errors += 1
+        return report, failing_verdicts()
+
+    monkeypatch.setattr(loop, "_resolve_run_suite", lambda: run)
+    graders: list[Grader] = [judge]  # type: ignore[list-item]  # 只实现协议里的两个成员
+
+    report = _run(
+        optimize(
+            FakeTarget,
+            StubSuite(),
+            failing_run(),
+            failing_verdicts(),
+            proposer=ScriptedProposer(lambda prompt_text, _i: [line_patch(prompt_text, "- 补充约束 X。", cid="p-x")]),
+            prompt_text=PROMPT,
+            iterations=1,
+            graders=graders,
+        )
+    )
+
+    candidate = report.candidates[1]
+    assert candidate.metrics["weighted_score"] == 0.99
+    assert candidate.passed is False
+    assert report.selected == "base"

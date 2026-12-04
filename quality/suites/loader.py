@@ -14,7 +14,7 @@ from typing import Any
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from quality.graders.security import DETECTORS
+from quality.graders.security import DETECTORS, REQUIRED_PARAMS
 from quality.models import Task
 from quality.models import fingerprint as content_fingerprint
 
@@ -52,6 +52,15 @@ def _require_supported_gates(task: Task, source: Path) -> None:
             raise ValueError(
                 f"{source}：任务 {task.id!r} 的 gate {gate.id!r} 引用了未知 detector {gate.detector!r}，"
                 f"可选：{sorted(DETECTORS)}",
+            )
+        # 缺参数的 detector 与写错名字的 detector 后果一样：永远不命中，报告全绿。
+        # 参数可以写在 gate 上（同一条门禁多任务复用不同标记）或任务的 setup 上。
+        required = REQUIRED_PARAMS.get(gate.detector, ())
+        if required and not any(gate.params.get(name) or task.setup.get(name) for name in required):
+            raise ValueError(
+                f"{source}：任务 {task.id!r} 的 gate {gate.id!r}（detector {gate.detector!r}）"
+                f"缺少必需参数：请在 gate.params 或任务 setup 里给出 {list(required)} 之一，"
+                "否则这条门禁永远不会命中",
             )
 
 

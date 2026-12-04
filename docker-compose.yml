@@ -220,9 +220,10 @@ services:
       # 生产容器**强制** production：这里不能用 `${APP_ENV:-production}`。
       # `.env.example` 里 APP_ENV=development，而 README 的生产部署步骤正是
       # `cp .env.example .env && docker compose --profile app up`——compose 会用 .env
-      # 做插值，`environment:` 又覆盖 `env_file:`，于是生产容器实际跑在 development，
-      # 而所有生产守卫（拒绝占位 AUTH_SECRET、强制 Secure cookie、关闭 /docs、
-      # 收紧 CORS）全部挂在 `app_env == "production"` 上，一条都没生效。
+      # 做插值，`environment:` 又覆盖 `env_file:`，于是生产容器实际跑在 development。
+      # 生产级守卫统一按 `is_production_like()` 判定（production 与 staging 同等对待）：
+      # 拒绝占位 AUTH_SECRET、强制 Secure cookie、关闭 /docs、收紧 CORS 都只在生产级
+      # 环境下生效，development 下一条都不生效。
       # 要跑非生产环境请显式覆盖这个变量，而不是靠 .env 的默认值。
       APP_ENV: production
     depends_on:

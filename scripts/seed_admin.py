@@ -20,7 +20,9 @@
 
 - 账号不存在 → 创建为 `superadmin`；
 - 账号已存在且已是 `superadmin` → 不动（除非 `--force-reset`）；
-- 账号已存在但是普通用户 / `admin` → **默认只报错不升权**，必须显式 `--promote`。
+- 账号已存在但是普通用户 / `admin` → **默认只报错不升权**，必须显式 `--promote`；
+- 升权后若账号处于封禁状态（`is_active=False`），角色确实变了但登录仍会被拒，
+  脚本会明说这一点并以非 0 退出，不会把「无法登录」报成「已就绪」。
 
 最后一条是刻意的：安静地把一个已存在的普通账号提升为最高权限，等于给「猜到某个
 已注册邮箱」留了一条后门。要升就说清楚。
@@ -230,6 +232,16 @@ async def run(args: argparse.Namespace) -> int:
         promoted = await _promote(existing)
         print(f"✓ 已提升为 {ROLE_SUPERADMIN}: {promoted.email}")
         existing = promoted
+        if not promoted.is_active:
+            # 角色变了但登录链路会因 is_active=False 直接拒掉。这条必须单独说：
+            # 运维拿着「已提升」的结论去试登录，只会去查密码或以为是缓存。
+            # 退出码不能是 0：部署脚本会据此认为「管理员已就绪」。
+            print(
+                "  但该账号处于封禁状态（is_active=False），现在仍然无法登录；"
+                "请先在管理后台解封（用户列表 → 解封）后重跑本脚本。",
+                file=sys.stderr,
+            )
+            return EXIT_FAILED
         if not args.force_reset:
             return EXIT_OK
 

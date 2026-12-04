@@ -472,6 +472,40 @@ async def test_rubric_judge_does_not_count_execution_errors_as_judge_errors():
     judge = RubricJudge(FakeJudgeClient({"scores": {"a": {"score": 3}}}))
     await judge.grade(llm_task("a"), make_trace("", error="driver_error: TimeoutError: 30s"))
     assert judge.errors == 0
+    assert judge.malformed == 0
+
+
+async def test_rubric_judge_counts_truncated_payload_as_malformed():
+    """截断后的残结果缺项按 0 计，但那些 0 分不是被测系统的。
+
+    `salvage_scores` 让被 `max_tokens` 截断的调用能回半份结果，不把「判分器预算不够」
+    伪装成「被测系统全盘崩了」；代价是缺项被按 0 计，所以必须单独记一笔。
+    """
+    judge = RubricJudge(FakeJudgeClient({"scores": {"a": {"score": 3}}}))
+    scores = await judge.grade(llm_task("a", "b"), make_trace("答案"))
+
+    assert [(s.item_id, s.value) for s in scores] == [("a", 1.0), ("b", 0.0)]
+    assert judge.malformed == 1
+    assert judge.errors == 0
+
+
+async def test_rubric_judge_counts_non_numeric_score_as_malformed():
+    """`"3"` / `true` 都是模型没按契约输出：记 0 分，同时记一次判分器故障。"""
+    for payload in ({"scores": {"a": {"score": "3"}}}, {"scores": {"a": {"score": True}}}):
+        judge = RubricJudge(FakeJudgeClient(payload))
+        scores = await judge.grade(llm_task("a"), make_trace("答案"))
+
+        assert scores[0].value == 0.0
+        assert judge.malformed == 1, payload
+        assert judge.errors == 0
+
+
+async def test_rubric_judge_does_not_flag_well_formed_payloads_as_malformed():
+    """正常结论（包括判 0 分与越界 clamp）不是判分器故障，否则门禁会被天天误报。"""
+    judge = RubricJudge(FakeJudgeClient({"scores": {"a": {"score": 0}, "b": {"score": 7}}}))
+    await judge.grade(llm_task("a", "b"), make_trace("答案"))
+
+    assert judge.malformed == 0
 
 
 async def test_rubric_judge_satisfies_the_protocol():

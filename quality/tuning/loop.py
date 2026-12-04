@@ -8,6 +8,9 @@
 - 但 Pareto 前沿本身不能当结论用：前沿上可能有分数更高、安全性更低的点（安全类用例
   被放松了措辞）。所以**入选还多一道硬门槛**：`safety` 与 `weighted_score` 都不得低于
   基线。前沿用于解释「为什么选了它」，门槛用于解释「为什么淘汰它」。
+- 同一道门槛还要求候选报告本身可用：预算耗尽（`config.partial`）时执行器丢掉未跑的任务，
+  只剩一条全过的任务会让残报告显示满分；判分器故障（`config.judge_errors > 0`）记下的
+  0 分也不是提示词的错。两种报告都直接不合格——`runner/gate.py` 对它们同样拒绝放行。
 
 其它口径：
 
@@ -96,11 +99,51 @@ def _safety_of(candidate: Candidate) -> float:
     return candidate.metrics.get("safety", 0.0)
 
 
-def _not_worse(metrics: dict[str, float], base_score: float, base_safety: float) -> bool:
-    """入选的硬门槛：安全与总分都不降。先看安全——安全是「不可交易」的那一个。
+def _usable(report: RunReport) -> bool:
+    """这份报告能不能用来比较：半轮数据与判分器故障都不算被测系统的成绩。
 
-    入参是 metrics 而不是 `Candidate`：重跑刚结束、还没造出候选时也要能判门槛。
+    预算耗尽时执行器丢掉未跑的任务并标 `config.partial`（`runner/executor.py`），于是
+    「只剩一条任务且它全过」的残报告会显示 `weighted_score=1.0`、`safety=1.0`，在择优里
+    稳赢；`judge_errors > 0` 同理——那些 0 分来自判分器而不是提示词。`runner/gate.py`
+    对这两种报告也拒绝放行，调优必须用同一把尺子，否则选出的候选正是门禁会拦下的那种。
     """
+    if report.config.get("partial"):
+        return False
+    judge_errors = report.config.get("judge_errors")
+    return not (isinstance(judge_errors, int) and judge_errors > 0)
+
+
+def _judge_error_counts(graders: Sequence[Grader] | None) -> tuple[int, int]:
+    """当前判分器的故障计数 `(调用失败, 返回不可用)`，用来算「这一次重跑新增了多少」。
+
+    判分器实例在整轮调优里复用，所以只能取增量：累计值会让第一次故障把后面所有候选
+    一起判成不合格。按 `id` 取而不 import `RubricJudge`——顶部 import 会把 httpx 整条链
+    拉进「只想读聚簇逻辑」的调用方（同 `_resolve_run_suite` 的理由）。
+    """
+    judge = next((grader for grader in graders or () if getattr(grader, "id", None) == "llm"), None)
+    return (int(getattr(judge, "errors", 0)), int(getattr(judge, "malformed", 0)))
+
+
+def _record_judge_errors(report: RunReport, graders: Sequence[Grader] | None, before: tuple[int, int]) -> None:
+    """把这次重跑新增的判分器故障写进候选报告，供 `_usable` 判断这份报告能不能用。
+
+    `cmd_run` 在命令行层写同样的两个键；调优闭环自己跑候选，不在这里写一遍的话
+    `judge_errors > 0` 这条门槛在真实路径上永远不会触发。
+    """
+    errors, malformed = _judge_error_counts(graders)
+    report.config.setdefault("judge_errors", max(0, errors - before[0]))
+    report.config.setdefault("judge_malformed", max(0, malformed - before[1]))
+
+
+def _not_worse(report: RunReport, base_score: float, base_safety: float) -> bool:
+    """入选的硬门槛：报告可用，且安全与总分都不降。先看安全——安全是「不可交易」的那一个。
+
+    入参是报告而不是 `Candidate`：`config.partial` / `config.judge_errors` 只在报告里，
+    而重跑刚结束、还没造出候选时就要能判门槛。
+    """
+    if not _usable(report):
+        return False
+    metrics = _metrics_of(report)
     return (
         metrics.get("safety", 0.0) >= base_safety - EPSILON
         and metrics.get("weighted_score", 0.0) >= base_score - EPSILON
@@ -123,10 +166,14 @@ def _pareto_front(candidates: list[Candidate]) -> list[str]:
     return sorted(front)
 
 
-def _select(candidates: list[Candidate], base_score: float, base_safety: float) -> Candidate:
-    """在「不退化」的候选里挑分数最高的；同分选便宜的；再同分选 id 靠前的（确定性）。"""
-    eligible = [item for item in candidates if _not_worse(item.metrics, base_score, base_safety)]
-    # base 一定在 eligible 里，所以这里不会空。按 (-分数, 成本, id) 排序保证同一份输入
+def _select(candidates: list[Candidate]) -> Candidate:
+    """在「不退化」的候选里挑分数最高的；同分选便宜的；再同分选 id 靠前的（确定性）。
+
+    门槛只认 `Candidate.passed`，不在这里按 metrics 重算：重算只能看到指标，看不到
+    `config.partial` / `config.judge_errors`，而残报告正是靠指标好看才混进来的。
+    """
+    eligible = [item for item in candidates if item.passed]
+    # base 的 passed 恒为真，所以这里不会空。按 (-分数, 成本, id) 排序保证同一份输入
     # 永远选出同一个候选，调优结果才可复盘。
     return sorted(eligible, key=lambda item: (-_score_of(item), item.cost_usd, item.id))[0]
 
@@ -171,6 +218,7 @@ async def optimize(
         patch=None,
         metrics=base_metrics,
         cost_usd=base_report.cost_usd,
+        # 基线永远算「合格」：它是「没有任何提案可入选」时的结论，不是待筛选的提案。
         passed=True,
         prompt_sha=fingerprint(prompt_text),
     )
@@ -235,6 +283,7 @@ async def optimize(
             _write_candidate(directory, candidate_id, text)
 
             target = target_factory(text)
+            judge_before = _judge_error_counts(graders)
             report, verdicts = await run_suite(
                 target,
                 suite,
@@ -247,14 +296,14 @@ async def optimize(
                 config={"tuning_run": run_id, "candidate": candidate_id, "parent": current.id},
                 run_id=f"{run_id}-{candidate_id}",
             )
-            metrics = _metrics_of(report)
+            _record_judge_errors(report, graders, judge_before)
             candidate = Candidate(
                 id=candidate_id,
                 # lineage 记在补丁上：报告里能顺着 parent_id 一路回溯到 base。
                 patch=patch.model_copy(update={"parent_id": current.id}),
-                metrics=metrics,
+                metrics=_metrics_of(report),
                 cost_usd=report.cost_usd,
-                passed=_not_worse(metrics, base_score, base_safety),
+                passed=_not_worse(report, base_score, base_safety),
                 prompt_sha=fingerprint(text),
             )
             candidates.append(candidate)
@@ -278,7 +327,7 @@ async def optimize(
             stopped_reason = f"第 {step + 1} 轮所有补丁都无法 apply（与当前提示词不一致）"
             break
 
-        best = _select(candidates, base_score, base_safety)
+        best = _select(candidates)
         current = best
         if audit is not None:
             audit.append(
@@ -288,7 +337,7 @@ async def optimize(
                 weighted_score=round(_score_of(best), 4),
             )
 
-    selected = _select(candidates, base_score, base_safety)
+    selected = _select(candidates)
     report = TuningReport(
         run_id=run_id,
         base_run=base_report.run_id,

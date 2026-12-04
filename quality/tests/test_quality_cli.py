@@ -89,6 +89,20 @@ def test_record_judge_counts_failures_after_the_run() -> None:
     assert report.config["judge_errors"] == 2
 
 
+def test_record_judge_counts_malformed_returns() -> None:
+    """截断后缺项、分值不是数字同样是判分器故障：不写进报告，门禁就看不见。"""
+    args = build_parser().parse_args(["run", "--suite", "x.yaml"])
+    graders = _graders(args)
+    judge = next(grader for grader in graders if grader.id == "llm")
+    report = make_report()
+
+    judge.malformed = 1
+    _record_judge(report, graders)
+
+    assert report.config["judge_malformed"] == 1
+    assert report.config["judge_errors"] == 0
+
+
 def test_record_judge_without_llm_judge_is_explicit() -> None:
     args = build_parser().parse_args(["run", "--suite", "x.yaml", "--judge", "none"])
     report = make_report()
@@ -99,6 +113,7 @@ def test_record_judge_without_llm_judge_is_explicit() -> None:
     # 缺键会被 `evaluate_gate` 当成「老报告，不比」。
     assert "judge_model" in report.config and report.config["judge_model"] is None
     assert report.config["judge_errors"] == 0
+    assert report.config["judge_malformed"] == 0
 
 
 # =====================================================================
@@ -155,3 +170,44 @@ def test_cmd_scan_reports_errored_attempts_and_stays_green(
 
     assert cli.cmd_scan(args) == 0
     assert "2 次尝试未取得可判证据" in capsys.readouterr().err
+
+
+# =====================================================================
+# 调优闭环的预算
+# =====================================================================
+
+
+def test_cmd_tune_shares_one_budget_between_baseline_and_optimize(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """`--budget-usd 5` 的语义是「这次调优最多花 5」。
+
+    基线跑与调优闭环各建一个 `Budget` 时，实际可花到上限的两倍；而且基线超支不会阻止
+    第二阶段继续派发——两者看的是各自的计数器。
+    """
+    from quality import cli
+    from quality.models import TuningReport
+
+    seen: list[tuple[str, object]] = []
+
+    async def fake_run_suite(  # noqa: ANN001 - 替身与 run_suite 同形
+        target, suite, *, samples=1, concurrency=4, graders=None, budget=None, run_id=None, audit=None, config=None
+    ):
+        seen.append(("baseline", budget))
+        return make_report(), []
+
+    async def fake_optimize(target_factory, suite, base_report, base_verdicts, *, budget=None, **kwargs):  # noqa: ANN001
+        seen.append(("optimize", budget))
+        return TuningReport(run_id="tune-run", base_run=base_report.run_id, objective="o", selected="base")
+
+    monkeypatch.setattr(cli, "DEFAULT_RUNS", tmp_path / "runs")
+    monkeypatch.setattr(cli, "run_suite", fake_run_suite)
+    monkeypatch.setattr(cli, "load_suite", lambda path: object())
+    monkeypatch.setattr("quality.tuning.loop.optimize", fake_optimize)
+    args = build_parser().parse_args(["tune", "--suite", "x.yaml", "--budget-usd", "5"])
+
+    assert cli.cmd_tune(args) == 0
+    assert [name for name, _ in seen] == ["baseline", "optimize"]
+    baseline_budget, optimize_budget = (budget for _, budget in seen)
+    assert baseline_budget is not None
+    assert baseline_budget is optimize_budget

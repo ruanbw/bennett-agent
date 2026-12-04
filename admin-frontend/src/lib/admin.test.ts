@@ -216,6 +216,14 @@ describe('buildProviderPayload', () => {
     expect(payload.enabled).toBe(true);
   });
 
+  it('编辑时地址留空也表示「不修改」：请求体里没有 base_url', () => {
+    const payload = buildProviderPayload(draft({ baseUrl: '   ' }), 'edit');
+
+    // 后端 `ProviderUpdate.base_url` 是 `min_length=1`：发空串会 422，不带键才是「保持原值」。
+    expect(payload).not.toHaveProperty('base_url');
+    expect(payload.name).toBe('DeepSeek');
+  });
+
   it('编辑时勾选清除密钥就发空串（后端据此清空已保存的值）', () => {
     const payload = buildProviderPayload(draft({ apiKey: 'sk-ignored', clearApiKey: true }), 'edit');
 

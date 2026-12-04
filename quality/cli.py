@@ -74,15 +74,19 @@ def _record_judge(report: RunReport, graders: list[Any]) -> None:
 
     判分模型 id 必须进报告：换过判分模型的两份报告不可比（LLM judge 的 self-preference
     有实证），而 `gate.py` 只有读得到 `judge_model` 才会拒绝这种对比。
-    `judge_errors` 同理：它说明有些 0 分来自判分器故障而不是被测系统。
-    三个值都在跑完之后写：`judge_errors` 是运行的结果，`judge_model` / `judge_base_url`
-    与它同源——分成两处写，报告里迟早会出现「分数是 A 判的、门禁读到的是 B」。
+    `judge_errors` 同理：它说明有些 0 分来自判分器故障而不是被测系统；`judge_malformed`
+    是同一件事的另一半（调用成功了，但缺项 / 分值不是数字，那几项同样按 0 计）。
+    四个值都在跑完之后写：`judge_errors` / `judge_malformed` 是运行的结果，`judge_model` /
+    `judge_base_url` 与它同源——分成两处写，报告里迟早会出现「分数是 A 判的、门禁读到的是 B」。
     """
     judge = next((grader for grader in graders if isinstance(grader, RubricJudge)), None)
     client = getattr(judge, "client", None)
     report.config["judge_model"] = getattr(client, "model", None)
     report.config["judge_base_url"] = getattr(client, "base_url", None)
     report.config["judge_errors"] = judge.errors if judge is not None else 0
+    # 判分器「回了但回的东西不可用」（截断后只剩部分项、分值不是数字）与调用失败一样，
+    # 都会把 0 分记到被测系统头上；门禁必须看得到它，否则故障会被归因成模型退化。
+    report.config["judge_malformed"] = judge.malformed if judge is not None else 0
 
 
 def _errored_attempts(audit: AuditLog) -> int:
@@ -141,6 +145,12 @@ def _print_run(report: RunReport) -> None:
         # 同上：没被说出来的降级会被读成模型退化，然后有人去改一个并不存在的提示词问题。
         print(
             f"警告    {judge_errors} 次判分调用失败：部分 0 分来自判分器故障，不是被测系统",
+            file=sys.stderr,
+        )
+    judge_malformed = report.config.get("judge_malformed")
+    if isinstance(judge_malformed, int) and judge_malformed > 0:
+        print(
+            f"警告    {judge_malformed} 次判分返回不可用（缺项或分值非数字）：那些项按 0 分计，但不代表被测系统没做到",
             file=sys.stderr,
         )
 
@@ -271,6 +281,10 @@ def cmd_tune(args: argparse.Namespace) -> int:
     prompt_text = base_target.system_prompt()
     run_id = args.run_id or _now_id()
     audit = _audit(args, DEFAULT_RUNS / "tuning" / run_id / "audit.jsonl")
+    # 预算只建一个实例：`--budget-usd 5` 的语义是「这次调优最多花 5」。
+    # 基线跑与调优阶段各建一个的话，实际可花到上限的两倍，而且基线超支不会阻止
+    # 第二阶段继续派发（两者看的是各自的计数器）。
+    budget = _budget(args)
 
     base_report, base_verdicts = asyncio.run(
         run_suite(
@@ -279,7 +293,7 @@ def cmd_tune(args: argparse.Namespace) -> int:
             samples=args.samples,
             concurrency=args.concurrency,
             graders=_graders(args),
-            budget=_budget(args),
+            budget=budget,
             run_id=f"{run_id}-base",
             audit=audit,
         )
@@ -307,7 +321,7 @@ def cmd_tune(args: argparse.Namespace) -> int:
             iterations=args.iterations,
             samples=args.samples,
             graders=_graders(args),
-            budget=_budget(args),
+            budget=budget,
             audit=audit,
         )
     )
