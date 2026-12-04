@@ -36,11 +36,28 @@ PACKAGES = ("frontend", "admin-frontend")
 _LOCK_PREFIX = "node_modules/"
 
 
+def _read_json(path: Path) -> dict:
+    """读一个 JSON 文件；不存在/读不了/不是对象都给一条能看懂的报错，而不是 traceback。
+
+    守卫是在 CI 里跑的第一道检查：它自己抛栈只会把真正的原因（比如 lock 没提交）
+    埋在最后一行。调用方拿到 SystemExit(2) 就知道「没法检查」，不会误当成「一致」。
+    """
+    try:
+        with path.open(encoding="utf-8") as f:
+            data = json.load(f)
+    except OSError as exc:
+        raise SystemExit(f"无法读取 {path}：{exc}") from exc
+    except json.JSONDecodeError as exc:
+        raise SystemExit(f"{path} 不是合法 JSON：{exc}") from exc
+    if not isinstance(data, dict):
+        raise SystemExit(f"{path} 的顶层不是对象")
+    return data
+
+
 def load_deps(package_dir: str) -> dict[str, str]:
     """读一个前端包的 dependencies + devDependencies,合并成 {名字: 版本}。"""
     path = REPO_ROOT / package_dir / "package.json"
-    with path.open(encoding="utf-8") as f:
-        data = json.load(f)
+    data = _read_json(path)
     merged: dict[str, str] = {}
     for section in ("dependencies", "devDependencies"):
         merged.update(data.get(section, {}))
@@ -55,11 +72,13 @@ def load_locked(package_dir: str) -> dict[str, str]:
     path = REPO_ROOT / package_dir / "package-lock.json"
     if not path.exists():
         return {}
-    with path.open(encoding="utf-8") as f:
-        data = json.load(f)
+    data = _read_json(path)
     locked: dict[str, str] = {}
-    for key, meta in (data.get("packages") or {}).items():
-        if not key.startswith(_LOCK_PREFIX):
+    packages = data.get("packages")
+    if not isinstance(packages, dict):
+        return {}
+    for key, meta in packages.items():
+        if not key.startswith(_LOCK_PREFIX) or not isinstance(meta, dict):
             continue
         name = key[len(_LOCK_PREFIX) :]
         if "node_modules/" in name:
