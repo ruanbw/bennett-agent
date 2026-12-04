@@ -347,6 +347,54 @@ describe('分帧解析', () => {
     expect(events.map((e) => e.type)).toEqual(['done'])
   })
 
+  // 规范里空行 = 两个连续的行终止符，每个都可以是 CRLF / LF / CR，共 9 种组合。
+  // 旧实现的正则只写了 `\r\n\r\n|\n\n|\r\r`，其余几种会让整条流一个事件都产不出
+  // （最后报「回复可能不完整」，症状与「模型没回答」一模一样）。
+  const LINE_ENDINGS = ['\r\n', '\n', '\r'] as const
+  const BLANK_LINES = LINE_ENDINGS.flatMap((first) => LINE_ENDINGS.map((second) => first + second)).filter(
+    // `\r` + `\n` 是**一个** CRLF（规范里 CRLF 整体算一个行终止符），不是空行——
+    // 它落在下面的「多行 data」与「跨分片」用例里，不该出现在空行表里。
+    (blankLine) => blankLine !== '\r\n',
+  )
+
+  it.each(BLANK_LINES)('空行由任意两种行终止符组成（%j）都能切出帧', async (blankLine) => {
+    const events = await collect([
+      `data: {"type":"content","delta":"x"}${blankLine}data: {"type":"done"}${blankLine}`,
+    ])
+
+    expect(events.map((e) => e.type)).toEqual(['content', 'done'])
+    expect(events[0].delta).toBe('x')
+  })
+
+  it.each(['\r\n\n', '\n\r\n', '\r\r\n'])('混合行尾 %j 同样切出两帧', async (blankLine) => {
+    const events = await collect([
+      `data: {"type":"thinking","delta":"嗯"}${blankLine}`,
+      `data: {"type":"done"}${blankLine}`,
+    ])
+
+    expect(events.map((e) => e.type)).toEqual(['thinking', 'done'])
+  })
+
+  it('行终止符被网络分片切开（CRLF 的 CR 与 LF 分属两片）也不会多切或少切一帧', async () => {
+    // 末尾的孤立 CR 若当场当成行结束，CRLF 会被读成「行结束 + 空行」，凭空多出一个帧边界
+    const events = await collect([
+      'data: {"type":"content","delta":"x"}\r\n\r',
+      '\ndata: {"type":"done"}\r\n\r',
+      '\n',
+    ])
+
+    expect(events.map((e) => e.type)).toEqual(['content', 'done'])
+    expect(events[0].delta).toBe('x')
+  })
+
+  it('流以孤立 CR 结尾（最后那个 CR 被扣在缓冲区里）时最后一帧不丢', async () => {
+    // 末尾的 CR 可能只是 CRLF 的前半，所以它一直被留到流结束；收尾时必须把它当作
+    // 行终止符处理，否则这一帧永远等不到空行。
+    const events = await collect(['data: {"type":"done"}\r\r'])
+
+    expect(events.map((e) => e.type)).toEqual(['done'])
+  })
+
   it('多行 data 用换行拼接后再解析', async () => {
     // 服务端把 JSON 拆到多行 data 上（SSE 规范允许）
     const payload = '{"type":"content",\n"delta":"x"}'
@@ -719,6 +767,33 @@ describe('内容类型与帧长度上限', () => {
 
     await expect(drain()).rejects.toThrow(/不是事件流/)
     await expect(drain()).rejects.toThrow(/content-type: text\/html/)
+  })
+
+  it('content-type 不对时先取消响应体再报错：不 cancel 的话后端会继续生成并计费', async () => {
+    // 旧实现拿到 body 后直接 throw：body 既不读也不 cancel，连接一直开着，后端把整轮
+    // 回答生成完（并计费），而用户这边早就看到报错、以为请求结束了。
+    const cancel = vi.fn()
+    stubFetch({
+      body: openEndedBody(['<html>502 Bad Gateway</html>'], cancel),
+      headers: { 'content-type': 'text/html' },
+    })
+
+    await expect(drain()).rejects.toThrow(/不是事件流/)
+    expect(cancel).toHaveBeenCalledTimes(1)
+  })
+
+  it('取消响应体本身失败时仍然抛出原来的内容类型错误（清理不能盖住真正的原因）', async () => {
+    stubFetch({
+      body: new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(encoder.encode('<html>502 Bad Gateway</html>'))
+        },
+        cancel: () => Promise.reject(new Error('cancel 失败')),
+      }),
+      headers: { 'content-type': 'text/html' },
+    })
+
+    await expect(drain()).rejects.toThrow(/不是事件流/)
   })
 
   it('没有 content-type 头时照常解析（有些代理不设它，误杀比漏判更糟）', async () => {

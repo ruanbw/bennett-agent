@@ -14,13 +14,18 @@ import { parseRetryAfterSeconds } from './retry-after';
 import { isSessionIdSendable } from './session-id';
 
 /**
- * SSE 的帧与行分隔符。
+ * 行终止符。
  *
  * 三种行尾规范都要求接受：CRLF、单独 LF、单独 CR（WHATWG HTML「server-sent events」）。
  * 只写 `\r?\n` 时，一个只发 CR 的服务端/中间层会让整条流一个事件都产不出，最后报
  * 「回复可能不完整」——症状与「模型没回答」完全一样，排查方向直接被带偏。
+ *
+ * 分帧不再用「帧分隔符」正则：规范里空行 = 两个连续的行终止符，每个都可以是
+ * CRLF / LF / CR，一共 9 种组合（`\r\n\n`、`\n\r\n`、`\r\r\n`、`\r\n\r`…）。枚举
+ * 组合的正则（旧实现是 `/\r\n\r\n|\n\n|\r\r/`）只能覆盖其中 3 种，漏掉的那种会让
+ * 整条流一个事件都产不出——同样是「回复可能不完整」，同样是排查方向被带偏。
+ * 改成按行切分后，规则退化成「遇到空行即一帧」，不需要再枚举任何一种组合。
  */
-const FRAME_SEPARATOR = /\r\n\r\n|\n\n|\r\r/;
 const LINE_SEPARATOR = /\r\n|\n|\r/;
 const DATA_PREFIX = 'data:';
 
@@ -67,10 +72,22 @@ export const MAX_FRAME_CHARS = 1_000_000;
  * 此时按帧解析只会一个事件都产不出，最后报「回复不完整」——用户在前后端都找不到原因。
  * 只在响应**带了** content-type 时判断（有些代理不设或设成 application/octet-stream），
  * 免得把本来能用的流误杀。
+ *
+ * 不匹配时必须先 cancel 响应体再抛：只 throw 的话 body 既不读也不取消，浏览器会一直
+ * 把这条连接留着、后端继续生成并计费，而用户这边已经看到报错、以为请求结束了。
+ * cancel 的报错吞掉是刻意的：清理动作不能盖住真正要抛的那个错误。
  */
-function assertEventStreamContentType(contentType: string | null): void {
+async function assertEventStreamContentType(response: Response): Promise<void> {
+  const contentType = response.headers.get('content-type');
   if (!contentType) return;
   if (contentType.toLowerCase().includes('text/event-stream')) return;
+
+  try {
+    await response.body?.cancel();
+  } catch {
+    /* 清理期的报错没有信息量 */
+  }
+
   throw new Error(
     `接口返回的不是事件流（content-type: ${contentType}），可能被反向代理改写。请检查 /api 是否被转发到后端。`,
   );
@@ -163,6 +180,45 @@ function parseFrame(frame: string, onParseError: ParseErrorHandler): ChatEvent |
 }
 
 /**
+ * 从缓冲区里切出所有**完整的**行，返回切剩的残片。
+ *
+ * 按行切分而不是用「帧分隔符」正则，是为了让「空行 = 一帧」成为唯一规则（见
+ * `LINE_SEPARATOR` 的注释：9 种行尾组合枚举不全就会整条流产不出事件）。
+ *
+ * 缓冲区以单个 CR 结尾时**不**当场认成行终止：下一片可能以 LF 开头，先切就会把一个
+ * CRLF 拆成「行结束 + 空行」，凭空多出一个帧边界。
+ */
+function takeLines(buffer: string): { lines: string[]; rest: string } {
+  const lines: string[] = [];
+  let start = 0;
+  let index = 0;
+
+  while (index < buffer.length) {
+    const char = buffer[index];
+
+    if (char === '\n') {
+      lines.push(buffer.slice(start, index));
+      index += 1;
+      start = index;
+      continue;
+    }
+
+    if (char === '\r') {
+      // CRLF 可能跨分片：末尾这个 CR 要等下一片才能判断它是单独 CR 还是 CRLF 的前半
+      if (index + 1 === buffer.length) break;
+      lines.push(buffer.slice(start, index));
+      index += buffer[index + 1] === '\n' ? 2 : 1;
+      start = index;
+      continue;
+    }
+
+    index += 1;
+  }
+
+  return { lines, rest: buffer.slice(start) };
+}
+
+/**
  * 读事件流：分帧 → 产出事件。
  *
  * 三件事保证「读不完也不会挂着」：
@@ -181,6 +237,11 @@ async function* parseEventStream(
   let reachedEnd = false;
   let idleTimedOut = false;
   let frameTooLarge = false;
+
+  // 正在攒的这一帧：按行攒、遇到空行收尾。用行数组而不是整段字符串，是因为「帧结束」
+  // 的唯一判据是**空行**（9 种行尾组合都归结到这一条），字符串拼接无法表达这个边界。
+  let frameLines: string[] = [];
+  let frameChars = 0;
 
   let idleTimer: ReturnType<typeof setTimeout> | null = null;
   const clearIdleTimer = () => {
@@ -218,20 +279,31 @@ async function* parseEventStream(
 
       buffer += decoder.decode(value, { stream: true });
 
-      const frames = buffer.split(FRAME_SEPARATOR);
-      // 最后一段可能是不完整的帧，留到下一轮
-      buffer = frames.pop() ?? '';
+      // 只切「完整的行」：残片（含末尾孤零零的 CR）留到下一轮，跨分片的行尾不会被撕开
+      const { lines, rest } = takeLines(buffer);
+      buffer = rest;
 
-      if (buffer.length > MAX_FRAME_CHARS) {
-        // 只发字节不发分隔符的坏上游：继续读下去只会把内存吃光，已有的内容照常交出去
+      for (const line of lines) {
+        if (line.length > 0) {
+          frameLines.push(line);
+          frameChars += line.length + 1;
+          continue;
+        }
+
+        // 空行 = 一帧结束（WHATWG：空行就是两个连续的行终止符，随便哪种组合）
+        if (frameLines.length > 0) {
+          const event = parseFrame(frameLines.join('\n'), onParseError);
+          frameLines = [];
+          frameChars = 0;
+          if (event !== undefined) yield event;
+        }
+      }
+
+      if (frameChars + buffer.length > MAX_FRAME_CHARS) {
+        // 只发字节不发空行的坏上游：继续读下去只会把内存吃光，已有的内容照常交出去
         frameTooLarge = true;
         onParseError(new Error(`单个 SSE 帧超过 ${MAX_FRAME_CHARS} 个字符`), '');
         break;
-      }
-
-      for (const frame of frames) {
-        const event = parseFrame(frame, onParseError);
-        if (event !== undefined) yield event;
       }
     }
 
@@ -239,7 +311,10 @@ async function* parseEventStream(
       // 流结束：flush 掉 decoder 里可能残留的半个多字节序列，它变成 U+FFFD 交给
       // 解析器诊断，而不是无声消失（缓冲区也可能还剩没以空行收尾的最后一帧）。
       buffer += decoder.decode();
-      const tail = parseFrame(buffer, onParseError);
+      // 攒了一半的行要接上残片一起解析：残片里可能只有那个被扣下的孤立 CR，
+      // 直接丢掉就把这一帧的最后一行连同整帧一起丢了。
+      const tailText = frameLines.length > 0 ? `${frameLines.join('\n')}\n${buffer}` : buffer;
+      const tail = parseFrame(tailText, onParseError);
       if (tail !== undefined) yield tail;
     }
   } finally {
@@ -333,7 +408,7 @@ export async function* streamChat({
   if (!response.body) {
     throw new Error('响应没有可读的流式主体');
   }
-  assertEventStreamContentType(response.headers.get('content-type'));
+  await assertEventStreamContentType(response);
 
   let sawTerminal = false;
   let damaged = false;
