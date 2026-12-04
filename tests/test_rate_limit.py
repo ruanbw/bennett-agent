@@ -419,6 +419,27 @@ async def test_inflight_limiter_blocks_beyond_the_limit_and_frees_on_release():
     assert await limiter.acquire(key) is True
 
 
+async def test_inflight_acquire_sets_a_ttl_atomically_with_the_increment():
+    """占槽与过期必须在同一次 Lua 里完成：分两条命令时，进程死在中间就留下永不过期的计数，
+    攒满上限后该账号永久 429（只能人工 `reset()`）。这里验证两点：拿到槽位的键一定带过期时间，
+    被拒的那次不会把计数留在上限之上。
+    """
+    import uuid
+
+    from app.api.rate_limit import InFlightStreamLimiter
+    from app.services.redis_client import get_redis
+
+    limiter = InFlightStreamLimiter(limit=1, ttl_seconds=60)
+    key = f"user:{uuid.uuid4().hex}"
+
+    assert await limiter.acquire(key) is True
+    ttl = await get_redis().ttl(limiter._key(key))
+    assert 0 < ttl <= 60, f"拿到槽位却没有 TTL：{ttl}"
+
+    assert await limiter.acquire(key) is False
+    assert int(await get_redis().get(limiter._key(key))) == 1, "被拒的那次必须把自增减回去"
+
+
 async def test_inflight_stream_slot_returns_429_for_the_next_stream():
     """超限的第 N+1 条流拿 429（带 Retry-After），正常结束的流要还回名额。"""
     import uuid

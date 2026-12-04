@@ -53,20 +53,42 @@ class InFlightStreamLimiter:
     def _key(self, key: str) -> str:
         return f"{settings.redis_key_prefix}:inflight:{key}"
 
+    #: 占槽：`INCR` 与 `EXPIRE` 必须在同一次脚本里完成。
+    #:
+    #: 拆成两条命令时，进程恰好在 `INCR` 之后、`EXPIRE` 之前被杀，就会留下一个**永不过期**
+    #: 的计数（「进程被杀时靠 TTL 兜底回收」在那个窗口不成立）。攒满 `CHAT_MAX_INFLIGHT_STREAMS`
+    #: 次之后该账号永久 429，只能人工 `reset()`。顺带把两个 RTT 并成一个。
+    _ACQUIRE_SCRIPT = """
+    local key = KEYS[1]
+    local limit = tonumber(ARGV[1])
+    local ttl = tonumber(ARGV[2])
+
+    local count = redis.call('INCR', key)
+    if count > limit then
+      -- 先自增再判断，被拒的那次必须减回去，否则计数只增不减
+      redis.call('DECR', key)
+      return 0
+    end
+    -- 每拿到一个槽位就续期：并发流的 TTL 从最早那次算起的话，第二条流会在第一条的
+    -- TTL 到期时被一起清掉，计数清零 = 超发。
+    redis.call('EXPIRE', key, ttl)
+    return 1
+    """
+
     async def acquire(self, key: str) -> bool:
         """占一个槽位；超限返回 `False`（调用方据此回 429）。"""
         from app.services.redis_client import get_redis, warn_throttled
 
         try:
             client = get_redis()
-            count = int(await client.incr(self._key(key)))
-            if count > self.limit:
-                # 先自增再判断，被拒的那次必须减回去，否则计数只增不减
-                await client.decr(self._key(key))
-                return False
-            # 只为拿到槽位的那次设 TTL：被拒的请求不该延长别人的过期时间
-            await client.expire(self._key(key), int(self.ttl_seconds))
-            return True
+            allowed = await client.eval(
+                self._ACQUIRE_SCRIPT,
+                1,
+                self._key(key),
+                self.limit,
+                int(self.ttl_seconds),
+            )
+            return bool(int(allowed))
         except Exception:  # noqa: BLE001 - 在途计数不能成为新的故障点，一律降级
             warn_throttled("rate_limit", f"Redis 在途流计数不可用，降级为进程内计数（上限 {self.limit} 条）")
             current = self._local.get(key, 0)
