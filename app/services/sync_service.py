@@ -308,7 +308,29 @@ def _dedupe_messages(rows: Sequence[MessageIn]) -> list[MessageIn]:
 
 
 def _payload_size(payload: dict[str, object]) -> int:
-    return len(json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+    """payload 序列化后的字节数。
+
+    `allow_nan=False` 是第二道防线（第一道在 `schemas/sync.py`）：默认的 `allow_nan=True` 会把
+    NaN 输出成 `NaN` 字面量、大小算得出来，于是这一行顺利通过所有检查，直到 asyncpg 写 JSONB
+    才被 PG 拒绝。抛 `ValueError` 而不是算一个假的大小：调用方据此把这一行按「非法」拒绝，
+    而不是继续把它送到数据库面前。
+    """
+    return len(json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8"))
+
+
+def _payload_too_large(payload: dict[str, object]) -> bool:
+    """payload 是否该按 `too_large` 拒绝（超过上限，或含无法写进 JSONB 的内容）。
+
+    把「算不出来」也算作「太大」：两者对客户端的处置完全一样（丢弃这一行，不要整批重试），
+    而单独一个拒绝原因只会让枚举多一项、客户端多一个分支。
+    """
+    try:
+        return _payload_size(payload) > settings.sync_payload_max_bytes
+    except (ValueError, TypeError):
+        # 正常路径进不来：入口 schema 已挡住 NaN/±Inf，其余类型也都来自 JSON 解析。
+        # 留着这条是为了「宁可逐行拒绝，也不要把一个必然失败的 payload 交给 asyncpg 变 500」。
+        logger.warning("payload 无法序列化为 JSONB，按超限拒绝")
+        return True
 
 
 def _reject(kind: Literal["conversation", "message"], row_id: str, reason: RejectReason) -> RejectedRow:
@@ -703,7 +725,7 @@ async def _push_once(user_id: uuid.UUID, request: PushRequest) -> PushResult:
                     continue
                 # 修订号没变但内容变了：见会话分支的同一条理由。
                 logger.warning("同步行修订号未变但内容不同，按内容应用 (message=%s rev=%d)", row.id, row.client_rev)
-            if _payload_size(row.payload) > settings.sync_payload_max_bytes:
+            if _payload_too_large(row.payload):
                 rejected.append(_reject("message", row.id, "too_large"))
                 continue
 
@@ -862,7 +884,13 @@ async def pull(user_id: uuid.UUID, since: int, limit: int | None = None) -> Pull
         kept: list[Message] = []
         used_bytes = 0
         for row in message_rows:
-            size = _payload_size(row.payload)
+            try:
+                size = _payload_size(row.payload)
+            except (ValueError, TypeError):
+                # JSONB 里理论上不可能有 NaN（PG 自己就拒收），真遇到只可能是历史脏数据：
+                # 当成「超大行」截断即可，一次拉取不该因此变成 500。
+                logger.warning("拉取时遇到无法序列化的 payload，按超限处理 (message=%s)", row.id)
+                size = settings.sync_pull_max_bytes + 1
             if kept and used_bytes + size > settings.sync_pull_max_bytes:
                 messages_more = True
                 break

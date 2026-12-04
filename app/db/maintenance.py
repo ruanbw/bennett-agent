@@ -66,38 +66,88 @@ async def cleanup_expired_access_tokens(lifetime_seconds: int) -> int:
     return len(tokens)
 
 
-#: 墓碑回收的一条语句完成「删行 → 按用户取 MAX(version) → 推进 purged_before」。
+#: 回收的第一句：找出本轮有「过期墓碑」的用户，按用户分组处理。
 #:
-#: 为什么必须是一条 CTE 而不是「先 SELECT、再 DELETE、再 upsert」三段：中间隔开时，另一台设备
-#: 完全可能在这几步之间读到「墓碑已经没了、purged_before 还是旧值」的窗口，于是它的游标既不
-#: 会被判过期（不报 410），也拉不到那条删除——那个会话就永远留在它本地。删和记账同语句 =
-#: 同一事务快照，窗口不存在。
+#: 分组是为了锁粒度：能拿来当锁键的只有 user_id（见 `sync_service._lock_user`），而回收必须与
+#: push 用**同一把**锁，否则两边的加锁顺序会成环（见 `_purge_user_tombstones` 的说明）。
+#: 用户数远小于行数（一个用户几十上百条墓碑），逐用户两条语句的代价可以接受。
 #:
-#: `GREATEST` 而不是直接赋值：两个进程/两轮同时回收时，小的那个值不能把大的覆盖回去。
-#: 冲突分支要写 `sync_counter.purged_before`（ON CONFLICT 里引用原行必须带表名）。
-#: 最后 `count(*)` 只为本函数返回条数（日志与测试用），不影响写入语义。
-_TOMBSTONE_PURGE_SQL = text(
+#: 这里只读、不持锁：它只是「谁需要处理」的快照，真正的判定在下面两条语句里按同一 cutoff 重做，
+#: 所以快照里多出来的用户最多让下一轮白跑一次。
+_TOMBSTONE_USERS_SQL = text(
     """
-WITH purged AS (
-    DELETE FROM conversation
-    -- CAST 是显式的：text() 里的绑定参数没有声明类型，靠服务端从 `tombstoned_at < $1` 反推
-    -- 在部分驱动/计划下会变成「无法确定参数类型」，把一次回收变成启动日志里的一条 warning。
-    WHERE deleted AND tombstoned_at IS NOT NULL AND tombstoned_at < CAST(:cutoff AS TIMESTAMPTZ)
-    RETURNING user_id, version
-), highs AS (
-    SELECT user_id, max(version) AS max_version FROM purged GROUP BY user_id
-), advanced AS (
-    -- version 先给 0：这一行只在「用户还没有 sync_counter 行」时被插入，而不存在计数器的用户
-    -- 也就没有任何已发出的版本号，0 正是正确的起点。
-    INSERT INTO sync_counter (user_id, version, purged_before)
-    SELECT user_id, 0, max_version FROM highs
-    ON CONFLICT (user_id) DO UPDATE
-        SET purged_before = GREATEST(sync_counter.purged_before, EXCLUDED.purged_before)
-    RETURNING user_id
-)
-SELECT (SELECT count(*) FROM purged) AS purged_rows, (SELECT count(*) FROM highs) AS users
+SELECT DISTINCT user_id FROM conversation
+-- CAST 是显式的：text() 里的绑定参数没有声明类型，靠服务端从 `tombstoned_at < $1` 反推
+-- 在部分驱动/计划下会变成「无法确定参数类型」，把一次回收变成日志里的一条 warning。
+WHERE deleted AND tombstoned_at IS NOT NULL AND tombstoned_at < CAST(:cutoff AS TIMESTAMPTZ)
 """
 )
+
+#: 回收的第二句：推进 `sync_counter.purged_before`（锁 sync_counter 的行）。
+#:
+#: 必须是**先** counter 后 conversation，与 push 的加锁顺序完全一致：push 在用户锁内先 refill
+#: `sync_counter`（`ON CONFLICT DO UPDATE` 拿行锁）再 upsert `conversation`；回收若反过来先 DELETE
+#: conversation（锁会话行）再 upsert sync_counter，两条路径就构成「A 持 X 等 Y、B 持 Y 等 X」的环，
+#: PG 会挑一个 abort —— 而 push 只捕获 `IntegrityError`，于是客户端拿到 500 且重试同一批永远 500。
+#:
+#: `max(version)` 取的是「即将被删的那批墓格里最大的版本」，它必须在删除之前读：删完就再也查不到
+#: 这些版本号，而游标停在它们之前的客户端正是靠这个值收到 410 去全量重拉。
+#: `HAVING count(*) > 0` 让「没有过期墓碑」的用户完全不碰 sync_counter：否则一轮回收会给全表用户
+#: 各插一行 version=0 的计数器（无害但纯写放大，还会把冷用户的行锁进 WAL）。
+#:
+#: `GREATEST` 而不是直接赋值：两轮/两进程（多 worker）同时回收时，小的那个值不能把大的覆盖回去
+#: ——回退会让「游标已经落后于被回收的墓碑」重新变得不可见，那台设备就再也不全量重拉了。
+#: 冲突分支要写 `sync_counter.purged_before`（ON CONFLICT 里引用原行必须带表名）。
+_TOMBSTONE_COUNTER_SQL = text(
+    """
+INSERT INTO sync_counter (user_id, version, purged_before)
+SELECT CAST(:user_id AS UUID), 0, max(version) FROM conversation
+WHERE user_id = CAST(:user_id AS UUID)
+  AND deleted AND tombstoned_at IS NOT NULL
+  AND tombstoned_at < CAST(:cutoff AS TIMESTAMPTZ)
+HAVING count(*) > 0
+ON CONFLICT (user_id) DO UPDATE
+    SET purged_before = GREATEST(sync_counter.purged_before, EXCLUDED.purged_before)
+"""
+)
+
+#: 回收的第三句：真正删掉这个用户的过期墓碑。条件与上面那句逐字相同——
+#: 两句用同一 cutoff、同一 user_id，中间又持着该用户的 advisory lock（push 改不了这些行），
+#: 所以「记了多少版本」与「删了哪些行」不会错位。
+_TOMBSTONE_DELETE_SQL = text(
+    """
+DELETE FROM conversation
+WHERE user_id = CAST(:user_id AS UUID)
+  AND deleted AND tombstoned_at IS NOT NULL
+  AND tombstoned_at < CAST(:cutoff AS TIMESTAMPTZ)
+"""
+)
+
+
+async def _purge_user_tombstones(user_id: uuid.UUID, cutoff: datetime) -> int:
+    """回收**一个**用户的过期墓碑，返回删除条数；一个事务三句：锁 → counter → conversation。
+
+    锁顺序是这段代码的全部要点：它必须与 `sync_service._push_once` 一致（先 `sync_counter`、
+    后 `conversation`），并且持着**同一把** per-user advisory lock。原先这里是一条
+    `WITH purged AS (DELETE ...) INSERT ... ON CONFLICT` 的 CTE：先删会话行（锁行）、再 upsert 计数器，
+    顺序与 push 正好相反。两边交错时 PG 检出环、挑一个事务 abort，而 push 只捕获 `IntegrityError`，
+    `DeadlockDetected` 会变成 500——客户端重试同一批仍然是同一个 500。取了同一把锁之后，同一个
+    用户的 push 与回收被串行化，环就不可能形成。
+
+    `_lock_user` 用局部 import：`app/db/__init__.py` 在模块层 import 本模块，而
+    `sync_service` 又从 `app.db` 取模型，模块层互相 import 会在「先导入 app.db」的那条路径上炸。
+    """
+    from app.services.sync_service import _lock_user
+
+    async with async_session_maker() as session, session.begin():
+        # 第一句就上锁：它之后的读与写都与该用户的 push 互斥（push 也是先取这把锁）。
+        await _lock_user(session, user_id)
+        await session.execute(_TOMBSTONE_COUNTER_SQL, {"user_id": str(user_id), "cutoff": cutoff})
+        result = await session.execute(_TOMBSTONE_DELETE_SQL, {"user_id": str(user_id), "cutoff": cutoff})
+        rowcount = getattr(result, "rowcount", 0) or 0
+        assert isinstance(rowcount, int)  # DML 结果才有 rowcount；替身也按此契约供给
+
+    return rowcount
 
 
 async def cleanup_sync_tombstones(retention_days: int, *, now: datetime | None = None) -> int:
@@ -114,10 +164,10 @@ async def cleanup_sync_tombstones(retention_days: int, *, now: datetime | None =
     判据只能是 `tombstoned_at`（服务端 now()）：客户端的 `created_at/updated_at` 可被填成 1970，
     那样一条刚写下的墓碑立刻满足回收条件，删除信号对其它设备永久丢失。
 
-    这里**故意不取** push 用的那把 per-user advisory lock：回收的是 30 天前的墓碑，而 push 只会
-    写「未删除的会话」与「刚变成墓碑的行」，两者在时间上几乎不可能相交；真撞上也只是 PG 把两条
-    语句按行锁排队（条件 DELETE 与 ON CONFLICT DO UPDATE 都是行级的），不会算错数据。为了这个
-    不存在的冲突去拿全用户的锁，会把一台机器的回收变成所有 push 的等待源。
+    逐用户处理（而不是一条跨用户的 CTE）：锁的粒度只能是 user_id，而「先 counter 后 conversation」
+    的加锁顺序必须与 push 一致才不会死锁——见 `_purge_user_tombstones`。每个用户独立事务，所以
+    回收对一个用户的等待（push 持锁）不会拖住其他用户；单个用户失败只记日志跳过他，
+    否则一个反复超时的用户会让所有人的墓碑都永远收不掉。
     """
     if retention_days <= 0:
         return 0
@@ -125,14 +175,23 @@ async def cleanup_sync_tombstones(retention_days: int, *, now: datetime | None =
     moment = now or datetime.now(timezone.utc)
     cutoff = moment - timedelta(days=retention_days)
     async with async_session_maker() as session:
-        result = await session.execute(_TOMBSTONE_PURGE_SQL, {"cutoff": cutoff})
-        row = result.one()
-        await session.commit()
+        user_ids = list((await session.execute(_TOMBSTONE_USERS_SQL, {"cutoff": cutoff})).scalars())
 
-    purged_rows, users = int(row[0] or 0), int(row[1] or 0)
+    purged_rows = 0
+    purged_users = 0
+    for user_id in user_ids:
+        try:
+            removed = await _purge_user_tombstones(user_id, cutoff)
+        except Exception:  # noqa: BLE001 - 单个用户失败（锁超时/死锁受害者）不能中断整轮
+            logger.warning("回收同步墓碑失败，跳过该用户（下一轮重试）: user=%s", user_id, exc_info=True)
+            continue
+        purged_rows += removed
+        if removed:
+            purged_users += 1
+
     if purged_rows:
         # 只在真的删了东西时记 info：6 小时一轮的空转日志会把「这次回收了什么」淹掉。
-        logger.info("同步墓碑回收: 删除=%d 涉及用户=%d (保留 %d 天)", purged_rows, users, retention_days)
+        logger.info("同步墓碑回收: 删除=%d 涉及用户=%d (保留 %d 天)", purged_rows, purged_users, retention_days)
     return purged_rows
 
 
@@ -151,7 +210,8 @@ async def run_tombstone_sweeper(
     而不是 `asyncio.sleep`，停机信号能立刻打断睡眠；单轮失败只记日志不退出，否则一次数据库
     抖动就会永久关掉回收（而它没有任何别的地方会再启动）。
 
-    回收不需要 `pg_advisory_xact_lock` 之外的互斥：多进程同时跑只会各自删掉自己匹配到的行，
+    多进程/多轮同时回收**不需要额外互斥**：每个用户的那三句都在同一把 per-user advisory lock 与
+    同一个事务里（见 `_purge_user_tombstones`），后来者只会排队，删到的是同一批已过期的行；
     唯一的共享写是 `purged_before = GREATEST(...)`，单调不会回退。
     """
     if retention_days <= 0 or interval_seconds <= 0:

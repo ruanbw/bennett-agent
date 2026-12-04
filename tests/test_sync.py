@@ -20,19 +20,27 @@
 7. 发号是**按块**的（`_VersionBlocks` / `_SeqBlocks`）：200 行的批次只发生常数次往返，
    而这正是 advisory lock（`lock_timeout=3s`）能被及时释放的前提；
 8. 墓碑的**回收判据**只认服务端时刻：客户端可控的 `created_at` 影响不到它，
-   否则填一个 1970 就能让刚写下的墓碑立刻被清掉、删除信号永久丢失。
+   否则填一个 1970 就能让刚写下的墓碑立刻被清掉、删除信号永久丢失；
+9. 回收与 push 用**同一把 per-user 锁、同一个加锁顺序**（counter 先、conversation 后）：
+   顺序相反会成环，PG 挑一个 abort，而 push 只捕获 `IntegrityError`，客户端拿到 500；
+10. payload 里的 `NaN`/`Infinity` 在**入口**就变成 422：`json.loads` 收下它们、`json.dumps` 也
+   算得出大小，一直要到 asyncpg 写 JSONB 才被 PG 拒绝（`DataError`，不是 `IntegrityError`），
+   一个毒丸行于是能让整批 push 永远 500。
 
-墓碑回收那几条用替身 session（把 `async_session_maker` 换掉）验语句形状：真库才会暴露的
-是「CTE 能不能跑」，而这里要锁的是「删的是哪一批行、记的是哪个版本」。
+墓碑回收那几条用替身 session（把 `async_session_maker` 换掉）验语句形状与顺序：真库才会暴露的
+是「这几条语句能不能跑」，而这里要锁的是「删的是哪一批行、记的是哪个版本、按什么顺序加锁」。
 """
 
 import asyncio
+import json
+import math
 import time
 import uuid
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 import pytest
+from pydantic import ValidationError
 from sqlalchemy.dialects import postgresql
 
 from app.config import settings
@@ -209,6 +217,67 @@ async def test_push_lock_is_keyed_by_user_id():
 def test_push_has_no_process_wide_lock_any_more():
     """回归锁：再往这里加一把全局 `asyncio.Lock`，就得先解释清楚它的 key 是什么。"""
     assert not hasattr(sync_service, "_get_push_lock")
+
+
+# ---------------------------------------------------------------------
+# payload 的 NaN / Infinity：入口拒绝，绝不送到 asyncpg
+# ---------------------------------------------------------------------
+
+
+def test_nan_survives_json_parsing_so_it_must_be_rejected_by_the_schema():
+    """`NaN` 真的能穿过请求体解析：Starlette 用的是 `json.loads`，它接受非标准字面量。
+
+    这条用例先把「毒丸是怎么进来的」演一遍，再断言 schema 会在入口把它变成校验错误（HTTP 422）。
+    没有这一步，NaN 会一路走到 asyncpg 写 JSONB 才被 PG 拒绝，抛的又是 `DataError` 而不是
+    `IntegrityError`——push 的整批重放兜不住，于是客户端重试同一批永远 500。
+    """
+    body = (
+        '{"conversations":[],"messages":[{"id":"msg_1","conversation_id":"sess_1","role":"user",'
+        '"payload":{"usage":{"cost":NaN}},"created_at":1}]}'
+    )
+    parsed = json.loads(body)  # 与 Starlette 同一套解析
+    assert math.isnan(parsed["messages"][0]["payload"]["usage"]["cost"])
+
+    with pytest.raises(ValidationError):
+        PushRequest.model_validate(parsed)
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"v": float("nan")},
+        {"v": float("inf")},
+        {"v": float("-inf")},
+        {"nested": [1, {"deep": float("nan")}]},
+        {"toolCalls": [{"args": {"x": float("inf")}}]},
+    ],
+)
+def test_message_payload_rejects_non_finite_floats(payload):
+    """任意层级都不许有 NaN/±Infinity：payload 是整包透传的前端结构，NaN 藏哪一层都会变成毒丸。"""
+    with pytest.raises(ValidationError):
+        message("msg_1", "sess_1", payload=payload)
+
+
+def test_message_payload_accepts_finite_floats():
+    """反向约束：正常的浮点（坐标、耗时、费用）不能被这条校验误杀。"""
+    row = message("msg_1", "sess_1", payload={"v": [1.5, 2.0], "deep": {"x": -0.25}})
+
+    assert row.payload["v"] == [1.5, 2.0]
+
+
+def test_payload_size_refuses_non_finite_floats():
+    """第二道防线：`json.dumps` 默认 `allow_nan=True`，会把 NaN 写成 `NaN` 字面量并算出一个大小。"""
+    with pytest.raises(ValueError):
+        sync_service._payload_size({"v": float("nan")})  # noqa: SLF001
+
+
+def test_non_finite_payload_is_rejected_as_too_large_instead_of_failing_the_push():
+    """绕过 schema 的那条路（内部调用/未来新入口）也只会得到「逐行拒绝」，不会变成 500。
+
+    `too_large` 是客户端「丢弃这一行、不要整批重试」的信号；抛异常则会毒住整批。
+    """
+    assert sync_service._payload_too_large({"v": float("inf")}) is True  # noqa: SLF001
+    assert sync_service._payload_too_large({"content": "你好"}) is False  # noqa: SLF001
 
 
 # ---------------------------------------------------------------------
@@ -403,23 +472,39 @@ def test_live_conversation_is_never_stamped_as_a_tombstone():
     assert "tombstoned_at = CASE" not in sql
 
 
-class _PurgeSession:
-    """替身 session：记下回收语句与参数，返回预设的删除条数。"""
+class _PurgeStatement:
+    """记下来的一条语句：SQL 文本 + 绑定参数（锁顺序这类断言只能靠它）。"""
 
-    def __init__(self, purged_rows: int = 0, users: int = 0) -> None:
-        self.purged_rows = purged_rows
-        self.users = users
-        self.statements: list[str] = []
-        self.parameters: list[dict | None] = []
+    def __init__(self, sql: str, parameters: dict | None) -> None:
+        self.sql = sql
+        self.parameters = parameters or {}
+
+
+class _PurgeSession:
+    """替身 session：按语句形状回答，并把「这次发了哪些语句、按什么顺序」记到流水上。
+
+    回收是**逐用户一个事务**（锁 → counter → conversation），所以替身也得一个用户一个 session，
+    否则「同一个事务里锁了几个用户」这类错误反而测不出来。
+    """
+
+    def __init__(self, factory: "_PurgeFactory") -> None:
+        self._factory = factory
+        self.statements: list[_PurgeStatement] = []
         self.committed = False
 
     async def execute(self, statement, parameters=None):  # noqa: ANN001, ANN201
-        self.statements.append(str(statement))
-        self.parameters.append(parameters)
-        return SimpleNamespace(one=lambda: (self.purged_rows, self.users))
+        recorded = _PurgeStatement(str(statement), parameters)
+        self.statements.append(recorded)
+        self._factory.log.append(recorded)
+        normalized = " ".join(recorded.sql.split())
+        if "SELECT DISTINCT user_id" in normalized:
+            return SimpleNamespace(scalars=lambda: list(self._factory.users))
+        if normalized.startswith("DELETE FROM conversation"):
+            return SimpleNamespace(rowcount=self._factory.purged_rows)
+        return SimpleNamespace(rowcount=0)
 
-    async def commit(self) -> None:
-        self.committed = True
+    def begin(self):  # noqa: ANN201
+        return _PurgeTransaction(self)
 
     async def __aenter__(self):  # noqa: ANN204
         return self
@@ -428,8 +513,45 @@ class _PurgeSession:
         return False
 
 
-def _patch_session(monkeypatch, session: _PurgeSession) -> None:  # noqa: ANN001
-    monkeypatch.setattr(maintenance, "async_session_maker", lambda: session)
+class _PurgeTransaction:
+    """`session.begin()` 的替身：只记「这个用户的事务提交了」。"""
+
+    def __init__(self, session: _PurgeSession) -> None:
+        self._session = session
+
+    async def __aenter__(self):  # noqa: ANN204
+        return self._session
+
+    async def __aexit__(self, exc_type, *_exc) -> bool:  # noqa: ANN001
+        self._session.committed = exc_type is None
+        return False
+
+
+class _PurgeFactory:
+    """替身 `async_session_maker`：每次调用给一个新 session，语句全记进同一条流水。"""
+
+    def __init__(self, users: list[uuid.UUID], purged_rows: int = 0) -> None:
+        self.users = users
+        self.purged_rows = purged_rows
+        self.log: list[_PurgeStatement] = []
+        self.sessions: list[_PurgeSession] = []
+
+    def __call__(self) -> _PurgeSession:
+        session = _PurgeSession(self)
+        self.sessions.append(session)
+        return session
+
+
+def _patch_purge(monkeypatch, factory: _PurgeFactory) -> _PurgeFactory:  # noqa: ANN001
+    monkeypatch.setattr(maintenance, "async_session_maker", factory)
+    return factory
+
+
+def _find_statement(factory: _PurgeFactory, marker: str) -> _PurgeStatement:
+    for entry in factory.log:
+        if marker in " ".join(entry.sql.split()):
+            return entry
+    raise AssertionError(f"没有发过包含 {marker!r} 的语句：{[e.sql for e in factory.log]}")
 
 
 async def test_cleanup_purges_only_tombstones_older_than_the_retention_window(monkeypatch):
@@ -437,22 +559,25 @@ async def test_cleanup_purges_only_tombstones_older_than_the_retention_window(mo
 
     判据只能是 `tombstoned_at`（服务端 now()）与保留期 cutoff 的比较——SQL 里出现客户端的
     `created_at / updated_at` 就说明有人把「客户端可控的时间」当成了回收依据。
+    删除还必须限定在同一个用户：漏掉 `user_id` 就是在删别人的行。
     """
-    session = _PurgeSession(purged_rows=3, users=2)
-    _patch_session(monkeypatch, session)
+    user_id = uuid.uuid4()
+    factory = _patch_purge(monkeypatch, _PurgeFactory([user_id], purged_rows=3))
     now = datetime(2026, 11, 2, 12, 0, tzinfo=timezone.utc)
 
     purged = await maintenance.cleanup_sync_tombstones(30, now=now)
 
     assert purged == 3
-    assert session.committed
-    (sql,) = session.statements
-    assert "DELETE FROM conversation" in sql
-    assert "deleted AND tombstoned_at IS NOT NULL AND tombstoned_at <" in sql
-    assert "created_at" not in sql
-    assert "updated_at" not in sql
-    # 保留期裁剪出来的 cutoff 就是「现在 - 30 天」。
-    assert session.parameters[0] == {"cutoff": now - timedelta(days=30)}
+    delete = _find_statement(factory, "DELETE FROM conversation")
+    assert "deleted AND tombstoned_at IS NOT NULL" in " ".join(delete.sql.split())
+    assert "tombstoned_at < CAST(:cutoff AS TIMESTAMPTZ)" in " ".join(delete.sql.split())
+    assert "user_id = CAST(:user_id AS UUID)" in " ".join(delete.sql.split())
+    assert "created_at" not in delete.sql
+    assert "updated_at" not in delete.sql
+    # 保留期裁剪出来的 cutoff 就是「现在 - 30 天」，并且与 user_id 一起绑定。
+    assert delete.parameters == {"user_id": str(user_id), "cutoff": now - timedelta(days=30)}
+    # 每个用户一个独立事务并提交：持锁时间因此只有一个用户的量级。
+    assert [session.committed for session in factory.sessions[1:]] == [True]
 
 
 async def test_cleanup_advances_purged_before_to_the_highest_purged_version(monkeypatch):
@@ -460,26 +585,82 @@ async def test_cleanup_advances_purged_before_to_the_highest_purged_version(monk
 
     `GREATEST(现有, 新值)` 而不是直接赋值：两轮/两进程回收并发时，小的那个不能把大的覆盖回去
     ——回退会让「游标已经落后于被回收的墓碑」这件事重新变得不可见，客户端就再也不全量重拉了。
+    这个值必须在删除**之前**读（删完就查不到那些版本号了），所以它是独立的一条 counter 语句。
     """
-    session = _PurgeSession(purged_rows=5, users=1)
-    _patch_session(monkeypatch, session)
+    factory = _patch_purge(monkeypatch, _PurgeFactory([uuid.uuid4()], purged_rows=5))
 
     await maintenance.cleanup_sync_tombstones(7)
 
-    (sql,) = session.statements
-    assert "RETURNING user_id, version" in sql
+    counter = _find_statement(factory, "INSERT INTO sync_counter")
+    sql = " ".join(counter.sql.split())
     assert "max(version)" in sql
+    assert "HAVING count(*) > 0" in sql
     assert "ON CONFLICT (user_id) DO UPDATE" in sql
     assert "purged_before = GREATEST(sync_counter.purged_before, EXCLUDED.purged_before)" in sql
 
 
+async def test_cleanup_takes_the_push_lock_and_keeps_the_push_lock_order(monkeypatch):
+    """回收必须与 push 用同一把 per-user 锁，并且用同一个加锁顺序（counter 先、conversation 后）。
+
+    原先的实现在一条 CTE 里「先 DELETE conversation（锁行）再 upsert sync_counter」，与 push 的
+    「先 refill sync_counter 再 upsert conversation」正好相反：两边交错就成环，PG abort 一个事务，
+    而 push 只捕获 `IntegrityError`，`DeadlockDetected` 直接变 500（客户端重试同一批永远 500）。
+    """
+    users = [uuid.uuid4(), uuid.uuid4()]
+    factory = _patch_purge(monkeypatch, _PurgeFactory(users, purged_rows=1))
+
+    await maintenance.cleanup_sync_tombstones(30)
+
+    # 第一个 session 只做「找出有超期墓碑的用户」，之后每个用户一个事务、三条语句。
+    user_sessions = factory.sessions[1:]
+    assert len(user_sessions) == len(users)
+    for session, user_id in zip(user_sessions, users, strict=True):
+        sqls = [entry.sql for entry in session.statements]
+        assert len(sqls) == 3
+        assert "pg_advisory_xact_lock(hashtext" in sqls[0]
+        assert "INSERT INTO sync_counter" in sqls[1]
+        assert sqls[2].lstrip().startswith("DELETE FROM conversation")
+        # 锁键与 push 完全一致（同一个函数、同一个哈希入参），否则两把锁互不相识，形同没加。
+        assert session.statements[0].parameters == {"user_id": str(user_id)}
+        push_lock = await _push_lock_statement(user_id)
+        assert " ".join(sqls[0].split()) == " ".join(push_lock.sql.split())
+
+
+class _StatementRecorder:
+    """替身 session：只记录语句，用来问 push 自己「加锁那句长什么样」。"""
+
+    def __init__(self) -> None:
+        self.statements: list[_PurgeStatement] = []
+
+    async def execute(self, statement, parameters=None):  # noqa: ANN001, ANN201
+        self.statements.append(_PurgeStatement(str(statement), parameters))
+        return SimpleNamespace(rowcount=0)
+
+
+async def _push_lock_statement(user_id: uuid.UUID) -> _PurgeStatement:
+    recorder = _StatementRecorder()
+    await sync_service._lock_user(recorder, user_id)  # noqa: SLF001
+    return recorder.statements[0]
+
+
 async def test_cleanup_is_disabled_when_retention_is_zero(monkeypatch):
     """`retention_days=0` = 永不回收：一条语句都不发（0 是合法配置，不是错误）。"""
-    session = _PurgeSession(purged_rows=99)
-    _patch_session(monkeypatch, session)
+    factory = _patch_purge(monkeypatch, _PurgeFactory([uuid.uuid4()], purged_rows=99))
 
     assert await maintenance.cleanup_sync_tombstones(0) == 0
-    assert session.statements == []
+    assert factory.log == []
+    assert factory.sessions == []
+
+
+async def test_cleanup_skips_users_without_stale_tombstones(monkeypatch):
+    """没有超期墓碑时连锁都不取：否则一轮空转会给所有用户的行上锁（纯写放大，还会挡住 push）。"""
+    factory = _patch_purge(monkeypatch, _PurgeFactory([]))
+
+    assert await maintenance.cleanup_sync_tombstones(30) == 0
+    # 只有「找出候选用户」那一条查询，没有任何 per-user 语句。
+    assert len(factory.log) == 1
+    assert "SELECT DISTINCT user_id" in " ".join(factory.log[0].sql.split())
+    assert len(factory.sessions) == 1
 
 
 async def test_cleanup_of_a_fresh_tombstone_with_an_old_client_timestamp_deletes_nothing(monkeypatch):
@@ -489,8 +670,7 @@ async def test_cleanup_of_a_fresh_tombstone_with_an_old_client_timestamp_deletes
     一旦有人把条件改成 `created_at < cutoff`，1970 的墓碑会在下一次回收就被清掉，
     其它设备从此再也收不到那条删除。
     """
-    session = _PurgeSession(purged_rows=0)
-    _patch_session(monkeypatch, session)
+    factory = _patch_purge(monkeypatch, _PurgeFactory([]))
     now = datetime(2026, 11, 2, 12, 0, tzinfo=timezone.utc)
     row = conversation("sess_a", deleted=True, created_at=0, updated_at=0)
     upsert_sql = _compiled(sync_service._conversation_upsert(uuid.uuid4(), row, 1))  # noqa: SLF001
@@ -498,9 +678,9 @@ async def test_cleanup_of_a_fresh_tombstone_with_an_old_client_timestamp_deletes
     purged = await maintenance.cleanup_sync_tombstones(30, now=now)
 
     assert purged == 0
-    (sql,) = session.statements
-    # 客户端时间戳（0）从不出现在回收条件里；墓碑时刻是服务端 now()，与 cutoff 无关。
-    assert "created_at" not in sql
+    assert all("DELETE FROM conversation" not in entry.sql for entry in factory.log)
+    # 客户端时间戳（0）从不出现在回收的判据里；墓碑时刻是服务端 now()，与 cutoff 无关。
+    assert "created_at" not in factory.log[0].sql
     assert "now()" in upsert_sql
 
 

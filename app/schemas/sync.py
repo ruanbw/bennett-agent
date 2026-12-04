@@ -2,9 +2,10 @@
 游标对客户端不透明（不认识就回 410）、id 由客户端生成（重试才幂等）、逐行拒绝而非整批失败。
 """
 
+import math
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 #: 游标前缀。换编码格式时改这里，旧游标会被识别为「不认识」并触发 410 重同步。
 CURSOR_PREFIX = "v1"
@@ -17,6 +18,32 @@ MAX_CLIENT_REV = 2**31 - 1
 
 #: 客户端毫秒时间戳上限（9999-12-31T23:59:59.999Z）：超 BIGINT 的输入要在入口变 422 而不是 500。
 MAX_CLIENT_TIMESTAMP_MS = 253_402_300_799_999
+
+
+def _reject_non_finite(value: object, *, path: str) -> None:
+    """递归拒绝 `NaN` / `Infinity` / `-Infinity`，抛 `ValueError` 让请求变 422。
+
+    为什么必须在入口拦：Starlette 解析请求体用的是 `json.loads`，而它**接受** `NaN`/`Infinity`
+    这两个非标准字面量（Python 默认 `parse_constant`），Pydantic 于是照收 `float("nan")`。
+    这份 payload 一路无事，直到 asyncpg 往 JSONB 写入时才被 PostgreSQL 拒绝——抛的是 `DataError`
+    （不是 `IntegrityError`，push 的整批重放兜不住）→ 500，而客户端重试同一批仍然是同一个 500：
+    这一行就成了永远推不上去、也永远不被逐行拒绝的毒丸。
+
+    递归而不是只看顶层：payload 是整包透传的前端结构（`toolCalls` / `usage` 都是嵌套的），
+    NaN 出现在任何一层都会变成同一个毒丸。
+    """
+    if isinstance(value, float):
+        # `bool`/`int` 不会是 NaN，不必管；`Decimal` 等类型进不了 JSON 解析结果。
+        if not math.isfinite(value):
+            raise ValueError(f"{path} 含非有限浮点数（NaN / Infinity），无法写入 JSONB")
+        return
+    if isinstance(value, dict):
+        for key, item in value.items():
+            _reject_non_finite(item, path=f"{path}.{key}")
+        return
+    if isinstance(value, (list, tuple)):
+        for index, item in enumerate(value):
+            _reject_non_finite(item, path=f"{path}[{index}]")
 
 
 class ConversationIn(BaseModel):
@@ -40,7 +67,8 @@ class ConversationIn(BaseModel):
 
 class MessageIn(BaseModel):
     """一次 push 里的一条消息行。
-    `payload` 整包透传（正文、思考链、工具调用与结果……），服务端只校验大小与角色。
+    `payload` 整包透传（正文、思考链、工具调用与结果……），服务端只校验大小、角色与「能否写进 JSONB」
+    （非有限浮点，见 `_reject_non_finite`）。
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -51,6 +79,13 @@ class MessageIn(BaseModel):
     payload: dict[str, Any] = Field(default_factory=dict)
     client_rev: int = Field(default=0, ge=0, le=MAX_CLIENT_REV)
     created_at: int = Field(ge=0, le=MAX_CLIENT_TIMESTAMP_MS)
+
+    @field_validator("payload")
+    @classmethod
+    def _finite_payload(cls, value: dict[str, Any]) -> dict[str, Any]:
+        """payload 里不许有 NaN / ±Infinity（理由见 `_reject_non_finite`）。"""
+        _reject_non_finite(value, path="payload")
+        return value
 
 
 class PushRequest(BaseModel):
@@ -71,7 +106,9 @@ RejectReason = Literal[
     "not_owned",
     #: 服务端已有更新的 `client_rev`：过期重放，丢掉即可。
     "stale",
-    #: payload 序列化后超过 `SYNC_PAYLOAD_MAX_BYTES`。
+    #: payload 序列化后超过 `SYNC_PAYLOAD_MAX_BYTES`（或无法序列化成 JSONB，见
+    #: `app/services/sync_service.py:_payload_too_large`）。
+    #: 两种都表示「这一行永远推不上去」，客户端应丢弃而不是重试。
     "too_large",
     #: 会话不存在（既不在本批，也不是自己名下的行）。
     "conversation_missing",
