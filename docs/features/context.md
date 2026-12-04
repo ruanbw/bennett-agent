@@ -157,6 +157,7 @@ limit_tokens        = (context_window - reserve_tokens - 未计入 used_tokens �
 | 字段 | 含义 |
 |---|---|
 | `strategy` | `truncate`（只截断了超长消息）或 `summarize`（折叠了早期轮次） |
+| `digest_kind` | `summarize` 时摘要的来源：`model`（模型真写了）或 `extractive`（摘要模型超时/失败/没预算，只保留每条开头） |
 | `dropped_messages` | 被折叠成摘要的消息条数 |
 | `truncated_messages` | 被截断了中间部分的消息条数 |
 | `used_tokens_before` / `used_tokens_after` | 压缩前后的估算用量 |

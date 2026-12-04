@@ -173,15 +173,19 @@ function renderNotices(message: MessageRecord): string[] {
   if (message.compaction) {
     // 压缩改了模型看到的上下文：导出是事后复盘用的，漏掉它会让「模型为什么忘了早期的
     // 细节」在文件里完全无迹可寻。
-    const { strategy, droppedMessages, truncatedMessages, usedTokensBefore, usedTokensAfter } =
+    const { strategy, digestKind, droppedMessages, truncatedMessages, usedTokensBefore, usedTokensAfter } =
       message.compaction;
     const saved = formatTokens(Math.max(usedTokensBefore - usedTokensAfter, 0));
-    const what =
-      strategy === 'truncate'
-        ? `截断 ${truncatedMessages} 条超长消息的中间部分`
-        : `把最早 ${droppedMessages} 条消息折叠成摘要${
-            truncatedMessages > 0 ? `，另截断 ${truncatedMessages} 条超长消息` : ''
-          }`;
+    const droppedNote = truncatedMessages > 0 ? `，另截断 ${truncatedMessages} 条超长消息` : '';
+    let what: string;
+    if (strategy === 'truncate') {
+      what = `截断 ${truncatedMessages} 条超长消息的中间部分`;
+    } else if (digestKind === 'extractive') {
+      // 抽取式兜底不是摘要：只留每条开头。写「摘要」会让事后复盘的人误判摘要质量
+      what = `把最早 ${droppedMessages} 条消息压缩成抽取式摘要（未调用摘要模型）${droppedNote}`;
+    } else {
+      what = `把最早 ${droppedMessages} 条消息折叠成摘要${droppedNote}`;
+    }
     notices.push(`> ⇲ 上下文接近上限，已${what}（约 ${formatTokens(usedTokensBefore)} → ${formatTokens(usedTokensAfter)} tokens，省出 ${saved}）`);
   }
   if (message.error) notices.push(`> ✕ 本轮失败：${escapeHtml(message.error.message)}`);

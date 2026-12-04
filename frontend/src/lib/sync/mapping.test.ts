@@ -425,12 +425,28 @@ describe('sanitizeMessagePayload：compaction', () => {
 
     expect(payload.compaction).toEqual({
       strategy: 'summarize',
+      digestKind: null,
       droppedMessages: 4,
       truncatedMessages: 1,
       usedTokensBefore: 90_000,
       usedTokensAfter: 20_000,
       limitTokens: 30_000,
     });
+  });
+
+  it('digestKind 落盘后能区分「模型摘要」与「抽取式兜底」', () => {
+    // 少了这一维，切换/刷新后两条记录看起来一模一样，而界面对它们该说不同的话
+    const payload = sanitizeMessagePayload({
+      compaction: {
+        strategy: 'summarize',
+        digestKind: 'extractive',
+        usedTokensBefore: 10,
+        usedTokensAfter: 5,
+        limitTokens: 100,
+      },
+    });
+
+    expect(payload.compaction?.digestKind).toBe('extractive');
   });
 
   it('协议外的 strategy 整条丢掉（它是渲染分支的判据）', () => {
@@ -460,6 +476,7 @@ describe('sanitizeMessagePayload：compaction', () => {
 
     expect(payload.compaction).toEqual({
       strategy: 'truncate',
+      digestKind: null,
       droppedMessages: 0,
       truncatedMessages: 0,
       usedTokensBefore: 10,

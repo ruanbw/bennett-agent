@@ -855,6 +855,7 @@ const readCompaction = (value: unknown): CompactionState | null => {
   if (!value || typeof value !== "object") return null;
   const {
     strategy,
+    digestKind,
     droppedMessages,
     truncatedMessages,
     usedTokensBefore,
@@ -865,6 +866,8 @@ const readCompaction = (value: unknown): CompactionState | null => {
   if (typeof usedTokensBefore !== "number" || typeof usedTokensAfter !== "number") return null;
   return {
     strategy,
+    // 老记录里没有这一维：归成 null，文案退回「已折叠成摘要」而不是编一个来源
+    digestKind: digestKind === "model" || digestKind === "extractive" ? digestKind : null,
     droppedMessages: typeof droppedMessages === "number" ? droppedMessages : 0,
     truncatedMessages: typeof truncatedMessages === "number" ? truncatedMessages : 0,
     usedTokensBefore,

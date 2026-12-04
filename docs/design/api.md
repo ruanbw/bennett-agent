@@ -205,7 +205,7 @@ data: {"type":"content","delta":"你"}
 | `clarification` | `question`、`options`、`allow_custom_input` | 模型发起澄清提问 |
 | `approval_required` | `tool_calls[]`（含 `description`、`risk_level`、`permissions`、`permission_labels`） | 有调用待批准，本轮到此结束 |
 | `fallback` | `from_model`、`to_model`、`reason` | 已切到备用模型 |
-| `compaction` | `strategy`、`dropped_messages`、`used_tokens_before/after`、`limit_tokens` | 本轮开始前做过压缩 |
+| `compaction` | `strategy`、`digest_kind`、`dropped_messages`、`truncated_messages`、`used_tokens_before/after`、`limit_tokens` | 本轮开始前做过压缩 |
 | `usage` | `context_tokens`、`context_window`、`context_limit_tokens`、`output_tokens`、`cache_read_tokens`、`timing` | 流结束前；上游没报就不发 |
 | `done` | — | 正常结束 |
 | `error` | `message`、`retryable`、`code` | 本轮失败 |

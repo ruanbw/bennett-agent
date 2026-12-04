@@ -576,6 +576,9 @@ export function applyEvent(sessionId: string, event: ChatEvent): boolean {
       // 不拼进正文：正文会作为助手历史再次发给模型，也会被复制/导出当成回答的一部分。
       run.compaction = {
         strategy: event.strategy,
+        // 老服务端不发这个字段：留 null 让文案退回「已折叠成摘要」，而不是编一个来源
+        digestKind:
+          event.digest_kind === 'model' || event.digest_kind === 'extractive' ? event.digest_kind : null,
         droppedMessages: event.dropped_messages ?? 0,
         truncatedMessages: event.truncated_messages ?? 0,
         usedTokensBefore: event.used_tokens_before,

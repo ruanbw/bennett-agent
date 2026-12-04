@@ -80,5 +80,10 @@ export function describeCompactionNotice(state: CompactionState): string {
     return `上下文接近上限，已截断 ${state.truncatedMessages} 条超长消息的中间部分（省出约 ${saved} tokens）`;
   }
   const extra = state.truncatedMessages > 0 ? `，另有 ${state.truncatedMessages} 条超长消息被截断` : '';
+  if (state.digestKind === 'extractive') {
+    // 摘要模型超时/失败/没预算时的确定性兜底：它**不是摘要**，只是每条留一开头。
+    // 沿用上面那句会让用户以为摘要写得不好，而真正的原因是摘要根本没跑。
+    return `上下文接近上限，已把最早 ${state.droppedMessages} 条消息压缩成抽取式摘要（未调用摘要模型，只保留每条开头）${extra}；早期细节可能不再完整`;
+  }
   return `上下文接近上限，已把最早 ${state.droppedMessages} 条消息折叠成摘要${extra}（省出约 ${saved} tokens）；早期细节可能不再完整`;
 }

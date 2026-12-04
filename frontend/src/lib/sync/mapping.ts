@@ -272,6 +272,8 @@ function sanitizeCompaction(value: unknown): CompactionState | undefined {
   }
   return {
     strategy,
+    // 老记录里没有这一维：归成 null，文案退回「已折叠成摘要」而不是编一个来源
+    digestKind: raw.digestKind === 'model' || raw.digestKind === 'extractive' ? raw.digestKind : null,
     droppedMessages: asFiniteNumber(raw.droppedMessages) ?? 0,
     truncatedMessages: asFiniteNumber(raw.truncatedMessages) ?? 0,
     usedTokensBefore,

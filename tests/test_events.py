@@ -9,6 +9,7 @@
 
 import json
 import logging
+from pathlib import Path
 
 import pydantic
 import pytest
@@ -729,3 +730,20 @@ def test_usage_timing_is_not_required_for_old_clients():
     parsed = Usage.model_validate({"type": "usage", "context_tokens": 42})
 
     assert parsed.timing is None
+
+
+def test_compaction_event_fields_are_mirrored_in_frontend_types():
+    """SSE 字段名必须与前端 `CompactionEvent` 对得上。
+
+    注释里一直声称「前端镜像已冻结在 types.ts」，但此前没有任何机制保证：`digest_kind`
+    就是这么丢的——后端发了，前端类型里没有，`chat-store` 逐字段搬运时静默丢弃，于是抽取式
+    兜底时界面仍说「已折叠成摘要」。这里把那条声明变成一个会失败的用例。
+    """
+    types_path = Path(__file__).resolve().parents[1] / "frontend" / "src" / "types.ts"
+    source = types_path.read_text(encoding="utf-8")
+    start = source.index("interface CompactionEvent")
+    block = source[start : source.index("}", start)]
+
+    missing = [field for field in ContextCompacted.model_fields if field not in block]
+
+    assert not missing, f"前端 CompactionEvent 缺字段：{missing}"

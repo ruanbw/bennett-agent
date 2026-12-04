@@ -265,6 +265,7 @@ describe('事件折叠', () => {
       applyEvent('a', {
         type: 'compaction',
         strategy: 'summarize',
+        digest_kind: 'model',
         dropped_messages: 6,
         truncated_messages: 2,
         used_tokens_before: 120_000,
@@ -277,6 +278,8 @@ describe('事件折叠', () => {
     const run = getRun('a')!
     expect(run.compaction).toEqual({
       strategy: 'summarize',
+      // 事件带了 digest_kind 就原样落盘：丢失它会让「抽取式兜底」在界面上说成「已折叠成摘要」
+      digestKind: 'model',
       droppedMessages: 6,
       truncatedMessages: 2,
       usedTokensBefore: 120_000,
@@ -300,6 +303,7 @@ describe('事件折叠', () => {
 
     expect(getRun('a')!.compaction).toEqual({
       strategy: 'truncate',
+      digestKind: null,
       droppedMessages: 0,
       truncatedMessages: 0,
       usedTokensBefore: 10,

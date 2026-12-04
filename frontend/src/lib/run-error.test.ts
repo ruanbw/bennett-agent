@@ -48,6 +48,7 @@ describe('describeErrorHint', () => {
 describe('describeCompactionNotice', () => {
   const base = {
     strategy: 'summarize' as const,
+    digestKind: 'model' as const,
     droppedMessages: 6,
     truncatedMessages: 2,
     usedTokensBefore: 120_000,
@@ -66,6 +67,21 @@ describe('describeCompactionNotice', () => {
   it('必须说明「早期细节可能不再完整」这一代价', () => {
     // 不说，用户会把「模型忘了刚才说的」当成模型变笨，而现场没有任何痕迹指向压缩
     expect(describeCompactionNotice(base)).toContain('早期细节可能不再完整');
+  });
+
+  it('抽取式兑底时不能说「摘要」：那时并没有摘要，只是每条留了开头', () => {
+    const text = describeCompactionNotice({ ...base, digestKind: 'extractive' });
+
+    expect(text).toContain('抽取式');
+    expect(text).toContain('未调用摘要模型');
+    expect(text).not.toContain('折叠成摘要');
+  });
+
+  it('老记录没有 digestKind 时退回原句，不编来源', () => {
+    const text = describeCompactionNotice({ ...base, digestKind: null });
+
+    expect(text).toContain('折叠成摘要');
+    expect(text).not.toContain('抽取式');
   });
 
   it('只截断时说明截断条数，不提摘要', () => {

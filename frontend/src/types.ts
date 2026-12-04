@@ -335,6 +335,13 @@ export interface CompactionEvent {
   type: 'compaction';
   /** `truncate` = 只截断了超长消息；`summarize` = 折叠了早期轮次。 */
   strategy: 'truncate' | 'summarize';
+  /**
+   * 摘要来源：`model` 是模型真写了摘要；`extractive` 是超时/失败/预算耗尽时的确定性兜底。
+   *
+   * 两者都标 `strategy: 'summarize'`，只差这一维：漏掉它时，抽取式兜底下界面仍会说
+   * 「已折叠成摘要」——而那时并没有摘要，只是截了每条的开头。老服务端不发这个字段。
+   */
+  digest_kind?: 'model' | 'extractive';
   /** 被折叠成摘要的消息条数（`truncate` 时为 0）。 */
   dropped_messages?: number;
   /** 被截断了中间部分的消息条数。 */
@@ -479,6 +486,8 @@ export interface FallbackState {
  */
 export interface CompactionState {
   strategy: 'truncate' | 'summarize';
+  /** 摘要来源；`null` 表示老记录/老服务端未发，界面不据此编话。 */
+  digestKind: 'model' | 'extractive' | null;
   /** 被折叠成摘要的消息条数（`truncate` 时为 0）。 */
   droppedMessages: number;
   /** 被截断了中间部分的消息条数。 */

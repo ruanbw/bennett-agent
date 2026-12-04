@@ -175,6 +175,7 @@ describe('buildConversationMarkdown', () => {
         content: '答',
         compaction: {
           strategy: 'summarize',
+          digestKind: 'model',
           droppedMessages: 6,
           truncatedMessages: 2,
           usedTokensBefore: 120_000,
@@ -198,6 +199,7 @@ describe('buildConversationMarkdown', () => {
         content: '答',
         compaction: {
           strategy: 'truncate',
+          digestKind: null,
           droppedMessages: 0,
           truncatedMessages: 3,
           usedTokensBefore: 20_000,
@@ -217,6 +219,7 @@ describe('buildConversationMarkdown', () => {
         content: '',
         compaction: {
           strategy: 'truncate',
+          digestKind: null,
           droppedMessages: 0,
           truncatedMessages: 1,
           usedTokensBefore: 10_000,
