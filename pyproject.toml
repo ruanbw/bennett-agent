@@ -44,8 +44,10 @@ testpaths = ["tests"]
 pythonpath = ["."]
 # 覆盖率**只在 CI 里设地板**（`--cov-fail-under=70`）：写进 addopts 的话，
 # 跑单个文件或单条用例也会因为「没覆盖到全仓」而失败，本地调试直接没法用。
-addopts = "-q -n auto --cov=app --cov-report=term"
+addopts = "-q -n auto --dist loadgroup --cov=app --cov-report=term"
 # 默认并行；调试单个用例或 --pdb 用 `pytest -n0 ...`
+# `--dist loadgroup` 让 `xdist_group` 生效：共享同一个外部资源（一次性数据库、端口）的
+# 用例组必须串行，否则两个 worker 会互相清掉对方的数据。没有 group 标记的用例照常打散。
 # 异步用例直接写 async def，不用逐个包 asyncio.run
 asyncio_mode = "auto"
 # **整个测试会话共用一个事件循环**。

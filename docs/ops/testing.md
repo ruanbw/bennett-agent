@@ -33,11 +33,27 @@ description: 零基础设施的后端测试怎么跑、tests/ 与 quality/tests/
 
 `pyproject.toml` 里三条 pytest 配置值得记住：
 
-- `addopts = "-q -n auto --cov=app --cov-report=term"`：默认并行（pytest-xdist）并打印覆盖率。调试单个用例或要用 `--pdb` 时加 `-n0`。
+- `addopts = "-q -n auto --dist loadgroup --cov=app --cov-report=term"`：默认并行（pytest-xdist）并打印覆盖率。调试单个用例或要用 `--pdb` 时加 `-n0`。
+- `--dist loadgroup` 让 `xdist_group` 生效：共享同一个外部资源（一次性数据库、固定端口）的用例组必须串行，否则两个 worker 会互相清掉对方的数据，症状是随机的「外键不存在」。没有 group 标记的用例照常打散。
 - `asyncio_mode = "auto"`：异步用例直接写 `async def`，不用逐个包 `asyncio.run`。
 - `asyncio_default_*_loop_scope = "session"`：整个会话共用一个事件循环。`app/db/base.py` 的 engine 是模块级单例，连接池里的 asyncpg 连接绑在创建它的事件循环上；「每个测试一个循环」会让第二个用例拿到上一个循环的连接，报 `Future attached to a different loop`——而那个报错发生在任何断言之前，看起来像「测试框架坏了」。
 
 `testpaths = ["tests"]`，所以裸跑 `uv run pytest` **不会**收集 `quality/tests`；评测框架自测必须显式传路径。
+
+### 需要真库的用例（默认跳过）
+
+同步引擎与模型目录开关的核心语义写在 SQL 表达式里（`ON CONFLICT ... WHERE`、`RETURNING`、
+`pg_advisory_xact_lock`、行级 `is_default`），没有可替换的仓储缝——用替身测等于测替身。
+`tests/test_db_integration.py` 覆盖这部分，**默认整文件跳过**，CI 的常规用例不受影响。
+
+```bash
+docker run --rm -d --name sync-it -e POSTGRES_PASSWORD=it -p 55432:5432 postgres:17-alpine
+SYNC_IT_DATABASE_URL=postgresql+asyncpg://postgres:it@127.0.0.1:55432/postgres \
+  uv run pytest tests/test_db_integration.py -q
+docker rm -f sync-it
+```
+
+指向**一次性**的库：用例在每个用例前清空表。不复用 `DATABASE_URL` 就是这个原因。
 
 ### 常用命令
 
