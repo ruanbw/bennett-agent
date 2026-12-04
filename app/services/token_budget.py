@@ -86,6 +86,19 @@ def estimate_tokens(text: str) -> int:
     return wide + -(-narrow // ASCII_CHARS_PER_TOKEN)
 
 
+def estimate_message_tokens(message: ChatMessage) -> int:
+    """单条消息的 token 估算：正文 + `thinking` + 工具入参 + 结构性开销。
+
+    单独拆出来是为了让「压缩时逐条累计」与「整份历史估算」共用同一份口径：两处各写一份
+    时，压缩链算出的切点会与预算判定差一截，表现为「压了还是超限」。
+    """
+    total = MESSAGE_OVERHEAD_TOKENS
+    total += estimate_tokens(message.content)
+    total += estimate_tokens(message.thinking or "")
+    total += sum(estimate_tokens(call.args) for call in message.tool_calls)
+    return total
+
+
 def estimate_messages_tokens(messages: list[ChatMessage]) -> int:
     """估算整份历史的 token 数（含逐条结构性开销）；`thinking` 与 `tool_calls[].args` 都占窗口。
 
@@ -96,13 +109,7 @@ def estimate_messages_tokens(messages: list[ChatMessage]) -> int:
     同步函数：异步调用方走 `_estimate_messages_tokens_off_loop`，那里才按量决定要不要让出
     事件循环。
     """
-    total = 0
-    for message in messages:
-        total += MESSAGE_OVERHEAD_TOKENS
-        total += estimate_tokens(message.content)
-        total += estimate_tokens(message.thinking or "")
-        total += sum(estimate_tokens(call.args) for call in message.tool_calls)
-    return total
+    return sum(estimate_message_tokens(message) for message in messages)
 
 
 def resolve_reserve_tokens(context_window: int, max_output_tokens: int | None) -> int:

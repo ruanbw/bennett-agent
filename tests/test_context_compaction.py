@@ -17,6 +17,7 @@
 
 import asyncio
 import time
+from typing import Literal
 
 import pytest
 
@@ -34,7 +35,7 @@ from app.services.context_compaction import (
     reset_digest_cache,
     truncate_middle,
 )
-from app.services.token_budget import build_budget, estimate_messages_tokens
+from app.services.token_budget import ContextBudget, build_budget, estimate_messages_tokens
 
 #: 预算里给回答预留的 token（测试固定值，便于算上限）。
 TEST_MAX_OUTPUT = 100
@@ -54,7 +55,7 @@ def _isolate(monkeypatch):
     reset_digest_cache()
 
 
-def msg(role: str, content: str, thinking: str | None = None) -> ChatMessage:
+def msg(role: Literal["user", "assistant"], content: str, thinking: str | None = None) -> ChatMessage:
     return ChatMessage(role=role, content=content, thinking=thinking)
 
 
@@ -63,7 +64,7 @@ def padded(chars: int, marker: str = "a") -> str:
     return marker * chars
 
 
-def budget_with_window(context_window: int) -> "object":
+def budget_with_window(context_window: int) -> ContextBudget:
     """按窗口造一份预算；上限由 `build_budget` 单点算出，用例不猜系数。
 
     `compact_history` 内部会用 `rebuild_budget_as_estimate` 重算上限，窗口/预留/

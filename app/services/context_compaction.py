@@ -15,6 +15,7 @@ from app.config import settings
 from app.schemas.chat import ChatMessage
 from app.services.token_budget import (
     ContextBudget,
+    estimate_message_tokens,
     estimate_messages_tokens,
     estimate_tokens,
     rebuild_budget_as_estimate,
@@ -359,16 +360,30 @@ def _split_keep_recent(messages: Sequence[ChatMessage], keep_recent_messages: in
     return index
 
 
-def _estimate_after(kept: Sequence[ChatMessage], digest: str | None) -> int:
-    """压缩后的用量估算：保留下来的消息 + 摘要。
+async def _message_token_costs(messages: Sequence[ChatMessage]) -> list[int]:
+    """逐条算出每条消息的 token（含结构性开销、`thinking` 与工具入参）。
 
-    与 `build_budget(used_tokens_include_overhead=False)` 同口径：`used_tokens` 只算消息侧；
-    摘要走 instructions 但确实占窗口，所以加进这一侧。
+    一次性算完并整段上线程：同一份历史的逐字符循环一轮只需跑一次，拿到的数组配上后缀和
+    就能 O(1) 回答「从第 i 条到最后一共多少 token」。原先是每个候选切点重算一遍全量历史，
+    最坏 7 次逐字符扫描（guard 1 + before 1 + after_truncate 1 + 候选 ≤4），40 万字符的输入
+    就是 2–3.5 秒的纯 Python CPU，而这期间同进程其他用户的帧全被推迟。
+
+    上线程而不是内联：逐字符循环持有 GIL，线程不省 CPU，但能让事件循环照常发帧，把一次
+    长卡顿摊成多次短卡顿。
     """
-    total = estimate_messages_tokens(list(kept))
-    if digest:
-        total += estimate_tokens(digest)
-    return total
+    return await asyncio.to_thread(lambda: [estimate_message_tokens(message) for message in messages])
+
+
+def _suffix_sums(costs: Sequence[int]) -> list[int]:
+    """`suffix[i]` = `costs[i:]` 之和；多留一个 `suffix[len] = 0` 便于直接查空后缀。
+
+    压缩循环要回答的就是「保留 `messages[split:]` 要占多少 token」，而切点只向前推、不回头，
+    所以一次后缀和把每个候选的代价降成 O(1)，不必再扫历史。
+    """
+    suffix = [0] * (len(costs) + 1)
+    for index in range(len(costs) - 1, -1, -1):
+        suffix[index] = suffix[index + 1] + costs[index]
+    return suffix
 
 
 async def compact_history(
@@ -385,7 +400,7 @@ async def compact_history(
     """
     budget = rebuild_budget_as_estimate(budget, budget.used_tokens)
 
-    before = estimate_messages_tokens(messages)
+    before = await asyncio.to_thread(estimate_messages_tokens, messages)
     if before <= budget.limit_tokens:
         return CompactionPlan(
             messages=list(messages),
@@ -401,7 +416,10 @@ async def compact_history(
     # ---- 第 1 级：截断超长单条 -------------------------------------------
     max_message_chars = settings.context_compact_message_max_chars
     truncated_messages, truncated_count = _truncate_long_messages(messages, max_message_chars)
-    after_truncate = estimate_messages_tokens(truncated_messages)
+    # 整个压缩阶段的唯一一次全量扫描：`suffix[0]` 就是截断后的总量，后面每个候选切点
+    # 都只做一次数组查表（保留区）+ 一次摘要短文本估算。
+    kept_cost = _suffix_sums(await _message_token_costs(truncated_messages))
+    after_truncate = kept_cost[0]
 
     if after_truncate <= budget.limit_tokens:
         logger.info(
@@ -450,7 +468,9 @@ async def compact_history(
             timeout=deadline - loop.time(),
         )
         candidate_kept = truncated_messages[split:]
-        candidate_after = _estimate_after(candidate_kept, candidate.text)
+        # 保留区代价取自后缀和（O(1)），摘要代价只估已封顶的 ≤MAX_DIGEST_CHARS 字符：
+        # 两者相加就是原先那个「重算整份历史」得到的同一个数。
+        candidate_after = kept_cost[split] + estimate_tokens(candidate.text)
         # 先记住这次结果：还超限时下一轮更激进的切点会覆盖它，都失败时要返回压得最狠的
         # 那一版而不是原始历史。
         kept, digest, digest_kind, after, dropped_count, chosen_split = (
