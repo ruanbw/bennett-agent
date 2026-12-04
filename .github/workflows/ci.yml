@@ -96,8 +96,8 @@ jobs:
 
       - name: 共享依赖版本一致性
         # job 的默认 working-directory 在各自前端包里;脚本自己用 __file__
-        # 定位仓库根,所以按仓库根的相对路径跑即可
-        run: python3 scripts/check_frontend_deps.py
+        # 定位仓库根,但 `run` 的路径是按 cwd 解析的,所以必须写相对前端的路径。
+        run: python3 ../scripts/check_frontend_deps.py
 
       - name: Lint
         run: npm run lint
@@ -134,8 +134,8 @@ jobs:
 
       - name: 共享依赖版本一致性
         # job 的默认 working-directory 在各自前端包里;脚本自己用 __file__
-        # 定位仓库根,所以按仓库根的相对路径跑即可
-        run: python3 scripts/check_frontend_deps.py
+        # 定位仓库根,但 `run` 的路径是按 cwd 解析的,所以必须写相对前端的路径。
+        run: python3 ../scripts/check_frontend_deps.py
 
       - name: Lint
         run: npm run lint
