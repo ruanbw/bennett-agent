@@ -42,7 +42,11 @@ def request(content="问"):
 
 
 def test_takes_the_last_request_as_the_context_length():
-    """工具轮会重发历史：上下文长度只能是最后一次请求，不是累加。"""
+    """工具轮会重发历史：上下文长度只能是最后一次请求，不是累加。
+
+    但**计费**是累加：两次请求都完整发了一遍 prompt，成本指标只能取 `billed_prompt_tokens`，
+    拿上下文长度当成本会按步数系统性低估。
+    """
     messages = [
         request(),
         ModelResponse(
@@ -55,6 +59,8 @@ def test_takes_the_last_request_as_the_context_length():
 
     assert usage is not None
     assert usage.context_tokens == 1_400  # 不是 2400
+    assert usage.billed_prompt_tokens == 2_400  # 两次请求各完整计费一次
+    assert usage.billed_prompt_tokens > usage.context_tokens
     assert usage.output_tokens == 50  # 本轮总输出：两次请求之和
     assert usage.cache_read_tokens == 0
 
@@ -64,6 +70,8 @@ def test_cache_read_is_carried_as_a_subset():
 
     assert usage is not None
     assert usage.context_tokens == 1_066
+    # 单次请求时两者相等：计费口径只在多步轮次才与上下文长度分岔
+    assert usage.billed_prompt_tokens == 1_066
     assert usage.cache_read_tokens == 896
 
 

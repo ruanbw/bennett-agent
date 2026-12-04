@@ -302,17 +302,26 @@ def _build_chat_model(
     )
 
 
-def render_system_prompt(tool_names: Sequence[str] | None = None) -> str:
-    """渲染主对话的系统提示词。
+@lru_cache(maxsize=AGENT_CACHE_SIZE)
+def _render_system_prompt_cached(
+    tool_names: tuple[str, ...],
+    template_digest: str,
+    app_env: str,
+    assistant_name: str,
+) -> str:
+    """系统提示词的渲染结果缓存，只应由 `render_system_prompt` 调用。
 
-    装配与 `token_budget` 的固定开销共用本函数，各写一遍 render 参数会变成「预算按 A 算、
-    实际发出去的是 B」。`tool_names` 默认取实际装配结果，否则模型会去调没挂上的工具。
+    每轮对话都会渲染一次（`token_budget` 要拿它估固定开销），而 `PromptManager` 已关闭
+    自动重载（模板内容在进程内不变）；不缓存就是每轮在事件循环上同步跑一遍 Jinja。
+    键里带模板指纹：模板换了自然换槽位，不会拿旧渲染当新内容。
+    环境名与助手名也进键：它们参与渲染，少了这一维改配置后渲染不会跟着变（装配缓存那边
+    同样把这两个值当派生键，两处口径一致）。
     """
-    names = list(tool_names) if tool_names is not None else [tool.name for tool in _TOOL_BUILDER()]
+    names = list(tool_names)
     return prompt_manager.render(
         SYSTEM_PROMPT_TEMPLATE,
-        app_env=settings.app_env,
-        assistant_name=settings.assistant_name,
+        app_env=app_env,
+        assistant_name=assistant_name,
         tools=names,
         web_search=WEB_SEARCH_TOOL_NAME in names,
         clarification=CLARIFICATION_TOOL_NAME in names,
@@ -326,6 +335,21 @@ def render_system_prompt(tool_names: Sequence[str] | None = None) -> str:
         # 审批闸门始终挂载，所以无条件告诉模型「有些工具要用户批准」：没有这句，模型被
         # 拦下时会以为自己执行成功，然后编一个「已删除」的回答。
         approval_gate=True,
+    )
+
+
+def render_system_prompt(tool_names: Sequence[str] | None = None) -> str:
+    """渲染主对话的系统提示词。
+
+    装配与 `token_budget` 的固定开销共用本函数，各写一遍 render 参数会变成「预算按 A 算、
+    实际发出去的是 B」。`tool_names` 默认取实际装配结果，否则模型会去调没挂上的工具。
+    """
+    names = tuple(tool_names) if tool_names is not None else tuple(tool.name for tool in _TOOL_BUILDER())
+    return _render_system_prompt_cached(
+        names,
+        prompt_manager.digest(SYSTEM_PROMPT_TEMPLATE),
+        settings.app_env,
+        settings.assistant_name,
     )
 
 

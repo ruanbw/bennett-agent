@@ -469,11 +469,12 @@ def _long_history():
 # 那个，界面上的「37 步」会把以前几轮也数进去，而解码 token 还会按下标错位。
 # ---------------------------------------------------------------------
 class _FakeRunResult:
-    """`AgentRunResult` 的最小替身：只区分 `all_messages` 与 `new_messages`。"""
+    """`AgentRunResult` 的最小替身：只区分 `all_messages` 与 `new_messages`，并可选带本轮输出。"""
 
-    def __init__(self, new_messages, history_messages=()):
+    def __init__(self, new_messages, history_messages=(), output=None):
         self._new = list(new_messages)
         self._all = [*history_messages, *new_messages]
+        self.output = output
 
     def all_messages(self):
         return self._all
@@ -494,13 +495,13 @@ class _FakeTimer:
         return self.result
 
 
-def _response(output_tokens=5):
+def _response(output_tokens=5, input_tokens=100):
     from pydantic_ai.messages import ModelResponse, TextPart
     from pydantic_ai.usage import RequestUsage
 
     return ModelResponse(
         parts=[TextPart(content="答")],
-        usage=RequestUsage(input_tokens=100, output_tokens=output_tokens),
+        usage=RequestUsage(input_tokens=input_tokens, output_tokens=output_tokens),
     )
 
 
@@ -673,7 +674,8 @@ def _result_event(run_result):
 class _FakeStream:
     """`agent.run_stream_events(...)` 的最小替身：async 上下文管理器 + 异步迭代器。
 
-    脚本项里混进异常对象表示「迭代到这里时抛出」，用来模拟取消与上游失败。
+    脚本项里混进异常对象表示「迭代到这里时抛出」，用来模拟取消与上游失败；
+    混进可调用对象表示「迭代到这里时执行它」，用来模拟发生在流中途的副作用（例如切换备用模型）。
     """
 
     def __init__(self, script):
@@ -689,6 +691,9 @@ class _FakeStream:
         for item in self._script:
             if isinstance(item, BaseException):
                 raise item
+            if callable(item):
+                item()
+                continue
             yield item
 
 
@@ -784,6 +789,24 @@ async def test_token_usage_is_aggregated_per_answered_model(monkeypatch):
     )
 
 
+async def test_prompt_token_counter_uses_the_billed_total(monkeypatch):
+    """多步轮次按步数完整计费：成本计数器取每次请求的 prompt 之和，不是最后一次的上下文长度。
+
+    只记 `context_tokens` 时，一个五步的工具轮只算最后一次请求的钱，低估量与步数成正比。
+    """
+    from app.services.metrics import metrics
+
+    before = metrics.counter_value(chat_service.CHAT_PROMPT_TOKENS_TOTAL, model="openai/gpt-4o")
+    run_result = _FakeRunResult([_response(input_tokens=1_000), _response(input_tokens=1_400)])
+
+    produced, _ = await _drive_stream(monkeypatch, [[_result_event(run_result)]])
+
+    usage_event = next(event for event in produced if event.type == "usage")
+    # 前端进度条仍按最后一次请求的上下文占用算，两个口径不能合并成一个数
+    assert usage_event.context_tokens == 1_400
+    assert metrics.counter_value(chat_service.CHAT_PROMPT_TOKENS_TOTAL, model="openai/gpt-4o") == before + 2_400
+
+
 async def test_missing_usage_does_not_increment_token_counters(monkeypatch):
     """上游没回 usage 时整块跳过：给 0 会让「本月花了多少 token」永远偏低。"""
     from pydantic_ai.messages import ModelResponse, TextPart
@@ -813,6 +836,41 @@ async def test_first_event_latency_carries_the_model_label(monkeypatch):
     assert _histogram_count(chat_service.CHAT_FIRST_EVENT_DURATION, model="openai/gpt-4o") == before + 1
 
 
+async def test_fallback_turn_still_records_ttft_against_the_fallback_model(monkeypatch):
+    """切过备用模型的轮次也必须采到 TTFT，且记在备用模型头上。
+
+    `emitted` 同时承担「能否重试」与「是否已记 TTFT」两个语义时，先发的 fallback 事件会
+    把后者提前置位，于是容灾轮次一次 TTFT 都采不到——那正是最需要看的样本。
+    """
+    from app.services.fallback_tracker import record_fallback
+    from app.services.metrics import metrics
+
+    def switch_to_fallback():
+        record_fallback("openai/gpt-4o", "openai/gpt-4o-mini", "上游 503")
+
+    before_ttft = _histogram_count(chat_service.CHAT_FIRST_EVENT_DURATION, model="openai/gpt-4o-mini")
+    before_prompt = metrics.counter_value(chat_service.CHAT_PROMPT_TOKENS_TOTAL, model="openai/gpt-4o-mini")
+    snapshot = _stream_snapshot(
+        context_window=200_000,
+        max_output_tokens=1_024,
+        fallback_key="openai/gpt-4o-mini",
+        fallback_context_window=32_000,
+    )
+    scripts = [[switch_to_fallback, _content_event("你"), _result_event(_FakeRunResult([_response()]))]]
+
+    produced, _ = await _drive_stream(monkeypatch, scripts, snapshot=snapshot)
+
+    # fallback 事件必须在正文之前，用量与成本算在备用模型上
+    assert [event.type for event in produced] == ["fallback", "content", "usage", "done"]
+    assert _histogram_count(chat_service.CHAT_FIRST_EVENT_DURATION, model="openai/gpt-4o-mini") == before_ttft + 1
+    billed_prompt = metrics.counter_value(chat_service.CHAT_PROMPT_TOKENS_TOTAL, model="openai/gpt-4o-mini")
+    assert billed_prompt == before_prompt + 100
+    usage_event = next(event for event in produced if event.type == "usage")
+    assert usage_event.context_window == 32_000
+    # 预算按主模型算，备用模型接手时不下发这个分母，让前端退回窗口口径
+    assert usage_event.context_limit_tokens is None
+
+
 async def test_retry_is_counted_and_reuses_the_same_model(monkeypatch):
     """重试要能被计数（每次重试是一次额外计费），退避由 `_retry_backoff_seconds` 决定。"""
     from pydantic_ai.exceptions import ModelHTTPError
@@ -831,6 +889,47 @@ async def test_retry_is_counted_and_reuses_the_same_model(monkeypatch):
     assert agent.attempts == 2
     assert metrics.counter_value(chat_service.CHAT_STREAM_RETRIES_TOTAL, model="openai/gpt-4o") == before + 1
     assert produced[-1].type == "done"
+
+
+async def test_no_retry_once_an_event_reached_the_client(monkeypatch):
+    """已经下发过正文再失败不能重试：重试会让用户看到重复的正文，有副作用的工具还会跑两次。"""
+    from pydantic_ai.exceptions import ModelHTTPError
+
+    monkeypatch.setattr(chat_service, "_retry_backoff_seconds", lambda attempt: 0.0)
+    scripts = [[_content_event("你"), ModelHTTPError(status_code=503, model_name="openai/gpt-4o")]]
+
+    produced, agent = await _drive_stream(monkeypatch, scripts)
+
+    assert agent.attempts == 1
+    assert [event.type for event in produced] == ["content", "error"]
+
+
+async def test_approval_turn_sends_usage_with_the_same_context_limit(monkeypatch):
+    """审批轮与正常轮必须下发同一份 `Usage` 字段。
+
+    审批轮少 `context_limit_tokens` 时前端只能退回拿 `context_window` 当分母，
+    同一个会话里审批前后两轮的进度条百分比会跳。
+    """
+    from pydantic_ai import DeferredToolRequests
+    from pydantic_ai.messages import ToolCallPart
+
+    from app.services.metrics import CHAT_STREAMS_TOTAL, metrics
+
+    pending = DeferredToolRequests(
+        approvals=[ToolCallPart(tool_name="sandbox_reset", args={}, tool_call_id="c1")],
+    )
+    run_result = _FakeRunResult([_response()], output=pending)
+    snapshot = _stream_snapshot(context_window=200_000, max_output_tokens=1_024)
+    before = metrics.counter_value(CHAT_STREAMS_TOTAL, outcome="approval_required")
+
+    produced, _ = await _drive_stream(monkeypatch, [[_result_event(run_result)]], snapshot=snapshot)
+
+    assert [event.type for event in produced] == ["usage", "approval_required", "done"]
+    usage_event = produced[0]
+    assert usage_event.context_limit_tokens is not None
+    # 分母已扣掉回答预留，所以一定小于原始窗口
+    assert usage_event.context_limit_tokens < usage_event.context_window
+    assert metrics.counter_value(CHAT_STREAMS_TOTAL, outcome="approval_required") == before + 1
 
 
 async def test_terminal_upstream_error_is_counted_by_provider_and_class(monkeypatch):

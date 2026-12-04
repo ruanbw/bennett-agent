@@ -118,7 +118,8 @@ STREAM_RETRY_BACKOFF_CAP_SECONDS = 5.0
 # 名字集中放在这里而不是 `app/services/metrics.py`：那份文件的指标清单不在本次改动范围内。
 # 新增指标时应当把它们搬进 `metrics.py`，与其它指标名同处一地。
 # ---------------------------------------------------------------------
-#: 本轮真实 prompt token 累计数。标签：`model`（真正回答的模型路由键，有限集合）。
+#: 本轮按计费口径累计的 prompt token 数（每次请求都完整计费，不是最后一次的上下文长度）。
+#: 标签：`model`（真正回答的模型路由键，有限集合）。
 CHAT_PROMPT_TOKENS_TOTAL = "chat_prompt_tokens_total"
 #: 本轮真实 completion token 累计数。标签同上。
 CHAT_COMPLETION_TOKENS_TOTAL = "chat_completion_tokens_total"
@@ -203,8 +204,10 @@ def _record_token_usage(usage: TurnUsage, answered_by: str) -> None:
 
     按 `answered_by` 标注：成本要算在真正出 token 的模型头上，否则备用模型接手的那部分
     会被记到主模型，按模型的成本报表从此对不上。量不到时调用方整块跳过，绝不补 0。
+    prompt 侧用 `billed_prompt_tokens` 而不是 `context_tokens`：后者是最后一次请求的上下文
+    长度，多步轮次只记它会把成本按步数系统性低估（两者口径见 `usage.py`）。
     """
-    metrics.increment(CHAT_PROMPT_TOKENS_TOTAL, usage.context_tokens, model=answered_by)
+    metrics.increment(CHAT_PROMPT_TOKENS_TOTAL, usage.billed_prompt_tokens, model=answered_by)
     metrics.increment(CHAT_COMPLETION_TOKENS_TOTAL, usage.output_tokens, model=answered_by)
 
 
@@ -518,6 +521,32 @@ async def stream_chat_events(
     # 初值就是 stopped：只有「离开本函数而没走到任何赋值」的那条路径（取消）会留下它。
     outcome = "stopped"
 
+    def build_usage_event(answered_by: str, run_result: Any) -> Usage | None:  # noqa: ANN401 - AgentRunResult
+        """本轮的用量事件（同时把 token 数记账）；量不到时返回 `None`，不补 0。
+
+        审批轮与正常轮共用这一份字段计算：少了 `context_limit_tokens`，前端只能退回拿
+        `context_window` 当分母，同一个会话里审批前后两轮的进度条百分比会跳。
+        """
+        usage = extract_turn_usage(run_result.all_messages() if run_result is not None else None)
+        if usage is None:
+            return None
+        _record_token_usage(usage, answered_by)
+        return Usage(
+            context_tokens=usage.context_tokens,
+            # 窗口取自已解析的快照：解析与用量必须是同一份配置，中途改配置会让数字矛盾。
+            context_window=snapshot.context_window_for(answered_by),
+            # 分母必须是后端判定超限时用的那个上限而非原始窗口；预算取的是主模型与
+            # 备用模型窗口里更小的那个（见 `_budget_model_limits`），备用模型接手时
+            # 留空，让前端退回窗口口径。
+            context_limit_tokens=(
+                budget.prompt_limit_tokens if budget is not None and answered_by == model_name else None
+            ),
+            output_tokens=usage.output_tokens,
+            cache_read_tokens=usage.cache_read_tokens,
+            # 计时属于本轮而非某个模型，备用模型接手与审批轮都照常下发：后者最需要判断慢在哪。
+            timing=_turn_timing(timer, run_result),
+        )
+
     # 收集器覆盖整个重试循环：切换与工具失败计数发生在 agent 内部，却要在本层翻译成事件。
     # 工具缓存按用户隔离（`cache_scope`），避免网页里的注入内容在别人的上下文里存续。
     try:
@@ -532,6 +561,9 @@ async def stream_chat_events(
                 attempt += 1
                 # 为 False 时才允许重试：产出过事件再重试会让正文重复（见 docstring）。
                 emitted = False
+                # 与 `emitted` 分开：备用模型接手会先发一帧 fallback，那时还没到首字节。
+                # 两者合一会让切过备用模型的轮次一次 TTFT 都采不到，正好丢掉最该看的那批样本。
+                first_frame_recorded = False
                 # 用量里的 context_window 必须取自真正回答的模型，否则两个模型的窗口会被混在一起。
                 answered_by = model_name
                 # 清掉上次尝试记下的切换：它没走到事件阶段就整体失败，不能误报成本轮已切换。
@@ -573,7 +605,7 @@ async def stream_chat_events(
                             timer.observe(event)
                             deferred = _remember_deferred(event, deferred)
                             for chat_event in translate_event(event, seen_clarification_ids):
-                                if not emitted:
+                                if not first_frame_recorded:
                                     # 第一条下发给用户的事件即首字节时刻。按真正回答的模型标注：
                                     # 备用模型接手时 TTFT 是它的成绩，混在主干上看不出是哪个模型变慢了。
                                     metrics.observe(
@@ -581,25 +613,17 @@ async def stream_chat_events(
                                         loop.time() - stream_started_at,
                                         model=answered_by,
                                     )
+                                    first_frame_recorded = True
                                 emitted = True
                                 yield chat_event
 
                     # 审批拦下是正常结束而非错误；先发用量再发审批请求，顺序才是「说完了，再确认」。
                     pending = _pending_from_result(run_result, deferred)
                     if pending:
-                        usage = extract_turn_usage(run_result.all_messages() if run_result is not None else None)
-                        if usage is not None:
-                            _record_token_usage(usage, answered_by)
-                            emitted = True
-                            yield Usage(
-                                context_tokens=usage.context_tokens,
-                                context_window=snapshot.context_window_for(answered_by),
-                                output_tokens=usage.output_tokens,
-                                cache_read_tokens=usage.cache_read_tokens,
-                                # 审批轮次同样要计时，否则这类最需要判断慢在哪的轮次永远显示没有用时。
-                                timing=_turn_timing(timer, run_result),
-                            )
+                        usage_event = build_usage_event(answered_by, run_result)
                         emitted = True
+                        if usage_event is not None:
+                            yield usage_event
                         # 单独记一个 outcome：否则「用户点了拒绝」会看起来像服务端出错。
                         outcome = "approval_required"
                         yield build_approval_event(
@@ -611,25 +635,10 @@ async def stream_chat_events(
                         break
 
                     # 用量在流结束这一刻才齐，放在正文之后、`Done` 之前。
-                    usage = extract_turn_usage(run_result.all_messages() if run_result is not None else None)
-                    if usage is not None:
-                        _record_token_usage(usage, answered_by)
+                    usage_event = build_usage_event(answered_by, run_result)
+                    if usage_event is not None:
                         emitted = True
-                        yield Usage(
-                            context_tokens=usage.context_tokens,
-                            # 窗口取自已解析的快照：解析与用量必须是同一份配置，中途改配置会让数字矛盾。
-                            context_window=snapshot.context_window_for(answered_by),
-                            # 分母必须是后端判定超限时用的那个上限而非原始窗口；预算取的是主模型与
-                            # 备用模型窗口里更小的那个（见 `_budget_model_limits`），备用模型接手时
-                            # 留空，让前端退回窗口口径。
-                            context_limit_tokens=(
-                                budget.prompt_limit_tokens if budget is not None and answered_by == model_name else None
-                            ),
-                            output_tokens=usage.output_tokens,
-                            cache_read_tokens=usage.cache_read_tokens,
-                            # 计时属于本轮而非某个模型，备用模型接手的轮次照常下发。
-                            timing=_turn_timing(timer, run_result),
-                        )
+                        yield usage_event
                     outcome = "done"
                     break
                 except asyncio.CancelledError:

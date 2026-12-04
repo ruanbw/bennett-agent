@@ -39,6 +39,11 @@ class PromptManager:
             # 关掉它 = 「改提示词 = 重启/重新部署」：两条路径都只看到进程启动时加载的那一份。
             auto_reload=False,
         )
+        #: 模板指纹缓存：`path` → `(mtime_ns, size, digest)`。
+        #: 装配缓存键每轮都问一次指纹，而 `auto_reload=False` 已经定了「内容在进程内不变」；
+        #: 不缓存就是每轮对话在事件循环上同步读一次文件并算一遍 sha256。
+        #: 用 mtime + size 做失效：模板改了（哪怕重启前的同一进程）指纹跟着变，不会拿旧值当新值。
+        self._digest_cache: dict[str, tuple[int, int, str]] = {}
 
     def render(self, template_name: str, **kwargs: Any) -> str:
         """渲染指定模板，例如 'system_prompt.jinja'；结果为空时抛 `PromptTemplateError`。
@@ -76,9 +81,18 @@ class PromptManager:
         """模板内容的短指纹（12 位十六进制），排查「同样的提示词行为变了」时先说清用的是哪一版。
 
         取源码而不是渲染结果：渲染结果里有环境名、工具清单，指纹会随配置失真。
+        按 `(mtime, size)` 缓存：`mtime` 精度粗到秒的文件系统上，同一秒内改成等长的内容是唯一
+        会漏掉的情形；本仓库的部署路径是「改模板 = 重新部署」，那之前进程已重启。
         """
-        source = (self.template_dir / template_name).read_text(encoding="utf-8")
-        return hashlib.sha256(source.encode("utf-8")).hexdigest()[:12]
+        path = self.template_dir / template_name
+        stat = path.stat()
+        cached = self._digest_cache.get(template_name)
+        if cached is not None and cached[0] == stat.st_mtime_ns and cached[1] == stat.st_size:
+            return cached[2]
+        source = path.read_text(encoding="utf-8")
+        digest = hashlib.sha256(source.encode("utf-8")).hexdigest()[:12]
+        self._digest_cache[template_name] = (stat.st_mtime_ns, stat.st_size, digest)
+        return digest
 
 
 # 单例全局管理器

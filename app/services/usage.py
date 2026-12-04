@@ -1,5 +1,7 @@
 """本轮的真实 token 用量与实测计时：从上游响应/流时序里取，不估算。
-`context_tokens` 取最后一次请求的 prompt 数（`RunUsage` 是整轮累加）；量不到就整块留空，绝不补 0。
+`context_tokens` 取最后一次请求的 prompt 数（`RunUsage` 是整轮累加），它描述的是当前上下文占用；
+真实计费口径是 `billed_prompt_tokens`——一轮里有工具调用就会发 N 次请求、每次都重发全量历史并完整计费。
+量不到就整块留空，绝不补 0。
 """
 
 import logging
@@ -24,10 +26,12 @@ logger = logging.getLogger(__name__)
 
 @dataclass(frozen=True)
 class TurnUsage:
-    """一轮生成的真实用量。三个数字都来自上游，未做任何换算。"""
+    """一轮生成的真实用量。四个数字都来自上游，未做任何换算。"""
 
     #: 本轮最后一次请求的 prompt token 数 = 当前上下文占用的长度（含缓存命中部分）
     context_tokens: int
+    #: 本轮所有请求的 prompt token 之和 = 真实计费量。只记最后一次会按步数系统性低估成本
+    billed_prompt_tokens: int
     #: 本轮所有请求的输出 token 之和（工具调用间隙生成的内容也算）
     output_tokens: int
     #: 上下文里命中上游提示缓存的部分（`context_tokens` 的子集）
@@ -49,6 +53,7 @@ def extract_turn_usage(messages: list[ModelMessage] | None) -> TurnUsage | None:
 
     return TurnUsage(
         context_tokens=context_tokens,
+        billed_prompt_tokens=sum(int(getattr(message.usage, "input_tokens", 0) or 0) for message in responses),
         output_tokens=sum(int(getattr(message.usage, "output_tokens", 0) or 0) for message in responses),
         cache_read_tokens=int(getattr(last_usage, "cache_read_tokens", 0) or 0),
     )

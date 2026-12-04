@@ -64,13 +64,13 @@ curl -s http://127.0.0.1:8000/api/metrics | head -20
 | --- | --- | --- | --- |
 | `http_requests_total` | counter | `method`、`route`、`status` | HTTP 请求数。`route` 是路由模板不是实际路径；`status` 是分类（`2xx`/`4xx`/`5xx`/`none`），`none` 是响应前就断开。未捕获异常**记 `5xx`**（早先记成 `none`，结果是「服务在 500」在错误率上看不见）。`/health*`、`/api/metrics` 与 OPTIONS 预检不计 |
 | `http_request_duration_seconds` | histogram | `method`、`route` | 请求耗时。计时覆盖到响应发送完毕，`/api/chat` 是整条 SSE 流的时长 |
-| `chat_streams_total` | counter | `outcome` | 对话流终态数。正常收尾是 `done`/`error`/`stopped`/`timeout`/`approval_required`；没进流式循环就被拒的轮次另记 `model_unavailable`/`context_overflow`/`invalid_history`，否则错误率永远算不出来 |
+| `chat_streams_total` | counter | `outcome` | 对话流终态数。正常收尾是 `done`/`error`/`stopped`/`timeout`/`approval_required`；没进流式循环就被拒的轮次另记 `model_unavailable`/`context_overflow`/`invalid_history`/`approval_unverified`，预检、历史转换或装配阶段失败也记 `error`，否则错误率永远算不出来 |
 | `context_compactions_total` | counter | `result`（`compacted`/`rejected`） | 上下文压缩次数，是「会话还能用多久」的先行指标 |
 | `tool_executions_total` | counter | `tool`、`outcome` | 工具执行。`outcome` 取 `success`/`failed`/`denied`/`interrupted`；失败率 = `failed` / (`success` + `failed`)，审批与中断不算故障 |
 | `model_fallbacks_total` | counter | `from`、`to` | 备用模型切换次数 |
 | `redis_unavailable_total` | counter | `reason` | Redis 降级次数。当前代码里只发 `rate_limit` / `search_cache` 两个值；会话热缓存失败只记 warning，不打这个指标 |
 | `chat_first_event_seconds` | histogram | `model` | 首个事件延迟。带 `model` 才能在备用模型接手时把成绩记到真正应答的模型上；混在一起算平均会把一次容灾误读成整体变慢 |
-| `chat_prompt_tokens_total` / `chat_completion_tokens_total` | counter | 无 | 用量。上游没回 `usage` 时**整块跳过而不是补 0**，所以「增长变慢」可能是采集缺失而非真的省了钱 |
+| `chat_prompt_tokens_total` / `chat_completion_tokens_total` | counter | `model` | 用量。prompt 侧是**计费口径**：一轮里有工具调用会发多次请求、每次都重发全量历史，所以按每次请求的 prompt 之和累计，不是最后一次的上下文长度。上游没回 `usage` 时**整块跳过而不是补 0**，所以「增长变慢」可能是采集缺失而非真的省了钱 |
 | `chat_stream_retries_total` | counter | `model` | 流式重试次数。每次重试都是一次额外的全量 prompt 计费 |
 | `model_upstream_errors_total` | counter | `provider`、`status_class` | 上游失败按提供商与状态类分桶；`status_class` 是有限集合，不能塞原始状态码（会打爆时间序列数） |
 | `auth_login_failures_total` | counter | `reason` | 登录失败。与按 IP 的限流桶互补：换个出口就绕过 IP 桶，账号维度才拦得住凭据填充 |
