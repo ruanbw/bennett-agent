@@ -77,7 +77,7 @@ vitest 跑的是 **node 环境的纯逻辑测试**：`environment: 'node'`，`in
 
 | job | 跑什么 | 要不要服务 |
 |---|---|---|
-| `backend` | `ruff check` → `ruff format --check` → `pytest` | 不需要任何 service（零基础设施） |
+| `backend` | `ruff check` → `ruff format --check` → `uvx pyright` → `pytest`（含覆盖率地板） | 不需要任何 service（零基础设施） |
 | `quality` | `pytest quality/tests -q` | 不要任何服务 |
 | `frontend` | lint → typecheck → test → build | 只要 Node |
 | `admin-frontend` | lint → typecheck → test → build | 只要 Node |
@@ -107,13 +107,20 @@ vitest 跑的是 **node 环境的纯逻辑测试**：`environment: 'node'`，`in
 
 后端用例用 `async def` 直接写断言；前端用例只测纯逻辑，依赖浏览器环境的部分不写。
 
+`pytest` 配置里带了 `--cov=app --cov-fail-under=70`：这不是目标值，是「别继续往下掉」的
+地板（当前实测 74%）。大量用例刻意不连库，新增模块会把比例拉低，所以门槛留了余量。
+
 ## Lint 与格式
 
 ```bash
 uv run ruff check .            # lint
 uv run ruff format --check .   # 格式
 uv run ruff format .           # 改格式
+uvx pyright                    # 类型检查（basic；CI 用同一个命令）
 ```
+
+pyright 刻意不进 dev 依赖（版本由 `uvx` 每次解析最新），所以本地与 CI 是**同一个命令**；
+想复现某次 CI 的结果时把版本钉上：`uvx pyright==<版本>`。
 
 ruff 配置在 `pyproject.toml`：`target-version = "py310"`、`line-length = 120`，规则集 `E, F, I, UP, B, SIM`，isort 的 `known-first-party = ["app"]`。E501 是开启的（没有 ignore），行长由 `ruff format` 兜底，所以 `ruff format --check` 这条检查保证「行长合规」不是靠人手维护。
 

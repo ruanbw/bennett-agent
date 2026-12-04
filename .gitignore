@@ -67,3 +67,5 @@ quality/runs/*
 docs/node_modules/
 docs/.vitepress/cache/
 docs/.vitepress/dist/
+.coverage
+.coverage.*

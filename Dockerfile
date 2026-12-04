@@ -18,9 +18,12 @@
 # 更省事的形态是让 Nginx/网关把 `/api` 与静态页面收在同一个域名下（同源），
 # 上面三条就都不需要了——那是部署侧的事，不由这个镜像承担。
 #
-# ## 为什么是多阶段构建
+# ## 为什么是单阶段，但依赖与代码仍分层
 #
-# 依赖与代码分层：改一行 Python 代码不会让依赖层失效。
+# 这里**不是**多阶段构建：运行镜像本身就是构建环境（`uv sync` 直接装进镜像里的 venv）。
+# 想再瘦一圈才需要拆 builder：`FROM python:3.10-slim AS builder` 装依赖 →
+# `COPY --from=builder /opt/venv /opt/venv`。当前保留单阶段的理由是它把「镜像里的
+# 依赖」与 `uv.lock` 一一对应，少一层复制就少一处「copy 漏了」的可能。
 #
 # ## 构建缓存怎么排
 #
@@ -62,7 +65,9 @@ COPY pyproject.toml uv.lock ./
 # `--frozen`：严格按 uv.lock 装，不重新解析。少了它，构建时可能拉到与本地不同的
 # 版本，「本地测试通过、镜像里行为不同」会变成一类查不清的问题。
 # `--no-dev`：测试/lint 依赖不进运行镜像。
-RUN uv sync --frozen --no-dev
+# 装完顺手清 wheel 缓存：`uv sync` 默认把它留在 `/root/.cache/uv`，运行镜像里没人用，
+# 而 litellm/opensandbox 这套依赖的缓存是数百 MB 量级。
+RUN uv sync --frozen --no-dev && uv cache clean
 
 # 业务代码放在依赖之后：这一层最容易变，放最后能让上面的层全部命中缓存
 # `--chown`：容器以非 root（app）运行，而 COPY 默认把文件留给 root。源文件在宿主上
