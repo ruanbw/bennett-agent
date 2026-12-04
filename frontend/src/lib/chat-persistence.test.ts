@@ -16,7 +16,10 @@ import {
 
 /**
  * 这些用例只跑纯逻辑，但 chat-persistence 顶层 import 了 db（会真的构造 Dexie），
- * 所以这里把 db mock 掉：`messages.where().equals().sortBy()` 返回下面这个数组。
+ * 所以这里把 db mock 掉：`messages.where().equals().toArray()` 返回下面这个数组。
+ *
+ * `records` 刻意保持「调用方给的顺序」，不做任何排序：真实实现是在内存里按 seq/createdAt
+ * 排的（`sortMessages`），把 mock 写成已排好就等于让排序逻辑永远不被执行。
  */
 const dbMock = vi.hoisted(() => ({
   update: vi.fn(async () => 1),
@@ -27,7 +30,12 @@ vi.mock('../db', () => ({
   db: {
     messages: {
       update: dbMock.update,
-      where: vi.fn(() => ({ equals: vi.fn(() => ({ sortBy: async () => dbMock.records })) })),
+      where: vi.fn(() => ({
+        equals: vi.fn(() => ({
+          toArray: async () => dbMock.records,
+          sortBy: async () => dbMock.records,
+        })),
+      })),
     },
     sessions: { update: vi.fn(async () => 1) },
   },
@@ -297,6 +305,75 @@ describe('partOrder 落库与读回', () => {
 
     // 顺序表里正文夹在两个调用之间，但正文只有一个块、无法拆开去夹（见 buildParts 注释）
     expect(parts.map((part) => part.type)).toEqual(['tool-call', 'tool-call', 'text'])
+  })
+})
+
+/**
+ * 跨设备的消息次序。
+ *
+ * `createdAt` 是各台设备自己的时钟，两台设备差几秒同一份历史就会排出不同顺序；
+ * 服务端赋的 `seq` 才是唯一依据（docs/features/sync.md）。这一组用例盯住读取路径
+ * 真的按 seq 排——不按它排时，界面与回放给模型的上下文都会随设备时钟漂。
+ */
+describe('loadSessionMessages 按服务端 seq 排序', () => {
+  it('createdAt 与 seq 顺序相反时，按 seq 排', async () => {
+    // 典型时钟偏差现场：seq 小的那条 createdAt 反而更大
+    dbMock.records = [
+      record({ id: 'm2', role: 'assistant', content: '第二句', seq: 2, createdAt: 900 }),
+      record({ id: 'm1', role: 'user', content: '第一句', seq: 1, createdAt: 5_000 }),
+    ]
+
+    const loaded = await loadSessionMessages('s1')
+
+    expect(loaded.map((message) => message.id)).toEqual(['m1', 'm2'])
+  })
+
+  it('有 seq 的排在没 seq 的前面（没有 seq = 本机还没推上去的新消息）', async () => {
+    // 本地乐观写入的那条 createdAt 最大（本机时钟最快），但它还没被服务端定序
+    dbMock.records = [
+      record({ id: 'local', role: 'user', content: '刚写下的一条', createdAt: 9_000 }),
+      record({ id: 'm1', role: 'assistant', content: '服务端历史', seq: 1, createdAt: 100 }),
+    ]
+
+    const loaded = await loadSessionMessages('s1')
+
+    expect(loaded.map((message) => message.id)).toEqual(['m1', 'local'])
+  })
+
+  it('都没有 seq 时按 createdAt，再按 id 兜底（同毫秒也不随机）', async () => {
+    dbMock.records = [
+      record({ id: 'b', role: 'assistant', createdAt: 100 }),
+      record({ id: 'a', role: 'user', createdAt: 100 }),
+      record({ id: 'c', role: 'assistant', createdAt: 50 }),
+    ]
+
+    const loaded = await loadSessionMessages('s1')
+
+    expect(loaded.map((message) => message.id)).toEqual(['c', 'a', 'b'])
+  })
+
+  it('seq 相同（坏数据）时退回 createdAt / id，顺序仍然确定', async () => {
+    dbMock.records = [
+      record({ id: 'y', role: 'assistant', seq: 3, createdAt: 200 }),
+      record({ id: 'x', role: 'user', seq: 3, createdAt: 100 }),
+    ]
+
+    const loaded = await loadSessionMessages('s1')
+
+    expect(loaded.map((message) => message.id)).toEqual(['x', 'y'])
+  })
+
+  it('回放上下文也吃同一份次序（模型看到的顺序与界面一致）', async () => {
+    // createdAt 与 seq 完全相反：按时间去串就成了「追问 → 提问 → 回答」这种非法历史
+    dbMock.records = [
+      record({ id: 'u2', role: 'user', content: '追问', seq: 3, createdAt: 20 }),
+      record({ id: 'u1', role: 'user', content: '提问', seq: 1, createdAt: 9_000 }),
+      record({ id: 'a1', role: 'assistant', content: '回答', seq: 2, createdAt: 10 }),
+    ]
+
+    const { messages } = await loadContextMessages('s1', { excludeId: 'none', limit: 10 })
+
+    expect(messages.map((message) => message.content)).toEqual(['提问', '回答', '追问'])
   })
 })
 

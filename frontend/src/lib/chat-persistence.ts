@@ -105,8 +105,51 @@ export async function clearMessageApproval(messageId: string): Promise<void> {
   requestPush();
 }
 
+/**
+ * 会话内消息的**权威次序**比较。
+ *
+ * 规则按优先级：
+ *   1. 两条都有 `seq` → 按 `seq` 升序（服务端单点发号、插入后不变）；
+ *      两个 `seq` 相同只可能来自坏数据，退回 `createdAt` / `id` 让顺序仍旧确定；
+ *   2. 只有一条有 `seq` → 有 `seq` 的排前面。没有 `seq` 的一定是本地乐观写入、
+ *      还没推上去（或者老记录），它必然比任何已被服务端定序的消息「更新」；
+ *   3. 两条都没有 `seq` → 按 `createdAt`，再按 `id` 兜底（同一毫秒落库的两条不能
+ *      随引擎实现细节换位置）。
+ *
+ * 为什么不能只按 `createdAt`：那是**各台设备自己的时钟**。两台设备差几秒，同一份
+ * 服务端历史就会在两端排出不同顺序——用户看到两台设备「同一条会话的内容不一样」，
+ * 而更严重的是回放给模型的上下文顺序也跟着变（见 `loadContextMessages`）。
+ */
+export function compareMessages(a: MessageRecord, b: MessageRecord): number {
+  const aSeq = typeof a.seq === 'number' && Number.isFinite(a.seq) ? a.seq : null;
+  const bSeq = typeof b.seq === 'number' && Number.isFinite(b.seq) ? b.seq : null;
+
+  if (aSeq !== null && bSeq !== null && aSeq !== bSeq) return aSeq - bSeq;
+  if (aSeq !== null && bSeq === null) return -1;
+  if (aSeq === null && bSeq !== null) return 1;
+
+  return a.createdAt - b.createdAt || a.id.localeCompare(b.id);
+}
+
+/** 按 `compareMessages` 排序（纯函数，不改入参）。 */
+export function sortMessages(messages: readonly MessageRecord[]): MessageRecord[] {
+  return [...messages].sort(compareMessages);
+}
+
+/**
+ * 读一个会话的全部消息，按权威次序返回。
+ *
+ * 用 `toArray()` + 内存排序而不是 `sortBy('createdAt')`：Dexie 的 `sortBy` 只能按
+ * **单个索引字段**排，而次序规则要按 `seq` 优先、`createdAt` 兜底。只新增普通字段
+ * `seq` 不建索引（`db/index.ts` 的 v4 已经记过这条教训：只有索引变化才需要升版本），
+ * 所以这里也不升级 schema。
+ *
+ * 数据量本就是「一个会话的消息」，全量取出后排序的开销可以忽略；索引排序省下的那点
+ * 时间换不来跨设备顺序的一致性。
+ */
 export async function loadSessionMessages(sessionId: string): Promise<MessageRecord[]> {
-  return db.messages.where('sessionId').equals(sessionId).sortBy('createdAt');
+  const records = await db.messages.where('sessionId').equals(sessionId).toArray();
+  return sortMessages(records);
 }
 
 export async function countSessionMessages(sessionId: string): Promise<number> {

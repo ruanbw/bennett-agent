@@ -25,6 +25,11 @@ import type { MessageRecord, SessionRecord, SyncMetaRecord } from '../types';
  *
  * v4/v5 是无操作版本，但删掉它们会改变已安装客户端的升级路径，所以留着并在此说明。
  * 教训是：**只有索引变化才需要新版本**，新增普通字段不需要。
+ *
+ * `MessageRecord.seq`（服务端赋的会话内顺序）正是这类字段：它只被读取路径用来**在内存里
+ * 排序**（`chat-persistence.sortMessages`），没有 `where('seq')` 之类的查询，所以**不加
+ * 索引、不升版本**。给它建索引反而有害：索引只加速「按 seq 过滤/范围查询」，而这里的
+ * 用法是「按会话取出全部消息再排」，多一个索引只是多一份写入放大。
  */
 export class ChatDatabase extends Dexie {
   // 显式声明表类型：否则 `db.messages.update(id, changes)` 的 changes 是 any，

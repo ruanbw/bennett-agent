@@ -157,6 +157,20 @@ describe('toMessagePushRow', () => {
     expect(toMessagePushRow(message())).not.toHaveProperty('payload.approval');
     expect(toMessagePushRow(message({ approval: null })).payload).toHaveProperty('approval', null);
   });
+
+  /**
+   * `seq` 归服务端所有：客户端只读它来排序，绝不能回传。
+   *
+   * 回传等于让客户端改写会话内的权威顺序——服务端的 `(conversation_id, seq)` 唯一约束
+   * 要么拒绝整批（该设备从此推不上去），要么需要动发号逻辑。两种情况都比顺序错乱更难查，
+   * 所以这里把「上行没有 seq」钉在用例里：记录上带着从服务端拉回来的 seq 也不行。
+   */
+  it('不带 seq：它由服务端发号，客户端不能回传', () => {
+    const row = toMessagePushRow(message({ seq: 7 }));
+
+    expect(row).not.toHaveProperty('seq');
+    expect(row.payload).not.toHaveProperty('seq');
+  });
 });
 
 describe('fromMessageRow', () => {
@@ -183,6 +197,18 @@ describe('fromMessageRow', () => {
   it('本地已有的其他字段被保留', () => {
     const local = message({ incomplete: true });
     expect(fromMessageRow(messageRow(), local).incomplete).toBe(true);
+  });
+
+  /**
+   * `seq` 必须落进记录：读取路径的排序完全依赖它。
+   *
+   * 丢了它的症状极隐蔽——本机看着一切正常，只有两台设备时钟有偏差时同一份历史才会排出
+   * 不同顺序（顺序还决定了回放给模型的上下文）。
+   */
+  it('保留服务端赋的 seq（会话内顺序的唯一依据）', () => {
+    expect(fromMessageRow(messageRow({ seq: 12 })).seq).toBe(12);
+    // 同一行再拉一次（本地已有记录）也要跟着服务端的号走，不能被本地的旧值挡住
+    expect(fromMessageRow(messageRow({ seq: 12 }), message({ seq: 11 })).seq).toBe(12);
   });
 });
 

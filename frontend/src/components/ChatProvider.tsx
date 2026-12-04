@@ -286,9 +286,12 @@ export function ChatProvider({
 
   const loadMessages = useCallback(async () => {
     const records = await loadSessionMessages(currentSessionId);
-    const last = records[records.length - 1];
-    if (last) {
-      messageSeqRef.current = Math.max(messageSeqRef.current, last.createdAt);
+    // 取全表的 createdAt 最大值，而不是「排在最后那条」的：读取已按服务端 seq 排序，
+    // 末条不一定是最晚创建的（两台设备时钟偏差时 seq 小的那条 createdAt 反而更大）。
+    // 这里要的只是「本机新消息的时间戳必须大于库里任何一条」这个不变量——本地乐观
+    // 写入的消息没有 seq、只按 createdAt 排，时间戳倒挂就会插到历史中间。
+    for (const item of records) {
+      if (item.createdAt > messageSeqRef.current) messageSeqRef.current = item.createdAt;
     }
     return records.map(toRuntimeMessage);
   }, [currentSessionId]);

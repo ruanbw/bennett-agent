@@ -85,6 +85,17 @@ const MESSAGE_PAYLOAD_KEYS = [
   'model',
   'stopped',
   'incomplete',
+  /*
+   * 这里**刻意没有** `seq`。
+   *
+   * `seq` 由服务端在插入时发号（`conversation.seq_counter`，与插入同事务），是会话内
+   * 顺序的唯一权威答案；客户端能做的只有「读回来按它排」。把它当成普通 payload 字段
+   * 推上去，就等于给客户端开了一条改写顺序的路：两台设备各自 push 一个不同的 seq，
+   * 服务端的 `(conversation_id, seq)` 唯一约束要么拒绝整批、要么需要改写发号逻辑，
+   * 两种情况都比「顺序错乱」更难查。
+   *
+   * 它也不在 `MessagePushRow` 顶层的理由相同——顶层的 `version` / `seq` 都归服务端。
+   */
 ] as const;
 
 export function toConversationPushRow(session: SessionRecord): ConversationPushRow {
@@ -101,6 +112,13 @@ export function toConversationPushRow(session: SessionRecord): ConversationPushR
   };
 }
 
+/**
+ * 本地消息 → push 上行。
+ *
+ * **不带 `seq`**：记录上可能已经有一个从服务端拉回来的 `seq`，但它是服务端发号的结果，
+ * 不是客户端可以声明的字段。多带它会让服务端要么拒绝这一批、要么把已有的序号改掉
+ * （消息在列表里跳位），所以这里既没有顶层 `seq` 也没有 payload 里的 `seq`。
+ */
 export function toMessagePushRow(record: MessageRecord): MessagePushRow {
   const payload: Record<string, unknown> = {};
   for (const key of MESSAGE_PAYLOAD_KEYS) {
@@ -398,6 +416,14 @@ export function fromMessageRow(row: MessageRow, local?: MessageRecord): MessageR
     // 但绝不允许缺席——缺了就是坏数据，补空串比留 undefined 更安全。
     content: typeof payload.content === 'string' ? payload.content : '',
     createdAt: row.created_at,
+    /*
+     * 服务端发的会话内顺序号必须落库。
+     *
+     * 不落它，读取路径就只剩 `createdAt` 可排——而 `createdAt` 是各台设备自己的时钟，
+     * 两台设备差几秒，同一份历史在两端的顺序就不同（回放给模型的上下文也随之不同）。
+     * `seq` 是服务端单点发号、插入后不再变，是这条消息「排第几」的唯一权威答案。
+     */
+    seq: row.seq,
     syncState: 'synced',
     clientRev: row.client_rev,
     serverVersion: row.version,

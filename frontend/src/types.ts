@@ -610,6 +610,18 @@ export interface MessageRecord {
    */
   partOrder?: PartKind[];
   createdAt: number;
+  /**
+   * 服务端赋的**会话内顺序号**（`message.seq`）：同一次插入时发号、之后不再变。
+   *
+   * 消息次序必须按它而不是 `createdAt`：`createdAt` 是**各台设备自己的时钟**，两台
+   * 设备差几秒，同一份服务端历史在两端就会排出不同顺序（而顺序决定了回放给模型的
+   * 上下文，见 `loadContextMessages`）。只有 seq 是单点发号的权威依据。
+   *
+   * 可空的两个来源：本地乐观写入的消息还没推上去、老记录在同步前就已经存在。缺席的
+   * 一律排在有 seq 的之后（见 `chat-persistence.sortMessages`），因为它们必然是「还没
+   * 被服务端定序」的新消息。
+   */
+  seq?: number;
   /** 同步状态；缺席 = 「老记录，已视为同步」。 */
   syncState?: SyncState;
   /**

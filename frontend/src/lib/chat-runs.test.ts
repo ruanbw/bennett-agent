@@ -18,7 +18,7 @@ const mocks = vi.hoisted(() => ({
   update: vi.fn(async (_id: string, _changes: Record<string, unknown>) => 1),
   sessionUpdate: vi.fn(async (_id: string, _changes: Record<string, unknown>) => 1),
   streamChat: vi.fn(),
-  /** loadSessionMessages 读回的记录（真实实现按 createdAt 升序）。 */
+  /** loadSessionMessages 读回的记录（真实实现按 seq 优先、createdAt 兜底排序）。 */
   records: [] as MessageRecord[],
 }))
 
@@ -26,7 +26,14 @@ vi.mock('../db', () => ({
   db: {
     messages: {
       update: mocks.update,
-      where: vi.fn(() => ({ equals: vi.fn(() => ({ sortBy: async () => mocks.records })) })),
+      // `toArray` 是 loadSessionMessages 的真实调用（内存排序前先全量取出）；
+      // `sortBy` 留着是因为同文件里还有按索引导出的老用例写法。
+      where: vi.fn(() => ({
+        equals: vi.fn(() => ({
+          toArray: async () => mocks.records,
+          sortBy: async () => mocks.records,
+        })),
+      })),
     },
     sessions: { update: mocks.sessionUpdate },
   },
