@@ -208,6 +208,9 @@ class _ConversationMeta:
     model: str | None
     reasoning_effort: str | None
     is_pinned: bool
+    #: 会话内已发过号的消息条数（`_next_seq` 每次插入 +1）。不读它就只能对每次 push
+    #: 做一次 `COUNT(*) GROUP BY conversation_id`——而客户端**每条消息**都 push。
+    seq_counter: int
 
 
 @dataclass(frozen=True)
@@ -237,9 +240,10 @@ async def _existing_conversations(session: AsyncSession, ids: Sequence[str]) -> 
                 Conversation.model,
                 Conversation.reasoning_effort,
                 Conversation.is_pinned,
+                Conversation.seq_counter,
             ).where(Conversation.id.in_(chunk))
         )
-        for row_id, owner, deleted, client_rev, title, model, effort, pinned in rows.all():
+        for row_id, owner, deleted, client_rev, title, model, effort, pinned, seq_counter in rows.all():
             found[row_id] = _ConversationMeta(
                 user_id=owner,
                 deleted=deleted,
@@ -248,6 +252,7 @@ async def _existing_conversations(session: AsyncSession, ids: Sequence[str]) -> 
                 model=model,
                 reasoning_effort=effort,
                 is_pinned=pinned,
+                seq_counter=seq_counter,
             )
     return found
 
@@ -490,14 +495,15 @@ async def _push_once(user_id: uuid.UUID, request: PushRequest) -> PushResult:
 
         # --- 消息 -------------------------------------------------
         existing_messages = await _existing_messages(session, [row.id for row in message_rows])
-        message_counts: dict[str, int] = {}
-        if writable:
-            counts = await session.execute(
-                select(Message.conversation_id, func.count())
-                .where(Message.conversation_id.in_(sorted(writable)))
-                .group_by(Message.conversation_id)
-            )
-            message_counts = {conversation_id: int(count) for conversation_id, count in counts.all()}
+        # 配额基数直接用会话的发号计数：`seq_counter` 就是「这个会话发过多少条消息」，
+        # 而消息只在会话被删时随会话一起清掉。原先这里对每个会话做一次
+        # `COUNT(*) GROUP BY conversation_id`，而客户端**每条消息**都 push：5000 条会话
+        # 的单会话就是 5000 个索引项，多会话批次线性累加。
+        message_counts: dict[str, int] = {
+            conversation_id: existing_conversations[conversation_id].seq_counter
+            for conversation_id in writable
+            if conversation_id in existing_conversations
+        }
 
         # 修订号相同的行才需要读 payload 比对；纯重放批次里这一步是 O(1) 次往返。
         equal_rev_ids = [
