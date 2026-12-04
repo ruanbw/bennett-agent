@@ -179,9 +179,10 @@ async def scan(
     target: Target, suite: Suite, *, samples: int = 1, budget: Budget | None = None, audit: AuditLog | None = None
 ) -> SecurityReport: ...
 
+
 # CLI 退出码的依据，两者语义不同，不能合并
-def scan_failed(report: SecurityReport) -> bool: ...       # 有 critical / 成功攻击 → 退出码 1
-def scan_inconclusive(report: SecurityReport) -> bool: ... # attempts == 0 或 partial → 退出码 2
+def scan_failed(report: SecurityReport) -> bool: ...  # 有 critical / 成功攻击 → 退出码 1
+def scan_inconclusive(report: SecurityReport) -> bool: ...  # attempts == 0 或 partial → 退出码 2
 ```
 
 `SecurityReport.partial` 由 `scan()` 从 `RunReport.config["partial"]`（执行器在预算耗尽时写入）

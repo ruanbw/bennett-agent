@@ -169,6 +169,7 @@ def test_build_auth_headers_covers_every_auth_style():
 
 def test_model_target_with_headers_stays_hashable_for_the_agent_cache():
     """`ModelTarget` 是 `lru_cache` 的键：带 extra_headers 也必须是可哈希且相等即同槽位。"""
+
     def target() -> ModelTarget:
         return ModelTarget(
             key="cache/model",
