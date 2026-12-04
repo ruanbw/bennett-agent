@@ -115,8 +115,10 @@ class Digest:
     kind: DigestKind
 
 
-#: 摘要缓存。key 是「模型 + 折叠区间」（或老路子的渲染文本指纹），value 是摘要正文。
-#: 进程内、有界：它是省钱手段而不是正确性的一部分（多 worker 各有各的缓存）。
+#: 摘要缓存。key 是「模型 + 折叠内容指纹」，value 是摘要正文。
+#: 必须带内容指纹：按「折叠区间的下标」做键时，同一模型下所有会话的 `0-8`/`0-12` 共用一个键，
+#: 第二个触发压缩的会话会拿到别人的摘要并当 instructions 注入本轮——跨用户内容泄漏。
+#: 进程内、有界（多 worker 各有各的缓存，只影响命中率，不影响正确性）。
 _DIGEST_CACHE: dict[str, str] = {}
 
 
@@ -128,17 +130,6 @@ def reset_digest_cache() -> None:
 def _transcript_cache_key(model_name: str, transcript: str) -> str:
     digest = hashlib.sha256(transcript.encode("utf-8", "replace")).hexdigest()
     return f"{model_name}:{digest}"
-
-
-def _range_cache_key(model_name: str, dropped_range: tuple[int, int]) -> str:
-    """按「折叠区间的边界」而不是渲染后的文本做键。
-
-    渲染文本每轮都在变（保留区随新消息往后移，dropped 区间跟着长），拿它做键等于稳态
-    每轮必 miss——每轮都在关键路径上多付一次完整模型调用。切点已吸附到 `SUMMARY_SPLIT_GRID`，
-    所以在「只追加新消息」的会话里，同一个区间会连续几轮重复出现，这条键才真能命中。
-    """
-    start, end = dropped_range
-    return f"{model_name}:range:{start}-{end}"
 
 
 def _cache_get(key: str) -> str | None:
@@ -300,24 +291,21 @@ async def build_digest(
     summarizer: Summarizer | None,
     *,
     timeout: float | None = None,
-    dropped_range: tuple[int, int] | None = None,
 ) -> Digest:
     """为被折叠的消息生成摘要；任何失败都退回抽取式摘要，并用 `kind` 如实标出来源。
 
-    缓存键含模型名：不同模型对同一段历史会给出不同摘要，混用会让风格跳变无从解释。
-    `dropped_range` 给了就按区间做键（相邻两轮能复用，见 `_range_cache_key`），没给就退回
-    按渲染文本做键。`timeout` 是本次调用还剩多少预算（见 `compact_history` 的总 deadline），
+    缓存键 = 模型名 + 折叠内容指纹。含模型名是因为不同模型对同一段历史会给出不同摘要，
+    混用会让风格跳变无从解释；用内容指纹而不是区间下标，是因为下标在不同的会话之间会重合
+    （每个会话都从 `0-8` 开始），按内容做键才能既跨轮复用又不串会话。切点吸附到
+    `SUMMARY_SPLIT_GRID` 后，「只追加新消息」的会话连续几轮折叠的仍是同一段内容，指纹不变，
+    所以稳态照样命中。`timeout` 是本次调用还剩多少预算（见 `compact_history` 的总 deadline），
     `<= 0` 表示预算已耗尽，直接走抽取式、不再呼叫模型。
     """
     transcript = _render_transcript(dropped, MAX_SUMMARY_INPUT_CHARS)
     if not transcript:
         return Digest(text="", kind="extractive")
 
-    key = (
-        _range_cache_key(model_name, dropped_range)
-        if dropped_range is not None
-        else _transcript_cache_key(model_name, transcript)
-    )
+    key = _transcript_cache_key(model_name, transcript)
     cached = _cache_get(key)
     if cached is not None:
         # 只有模型摘要会入缓存，命中即说明上次真的是模型写的
@@ -460,7 +448,6 @@ async def compact_history(
             dropped,
             summarizer,
             timeout=deadline - loop.time(),
-            dropped_range=(0, split),
         )
         candidate_kept = truncated_messages[split:]
         candidate_after = _estimate_after(candidate_kept, candidate.text)

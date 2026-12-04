@@ -433,11 +433,12 @@ async def test_summary_is_cached_across_calls():
     assert calls == 1
 
 
-async def test_digest_cache_is_keyed_by_the_dropped_range():
-    """缓存按「折叠区间的边界 + 模型名」做键，而不是渲染后的文本。
+async def test_digest_cache_is_keyed_by_folded_content_not_by_position():
+    """缓存按「折叠内容的指纹 + 模型名」做键，不按区间下标。
 
-    渲染文本每轮都在变（保留区随新消息往后移），拿它做键等于稳态每轮必 miss——
-    每轮都在关键路径上多付一次完整模型调用。
+    下标在每个会话里都从 0 开始：按 `0-8` 做键会让第二个触发压缩的会话（哪怕是另一个
+    账号）直接命中别人的摘要，把别人的历史当 instructions 注入本轮。内容指纹天然按会话
+    隔离，同时保留「只追加新消息时连续几轮折叠同一段内容」的命中。
     """
     calls = 0
 
@@ -447,13 +448,18 @@ async def test_digest_cache_is_keyed_by_the_dropped_range():
         return "- 早期讨论的约束"
 
     dropped = [msg("user", padded(3_000, "q")), msg("assistant", padded(3_000, "r"))]
+    other_conversation = [msg("user", padded(3_000, "x")), msg("assistant", padded(3_000, "y"))]
 
-    first = await build_digest("test/model", dropped, counting, dropped_range=(0, 8))
-    second = await build_digest("test/model", dropped, counting, dropped_range=(0, 8))
+    first = await build_digest("test/model", dropped, counting)
+    second = await build_digest("test/model", dropped, counting)
 
     assert calls == 1
     assert first == second
     assert first.kind == "model"
+
+    # 同一模型、同样「折叠了最早两条」的另一个会话：内容不同就不能复用
+    await build_digest("test/model", other_conversation, counting)
+    assert calls == 2, "不同会话的折叠内容必须是两个缓存条目，否则会把别人的历史当自己的注入"
 
 
 def test_split_snaps_to_a_fixed_grid_so_consecutive_turns_reuse_the_same_range():
