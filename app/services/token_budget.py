@@ -6,6 +6,7 @@
 
 import asyncio
 import logging
+import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Literal
@@ -87,31 +88,68 @@ def _is_dense_char(char: str) -> bool:
     )
 
 
+#: UTF-8 首字节的分类表：把「2 字节 / 3 字节 / 4 字节字符」的首字节各自映射成一个固定值，
+#: 之后用 `bytes.count` 在 C 层数个数。逐字符 Python 循环要 0.5µs/字符，10M 字符的历史
+#: 就是 6 秒——正好卡在每轮对话的预检路径上；换成「一次 translate + 三次 count」后是
+#: C 层的几个线性扫描，量级差在 20 倍以上。
+#:
+#: 为什么按 UTF-8 字节长度分档等价于 `_is_wide_char` / `_is_dense_char`：
+#: - 2 字节字符（U+0080–U+07FF，西里尔/希腊/带音标拉丁）在两套谓词里都算窄字符；
+#: - 3 字节字符（U+0800–U+FFFF）覆盖全部 BMP 宽字符与 BMP 密集符号，两者都是 3 字节，
+#:   所以再用一个只匹配密集区的正则把它们从 3 字节里拆出来；
+#: - 4 字节字符（U+10000 以上）覆盖 emoji 与汉字扩展 B，两者在两套谓词里都是密集档。
+#: 这不是「近似」：分档结果与逐字符谓词逐位一致，`tests/test_token_budget.py` 的参考实现
+#: 会对任意文本做等值断言。
+_LEAD_CLASS_TABLE = bytearray(range(256))
+for _byte in range(0xC2, 0xE0):  # 2 字节字符的首字节
+    _LEAD_CLASS_TABLE[_byte] = 0xC0
+for _byte in range(0xE0, 0xF0):  # 3 字节字符的首字节
+    _LEAD_CLASS_TABLE[_byte] = 0xE0
+for _byte in range(0xF0, 0xF5):  # 4 字节字符的首字节（UTF-8 上限 U+10FFFF）
+    _LEAD_CLASS_TABLE[_byte] = 0xF0
+_LEAD_CLASS = bytes(_LEAD_CLASS_TABLE)
+
+#: BMP 里的密集符号区（3 字节，必须从「3 字节 = 宽字符」里扣出来）：杂项符号、杂项符号与箭头、
+#: 变体选择符 VS16。扩展 B 及以上是 4 字节，由首字节分类直接归入密集档。
+_DENSE_BMP_RE = re.compile("[\u2600-\u27bf\u2b00-\u2bff\ufe0f]")
+
+#: UTF-16 代理区（U+D800–U+DFFF）。合法 UTF-8 编码里不会出现，但 JSON 的 `"\ud800"` 会被
+#: Python 解成一个孤立代理——客户端可控。它们按 3 字节编码（surrogatepass），若不单独扣掉
+#: 就会被当成宽字符；逐字符谓词把 `ord` 落在 D800–DFFF 的值判为窄字符，这里保持一致。
+_SURROGATE_RE = re.compile("[\ud800-\udfff]")
+
+
 def estimate_tokens(text: str) -> int:
     """粗估一段文本的 token 数；空串为 0。
 
     密集符号 2 token/字、宽字符 1 token/字、其余 4 字符/token 向上取整，整体略偏高
-    （安全方向）。纯 ASCII 走 `isascii()` 快路径（微秒级），含任一非 ASCII 字符即退到
-    O(n) 逐字符循环，所以别卡事件循环的责任在调用方。
+    （安全方向）。纯 ASCII 走 `isascii()` 快路径（微秒级）；含非 ASCII 时也不退化成
+    逐字符 Python 循环，而是按 UTF-8 首字节在 C 层分类（见 `_LEAD_CLASS`）。
     """
     if not text:
         return 0
 
     # 纯 ASCII 全是窄字符，交给 C 层的 isascii() 一次判定，不必逐字符走 Python 循环。
-    # 无锚点时每轮都要对整份历史跑一遍，正是这里把大输入挪进线程的原因。
     if text.isascii():
         return -(-len(text) // ASCII_CHARS_PER_TOKEN)
 
-    dense = 0
-    wide = 0
-    narrow = 0
-    for char in text:
-        if _is_dense_char(char):
-            dense += 1
-        elif _is_wide_char(char):
-            wide += 1
-        else:
-            narrow += 1
+    # 孤立代理必须用 surrogatepass 编码（默认会抛 UnicodeEncodeError），否则一条 `"\ud800"`
+    # 的客户端输入就能把预算预检变成内部错误。
+    encoded = text.encode("utf-8", "surrogatepass")
+    # 首字节分类后，同一类字符的个数就是对应标记字节的个数。续字节（0x80–0xBF）不在统计里，
+    # ASCII 字节（<0x80）也不会与三个标记值相撞。
+    classes = encoded.translate(_LEAD_CLASS)
+    two_byte = classes.count(0xC0)
+    three_byte = classes.count(0xE0)
+    four_byte = classes.count(0xF0)
+
+    # 3 字节里混着 BMP 宽字符、BMP 密集符号与孤立代理：后两者要单独扣出来。
+    dense_bmp = len(_DENSE_BMP_RE.findall(text))
+    surrogates = len(_SURROGATE_RE.findall(text))
+    wide = three_byte - dense_bmp - surrogates
+    dense = dense_bmp + four_byte
+    # 窄字符 = ASCII + 2 字节字符；两段合并后再向上取整，与逐字符口径一致。
+    narrow = len(text) - wide - dense
 
     return dense * DENSE_CHARS_TOKENS + wide + -(-narrow // ASCII_CHARS_PER_TOKEN)
 

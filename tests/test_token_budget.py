@@ -6,6 +6,7 @@
 量级与方向才是。
 """
 
+import random
 from dataclasses import FrozenInstanceError
 
 import pytest
@@ -975,3 +976,44 @@ async def test_a_realistic_anchor_on_a_long_prefix_is_trusted(monkeypatch):
 
     assert budget is not None and budget.basis == "anchor"
     assert budget.used_tokens == realistic + estimate_messages_tokens(messages[anchor_index:])
+
+
+def test_estimate_tokens_matches_per_char_reference_on_random_unicode():
+    """字节分类必须与逐字符谓词逐位一致（含代理对、组合符、扩展 B）。
+
+    估算走的是 UTF-8 首字节分类（C 层），参考实现走逐字符谓词。两者一旦分叉，
+    预算就会在「某种文字」上系统性偏大或偏小，而这种输入不会出现在常规用例里。
+    """
+    rng = random.Random(20261205)
+    ranges = (
+        (0x20, 0x7E),  # ASCII
+        (0x80, 0x24F),  # Latin-1 / 扩展拉丁
+        (0x300, 0x36F),  # 组合附加符号
+        (0x400, 0x4FF),  # 西里尔
+        (0x3040, 0x30FF),  # 假名
+        (0x4E00, 0x9FFF),  # 汉字
+        (0xAC00, 0xD7AF),  # 谚文
+        (0xD800, 0xDFFF),  # 孤立代理（JSON 可构造）
+        (0x2600, 0x27BF),  # BMP 密集符号
+        (0x2B00, 0x2BFF),
+        (0xFE0F, 0xFE0F),  # VS16
+        (0x1F300, 0x1FAFF),  # emoji
+        (0x20000, 0x2A6DF),  # 汉字扩展 B
+    )
+    for _ in range(400):
+        chars = []
+        for _ in range(rng.randint(1, 200)):
+            low, high = rng.choice(ranges)
+            chars.append(chr(rng.randint(low, high)))
+        text = "".join(chars)
+        assert estimate_tokens(text) == _reference_estimate_tokens(text), repr(text[:20])
+
+
+def test_lone_surrogate_does_not_break_estimation():
+    """`{"content": "\\ud800"}` 是合法 JSON，Python 会解出孤立代理。
+
+    旧实现逐字符走 `ord` 不受影响；新实现必须用 surrogatepass 编码并把它按窄字符计，
+    否则一条客户端输入就能让预算预检抛 UnicodeEncodeError、变成内部错误。
+    """
+    text = "a\ud800b"
+    assert estimate_tokens(text) == _reference_estimate_tokens(text)
