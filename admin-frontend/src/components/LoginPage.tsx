@@ -16,6 +16,42 @@ import { Button } from './ui/button';
 import { Input } from './ui/input';
 import { ThemeSwitcher } from './ThemeSwitcher';
 
+/**
+ * 登录后回跳的落点：`state.from` 不可信时一律回首页。
+ *
+ * 之所以是 `/` 而不是 `HOME_PATH`：`/` 是路由表里已有的入口（`App.tsx` 会把它带到默认页），
+ * 这里只负责「不跳到站外」，不负责挑页面。
+ */
+const REDIRECT_FALLBACK_PATH = '/';
+
+/**
+ * 回跳目标的白名单校验：只接受**同源**的绝对路径。
+ *
+ * 只判 `startsWith('/')` 是不够的：`//evil.com` 是协议相对 URL，浏览器会把它当成
+ * `https://evil.com`；`/\evil.com` 在多数浏览器里同样被规整成 `//evil.com`。
+ * `state.from` 由 `App.tsx` 从 `location.pathname + location.search` 写入，但登录页
+ * 的地址本身可以被外部链接构造（`/login` 带任意 history state 不现实，可攻击面在于
+ * 「任何把用户送进登录页的入口」都能顺手塞一个 state），把不可信字符串直接交给
+ * `navigate()` 就是一次开放重定向：刚输完密码的管理员会被送到攻击者的钓鱼页，
+ * 而地址栏在跳转前一刻还是本站域名。
+ *
+ * 控制字符一并拒绝：URL 解析器会把 TAB/LF/CR 从地址里剔掉，`/\t/evil.com` 同样
+ * 会变成 `//evil.com`。
+ */
+export function safeRedirectPath(from: unknown): string {
+  if (typeof from !== 'string') return REDIRECT_FALLBACK_PATH;
+  if (!from.startsWith('/')) return REDIRECT_FALLBACK_PATH;
+  // `//host` 与 `/\host`（浏览器把反斜杠当路径分隔符）都会跳出本站
+  if (from.startsWith('//') || from.startsWith('/\\')) return REDIRECT_FALLBACK_PATH;
+  // 控制字符（含 TAB/LF/CR）会被 URL 解析器剔掉，`/\t/evil.com` 同样变成 `//evil.com`。
+  // 不用正则写这条规则：`no-control-regex` 会告警，而逐码点判断一眼就能看出意图。
+  for (const char of from) {
+    const code = char.codePointAt(0) ?? 0;
+    if (code < 0x20 || code === 0x7f) return REDIRECT_FALLBACK_PATH;
+  }
+  return from;
+}
+
 export interface LoginPageProps {
   onLogin: (email: string, password: string) => Promise<boolean>;
   /** 登录态已建立：负责跳离登录页（回跳原路径或默认页）。 */
@@ -49,10 +85,10 @@ export function LoginPage({
   const navigate = useNavigate();
   const location = useLocation();
 
-  // 被守卫拦下时的原路径（深链直达的场景），登录成功后回跳
+  // 被守卫拦下时的原路径（深链直达的场景），登录成功后回跳。
+  // 校验交给 `safeRedirectPath`：`startsWith('/')` 会放行 `//evil.com` 这类站外地址。
   const state = location.state as { from?: unknown } | null;
-  const from =
-    typeof state?.from === 'string' && state.from.startsWith('/') ? state.from : '/';
+  const from = safeRedirectPath(state?.from);
 
   // 「已登录却还在 /login」只有两种来源：登录刚成功（回跳原路径）、
   // 已登录用户手动访问 /login（回默认页）。跳转只由这里发起，别处不得抢。
