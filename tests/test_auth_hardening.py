@@ -30,6 +30,7 @@ from fastapi_users_db_sqlalchemy.access_token import SQLAlchemyAccessTokenDataba
 
 from app.api.rate_limit import RedisSlidingWindowLimiter
 from app.config import settings
+from app.db import session_cache
 from app.db.models import user as user_module
 from app.db.models.user import AccessToken, HashedAccessTokenDatabase, hash_access_token
 from app.schemas.user import UserCreate
@@ -376,12 +377,17 @@ def _token_db(monkeypatch):
     async def _cache_set(_key, _row) -> None:  # noqa: ANN001
         return None
 
+    async def _not_revoked(_key: str) -> bool:  # noqa: ANN202
+        """撤销标记走 Redis：这几条用例关心的是「按哪个值查库」，所以钉成「未撤销」。"""
+        return False
+
     def _install(rows: dict[str, SimpleNamespace]):  # noqa: ANN202
         table = _FakeAccessTokenTable(rows)
         # 我们调用的 `super().get_by_token` 在运行期解析到基类属性，所以替换基类即可生效
         monkeypatch.setattr(SQLAlchemyAccessTokenDatabase, "get_by_token", table.get_by_token)
         monkeypatch.setattr(user_module, "_session_cache_get", _cache_miss)
         monkeypatch.setattr(user_module, "_session_cache_set", _cache_set)
+        monkeypatch.setattr(user_module, "_session_cache_is_revoked", _not_revoked)
         return table, HashedAccessTokenDatabase(None, AccessToken)
 
     return _install
@@ -444,3 +450,121 @@ async def test_expired_digest_row_is_still_filtered(_token_db):
     _, fresh_db = _token_db({digest: _token_row(digest, age_seconds=1)})
 
     assert await fresh_db.get_by_token(raw, max_age=datetime.now(timezone.utc) - timedelta(seconds=60)) is not None
+
+
+# ---------------------------------------------------------------------
+# 7. 撤销之后不许被「迟到的回填」复活（登出/改密立即生效）
+# ---------------------------------------------------------------------
+
+
+class _MemoryRedis:
+    """会话缓存用到的四个命令的内存替身：不连 Redis，也能断言「先写标记、后删键」的顺序。"""
+
+    def __init__(self) -> None:
+        self.values: dict[str, bytes] = {}
+        self.ttls: dict[str, int] = {}
+        self.calls: list[str] = []
+
+    async def get(self, key: str):  # noqa: ANN201
+        self.calls.append(f"get {key}")
+        return self.values.get(key)
+
+    async def set(self, key: str, value, ex: int | None = None) -> bool:  # noqa: ANN001
+        self.calls.append(f"set {key}")
+        self.values[key] = value if isinstance(value, bytes) else str(value).encode()
+        if ex is not None:
+            self.ttls[key] = int(ex)
+        return True
+
+    async def delete(self, key: str) -> int:
+        self.calls.append(f"delete {key}")
+        self.ttls.pop(key, None)
+        return 1 if self.values.pop(key, None) is not None else 0
+
+    async def exists(self, key: str) -> int:
+        self.calls.append(f"exists {key}")
+        return 1 if key in self.values else 0
+
+
+@pytest.fixture
+def _memory_redis(monkeypatch):
+    """打开会话缓存并把 `get_redis()` 换成内存替身（全程不连真 Redis）。"""
+    redis = _MemoryRedis()
+    monkeypatch.setattr(settings, "redis_session_cache_enabled", True)
+    monkeypatch.setattr("app.services.redis_client.get_redis", lambda: redis)
+    return redis
+
+
+def _session_key(digest: str) -> str:
+    return f"{settings.redis_key_prefix}:session:{digest}"
+
+
+class _RacingTokenTable:
+    """库读得**成功**，但在返回结果之前用户刚好完成了撤销（登出 / 改密删行）。"""
+
+    def __init__(self, rows: dict[str, SimpleNamespace], on_read) -> None:  # noqa: ANN001
+        self.rows = rows
+        self.on_read = on_read
+        self.queries: list[str] = []
+
+    async def get_by_token(self, token: str, max_age=None):  # noqa: ANN001, ANN201
+        self.queries.append(token)
+        row = self.rows.get(token)
+        if self.on_read is not None:
+            await self.on_read()
+        return row
+
+
+async def test_a_late_backfill_cannot_resurrect_a_revoked_session(monkeypatch, _memory_redis):
+    """时序「读库成功 → 撤销 → 回填」：撤销必须立即生效，而不是等缓存 TTL（默认 60 秒）。
+
+    真实路径：`get_by_token` 缓存 miss → 回源库拿到行（`await`）→ 此刻用户登出/改密，删行并删缓存键
+    → 本次请求接着 `_session_cache_set` 把**已经删除的会话**写回 Redis，TTL 60 秒。于是「登出立即
+    生效」在这 60 秒里是假的：同一个 cookie 还能继续通过认证。
+    """
+    raw = "5xQ7-token-being-revoked"
+    digest = hash_access_token(raw)
+
+    async def _revoke_now() -> None:
+        # 登出/改密删库行之后做的正是这一句：先写撤销标记，再删缓存键。
+        await session_cache._session_cache_delete(digest)
+
+    table = _RacingTokenTable({digest: _token_row(digest)}, on_read=_revoke_now)
+    monkeypatch.setattr(SQLAlchemyAccessTokenDatabase, "get_by_token", table.get_by_token)
+    db = HashedAccessTokenDatabase(None, AccessToken)
+
+    assert await db.get_by_token(raw) is None
+    # 关键断言：缓存里没有这条会话——回填被撤销标记挡住了
+    assert _session_key(digest) not in _memory_redis.values
+    assert str(session_cache._revoked_key(digest)) in _memory_redis.values
+    # 标记必须比缓存活得久，否则「标记先过期 + 又一次迟到回填」= 洞还在
+    assert _memory_redis.ttls[session_cache._revoked_key(digest)] >= settings.redis_session_cache_ttl_seconds
+    # 撤销动作本身也是「先标记、后删键」：反过来中间那次回填会落在两者之间
+    calls = _memory_redis.calls
+    assert calls.index(f"set {session_cache._revoked_key(digest)}") < calls.index(f"delete {_session_key(digest)}")
+
+    # 后续请求同样直接失败，且不再回源数据库（标记已经足够）
+    assert await db.get_by_token(raw) is None
+    assert table.queries == [digest]
+
+
+async def test_a_revoked_marker_beats_a_cached_hit(monkeypatch, _memory_redis):
+    """缓存键还在（删键失败 / 传播延迟）时，标记也必须让认证失败。
+
+    否则「撤销」只等于「删缓存键」：键删失败的那一刻，已登出的会话又从缓存里被取出来用了。
+    """
+    raw = "5xQ7-token-with-stale-cache-entry"
+    digest = hash_access_token(raw)
+    await session_cache._session_cache_set(digest, _token_row(digest))
+    # 只写标记、故意不删键：等价于「删键那一步失败了」
+    await session_cache._session_cache_mark_revoked(digest)
+
+    async def _must_not_be_read(token, max_age=None):  # noqa: ANN001, ANN202
+        raise AssertionError("撤销之后不该再回源数据库")
+
+    monkeypatch.setattr(SQLAlchemyAccessTokenDatabase, "get_by_token", _must_not_be_read)
+    db = HashedAccessTokenDatabase(None, AccessToken)
+
+    assert await db.get_by_token(raw) is None
+    # 键确实还在：上面那个 None 来自撤销标记，而不是「键恰好被删了」
+    assert _session_key(digest) in _memory_redis.values
