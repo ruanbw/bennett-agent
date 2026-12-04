@@ -26,7 +26,7 @@ description: 健康探针、Prometheus 指标名与标签、请求 ID 传递、�
 | `database` | `SELECT 1`，每项预算 `READY_CHECK_TIMEOUT_SECONDS = 2.0` 秒 | `{"status": "unavailable", "reason": "timeout"\|"unavailable"}` |
 | `redis` | `redis_health_detail(timeout=2.0)`，不泄露连接串 | `{"status": "unavailable", "reason": "timeout"\|异常类名}` |
 | `storage` | 对象存储健康检查；未开沙箱时显式报 `disabled` | `{"status": "unavailable", "reason": "not_configured"\|"error"}` |
-| `provider_keys` | 逐条试解提供商 API Key | `{"status": "degraded", "reason": "undecryptable", "providers": [...]}`；自检抛异常时是 `{"status": "unknown", "reason": "error"}` |
+| `provider_keys` | 逐条试解提供商 API Key | `{"status": "degraded", "reason": "undecryptable", "providers_undecryptable": 3}`（只报数量，不回显主键——端点免登录）；自检抛异常时是 `{"status": "unknown", "reason": "error"}` |
 
 判定规则：
 
@@ -44,7 +44,7 @@ curl -s http://127.0.0.1:8000/health/ready | python -m json.tool
 
 ## 指标端点
 
-`GET /api/metrics` 输出 Prometheus 文本格式（`text/plain; version=0.0.4; charset=utf-8`），按指标名分组输出，`# HELP` 与 `# TYPE` 只在每个指标首次出现时写一次。
+`GET /api/metrics` 输出 Prometheus 文本格式（`text/plain; version=0.0.4; charset=utf-8`），按指标名分组输出：`# TYPE` 只在每个指标首次出现、且排在该指标全部样本之前（同名多标签组合时也只写一次；本实现不输出 `# HELP`）。
 
 支持 counter、histogram 与 gauge；histogram 允许**按指标**指定桶边界（`observe(..., buckets=...)`），同名指标用不同桶时会告警一次并沿用先注册的那套——Prometheus 不允许同名 hist 有两种桶，静默覆盖会让两处代码互相打架。时间序列总数超过上限时丢弃新序列并累加 `metrics_series_dropped_total`：不设上限的单指标高基数标签（例如把原始 URL 当 `route`）能让进程 OOM。
 
@@ -62,8 +62,9 @@ curl -s http://127.0.0.1:8000/api/metrics | head -20
 
 | 指标名 | 类型 | 标签 | 含义 |
 | --- | --- | --- | --- |
-| `http_requests_total` | counter | `method`、`route`、`status` | HTTP 请求数。`route` 是路由模板不是实际路径；`status` 是分类（`2xx`/`4xx`/`5xx`/`none`），`none` 是响应前就断开。未捕获异常**记 `5xx`**（早先记成 `none`，结果是「服务在 500」在错误率上看不见）。`/health*`、`/api/metrics` 与 OPTIONS 预检不计 |
+| `http_requests_total` | counter | `method`、`route`、`status` | HTTP 请求数。`route` 是路由模板不是实际路径；`method` 只认标准方法，其余（含大小写变体以外的任意 token）统一记 `<other>`，避免请求行原文变成高基数标签；`status` 是分类（`2xx`/`4xx`/`5xx`/`none`），`none` 是响应前就断开。未捕获异常**记 `5xx`**（早先记成 `none`，结果是「服务在 500」在错误率上看不见）。`/health*`、`/api/metrics` 与 OPTIONS 预检不计 |
 | `http_request_duration_seconds` | histogram | `method`、`route` | 请求耗时。计时覆盖到响应发送完毕，`/api/chat` 是整条 SSE 流的时长 |
+| `metrics_series_dropped_total` | counter | `metric` | 因标签组合超过 `MAX_SERIES_PER_METRIC` 被丢弃的样本数。由导出端点直接从注册表渲染，本身不占序列额度；长期非零说明某个标签的取值其实是用户输入 |
 | `chat_streams_total` | counter | `outcome` | 对话流终态数。正常收尾是 `done`/`error`/`stopped`/`timeout`/`approval_required`；没进流式循环就被拒的轮次另记 `model_unavailable`/`context_overflow`/`invalid_history`/`approval_unverified`，预检、历史转换或装配阶段失败也记 `error`，否则错误率永远算不出来 |
 | `context_compactions_total` | counter | `result`（`compacted`/`rejected`） | 上下文压缩次数，是「会话还能用多久」的先行指标 |
 | `tool_executions_total` | counter | `tool`、`outcome` | 工具执行。`outcome` 取 `success`/`failed`/`denied`/`interrupted`；失败率 = `failed` / (`success` + `failed`)，审批与中断不算故障 |

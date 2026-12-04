@@ -117,8 +117,8 @@ description: 从 POST /api/chat 到 SSE 结束的一轮完整时序，含失败�
 - 预留优先用上游声明的 `max_output_tokens`，否则用 `CONTEXT_RESERVE_TOKENS`（默认 8192），
   两者都会被压在窗口的一半以内。
 - 固定开销 = 系统提示词 token + 工具 schema 估算（512）。
-- 客户端给了 `context_anchor` 时只估算锚点那条起之后的消息（含锚点那条 assistant），但锚点会被核对：明显低于前缀真实规模
-  就退回全量估算（否则填个小值就能绕过预检）。
+- 客户端给了 `context_anchor` 时只估算锚点那条起之后的消息（含锚点那条 assistant），但锚点会被核对：低于前缀估算的 50%
+  就钳到该下限继续使用（原样采信能被小值绕过预检；整个丢弃则会用偏差更大的估算替掉唯一可信的真实数字）。
 - 窗口未知（网关没报）一律放行，不猜。
 
 超限后按 `CONTEXT_GUARD_MODE`（默认 `compact`）处理：
