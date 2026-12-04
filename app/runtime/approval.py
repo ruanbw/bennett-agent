@@ -23,8 +23,8 @@ from pydantic_ai.messages import ModelMessage, ToolCallPart
 from pydantic_ai.tools import ToolDefinition
 
 from app.runtime.permissions import (
-    DEFAULT_PERMISSIONS,
     AgentRunDeps,
+    default_granted,
     missing_permissions,
     permissions_from_metadata,
 )
@@ -66,7 +66,7 @@ def requires_approval(
        放行；没有声明权限（无法判断属于哪类能力）则仍拦。
     4. 其余等级（`READ_ONLY` / `INTERACTIVE`）放行。
     """
-    granted = DEFAULT_PERMISSIONS if granted_permissions is None else frozenset(granted_permissions)
+    granted = default_granted() if granted_permissions is None else frozenset(granted_permissions)
     missing = missing_permissions(required_permissions, granted)
     if missing:
         logger.info("工具所需权限未授予，需要用户批准 (missing=%s)", missing)
@@ -103,7 +103,7 @@ def _granted_permissions(ctx: RunContext[Any]) -> frozenset[str]:
     raw = getattr(deps, "permissions", None)
     if isinstance(raw, (set, frozenset, list, tuple)):
         return frozenset(str(value) for value in raw)
-    return DEFAULT_PERMISSIONS
+    return default_granted()
 
 
 class ApprovalGate(AbstractCapability[AgentRunDeps]):

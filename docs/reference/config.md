@@ -42,6 +42,7 @@ description: Settings 里 93 个字段的变量名、类型、默认值与作用
 | `FALLBACK_MODEL_NAME` | str（可空） | `None` | 备用模型。主模型 5xx / 429 / 超时 / 连接失败时切换一次；401、403、400、404 不切换。留空 = 不启用。 |
 | `MODEL_DESCRIPTION_FIELD` | str | `magpie_label` | 上游模型条目里用作展示描述的字段名，缺失时回退为 `provider name`（`app/services/model_service/gateway.py:215`）。 |
 | `MODEL_UPSTREAM_TIMEOUT` | float | `120.0` | 上游调用的**空闲**超时（秒，≥0）：多久没收到数据就放弃。0 = 不限制。不是总时长，所以不会提前掐断长流式输出。 |
+| `PERMISSION_CEILING` | str | `""` | 本部署允许授予的权限上限，逗号分隔；留空 = 全部允许。客户端在请求体里声明的 `permissions` 与它求交集，超出的部分当作未授予（工具改为逐次询问）。面向公网/共享部署时建议去掉 `manage` 与 `dangerous`（`app/runtime/permissions.py`）。 |
 | `PROVIDER_BLOCK_PRIVATE_TARGETS` | bool | `False` | 提供商出站目标是否必须是公网地址。无论开关如何，链路本地、未指定、组播地址（含云元数据服务）永远拒绝（`app/services/model_service/outbound_guard.py:131`）。 |
 | `BOOTSTRAP_PROVIDER_FROM_ENV` | bool | `True` | 全新库首次启动时是否用上面三项引导一条提供商。初始化标记写入后永不清除，删光提供商重启也不会再次引导（`app/services/model_service/provider_sync.py:509`）。 |
 
@@ -51,6 +52,7 @@ description: Settings 里 93 个字段的变量名、类型、默认值与作用
 | --- | --- | --- | --- |
 | `TAVILY_API_KEY` | str（可空） | `None` | 敏感。联网搜索工具的 Key。空白或命中占位词（`your-api-key`、`change-me`、`placeholder` 之类）时视为未配置：工具不装配、能力探针不报可联网（`app/config/settings.py:43`）。 |
 | `MCP_SERVERS` | str | `""` | 分号分隔的 MCP server 声明，每条形如 `名称=url:https://host/mcp` 或 `名称=stdio:/path/to/server arg1`。名称只能字母/数字/下划线/短横线、长度 ≤32、不可重复（`app/tools/mcp_client.py:122`）。 |
+| `MCP_TOOL_RISK_LEVELS` | str | `""` | 按 server 覆盖 MCP 工具的风险等级，分号分隔的 `名称=等级`（`read_only`/`interactive`/`safe_write`/`dangerous`），缺省 `safe_write`。标成 `dangerous` 的 server，其工具额外声明 `dangerous` 权限——于是「自动执行」预设下仍要审批，只有自定义勾了「高风险操作」才放行。名字写错只告警；等级写错按 `dangerous` 处理（`app/tools/mcp_client.py`）。 |
 | `MCP_TOOL_TIMEOUT_SECONDS` | float | `30.0` | 单个 MCP 工具调用的默认超时（秒，1–600）。声明语法里没有按 server 覆盖超时的写法（`McpServerConfig.timeout` 恒为 `None`），所以它就是所有 MCP 工具调用的实际超时（`app/tools/mcp_client.py:83`）。 |
 
 `MCP_SERVERS` 写错的后果与别的配置不同：`load_server_configs()` 抛出的 `ValueError` 没有任何兜底，启动会失败（`app/tools/mcp_client.py:140` → `app/server.py:177`）。工具是启动时动态发现的，server 连不上只打日志、不影响启动。
@@ -155,13 +157,13 @@ Redis 故障时的行为由限流那两个字段决定（见下一节），缓�
 | `SANDBOX_CPU` | float | `2.0` | 每台机器的 vCPU（>0）。 |
 | `SANDBOX_MEMORY_MB` | int | `4096` | 每台机器的内存 MB（≥256）。 |
 | `SANDBOX_WORKDIR` | str | `/home/sandbox/workspace` | 沙箱内的工作目录。 |
-| `SANDBOX_IDLE_SECONDS` | int | `600` | 空闲回收阈值（≥60）：`max(心跳, 最近活动)` 超过它就销毁。同时是心跳键的 Redis TTL（`app/services/sandbox/lease.py:520`）。 |
-| `SANDBOX_HARD_TTL_SECONDS` | int | `14400` | 绝对上限（≥300，默认 4 小时）。到点无论有没有心跳都销毁，产物仍会先导出。 |
+| `SANDBOX_IDLE_SECONDS` | int | `600` | 空闲回收阈值（≥360，即单条命令上限 300 秒 + 一轮回收间隔 60 秒）：`max(心跳, 最近活动)` 超过它就销毁。同时是心跳键的 Redis TTL（`app/services/sandbox/lease.py:520`）。下限不是 60 的原因：`last_activity` 只在命令**结束时**刷新，阈值比命令短时，正在跑的长命令会被回收循环拆掉机器（`app/config/settings.py` 的 `_sandbox_idle_must_outlast_a_command`）。 |
+| `SANDBOX_HARD_TTL_SECONDS` | int | `14400` | 绝对上限（≥300，默认 4 小时）。到点无论有没有心跳都销毁；provider 侧的 `timeout` 与它同源，到点时机器已经被杀掉，所以**这条路径上没有产物导出**（导出只发生在空闲回收，见下）。 |
 | `SANDBOX_HEARTBEAT_SECONDS` | int | `30` | 前端心跳间隔（≥5）。**后端不读这个值**：心跳端点只刷新 TTL，前端周期是 `frontend/src/lib/sandbox.ts:20` 里的常量。 |
 | `SANDBOX_MAX_PER_USER` | int | `1` | 每个用户同时活着的机器数（≥1）。默认 1 = 跨会话共用同一台。 |
 | `SANDBOX_MAX_CONCURRENT` | int | `12` | 全局并发上限（≥1），节点池容量保护。 |
 | `SANDBOX_EGRESS` | `Literal["proxy","open"]` | `proxy` | 出站策略。**后端不读这个值**：当前没有消费它的代码，实际出站由 OpenSandbox server 侧配置（`docker/opensandbox.toml` 的 `[egress]`）决定。 |
-| `SANDBOX_ARTIFACT_MAX_BYTES` | int | `209715200` | 销毁前导出产物的体积上限（默认 200 MiB）。超限（或体积量不出来）只导文件清单，不打包归档（`app/services/sandbox/artifacts.py:44`）。 |
+| `SANDBOX_ARTIFACT_MAX_BYTES` | int | `209715200` | 销毁前导出产物的体积上限（默认 200 MiB）。超限（或体积量不出来）只导文件清单，不打包归档（`app/services/sandbox/artifacts.py:44`）。归档本身超过读回预算时也退回清单，清单先于归档写出。 |
 | `SANDBOX_SERVER_URL` | str（可空） | `http://127.0.0.1:8080` | OpenSandbox server 地址。不可达时工具回「执行环境暂时不可用，请稍后再试。」（`app/tools/sandbox.py:40`），不影响对话其余部分。 |
 | `SANDBOX_SERVER_API_KEY` | str（可空） | `None` | 敏感。server 的 API key。为空时 OpenSandbox server 自身要求显式确认无鉴权（`OPENSANDBOX_INSECURE_SERVER=YES`），生产必须配。 |
 

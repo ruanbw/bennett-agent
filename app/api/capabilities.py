@@ -10,6 +10,7 @@ from app.runtime.permissions import (
     DEFAULT_PERMISSION_KEYS,
     PERMISSION_PRESETS,
     PERMISSION_SPECS,
+    configured_ceiling,
 )
 from app.schemas.capabilities import (
     CapabilitiesResponse,
@@ -65,6 +66,9 @@ def collect_capabilities() -> CapabilitiesResponse:
             for preset in PERMISSION_PRESETS
         ],
         default_permissions=list(DEFAULT_PERMISSION_KEYS),
+        # 与 `default_permissions` 同一理由：选择器要能说出「这一档在本部署不可选」，
+        # 而不是让用户勾完才发现工具仍在逐次询问。
+        permission_ceiling=sorted(configured_ceiling()),
     )
 
 

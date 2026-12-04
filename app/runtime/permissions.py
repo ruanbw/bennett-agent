@@ -14,10 +14,13 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any
+
+logger = logging.getLogger(__name__)
 
 
 class Permission(str, Enum):
@@ -200,17 +203,85 @@ def validate_permission_keys(values: Sequence[str]) -> list[str]:
     return normalized
 
 
+#: 权限上限的解析结果缓存：配置在进程内不变（改了要重启），不必每轮对话重解析一遍字符串。
+_CEILING_CACHE: frozenset[str] | None = None
+
+
+def reset_ceiling_cache() -> None:
+    """丢掉上限的解析缓存（改配置后、测试里用）。"""
+    global _CEILING_CACHE
+    _CEILING_CACHE = None
+
+
+def configured_ceiling() -> frozenset[str]:
+    """本部署允许授予的权限上限（`PERMISSION_CEILING`，缺省全部）。
+
+    这条策略补的是一个结构性缺口：`permissions` 由客户端在请求体里声明，而服务端不保存
+    「谁批准过什么」。同一个源里的脚本（XSS）与用户在服务端眼里是同一个 cookie，所以
+    「用户意图」没法由客户端证明——能兜底的只有一条**用户改不动的策略**。
+
+    上限之内仍然信任客户端：真正的修法是扩展权限时再认证（step-up），那是产品级改动，
+    这里只把「无界」变成「有界」。面向公网或共享部署时建议把 `manage`（重置执行环境）
+    与 `dangerous`（不可恢复操作不再逐次询问）从上限里去掉。
+
+    未知键忽略并告警而不是抛错：写错一个词不该让服务启动不了，但也不能静默当成
+    「这一档不用检查」——那正好是失败开口的方向。
+    """
+    global _CEILING_CACHE
+    if _CEILING_CACHE is not None:
+        return _CEILING_CACHE
+
+    # 函数内 import：这个模块被闸门与路由共享，而 `app.config` 会在导入期做大量校验；
+    # 推迟到第一次真正取上限时，导入链就少一环（同 `app/runtime/catalog.py` 的写法）。
+    from app.config import settings
+
+    raw = (getattr(settings, "permission_ceiling", "") or "").strip()
+    if not raw:
+        _CEILING_CACHE = frozenset(PERMISSION_BY_KEY)
+        return _CEILING_CACHE
+
+    ceiling: set[str] = set()
+    unknown: list[str] = []
+    for item in raw.split(","):
+        key = item.strip()
+        if not key:
+            continue
+        if key not in PERMISSION_BY_KEY:
+            unknown.append(key)
+            continue
+        ceiling.add(key)
+    if unknown:
+        logger.warning("PERMISSION_CEILING 含未知权限，已忽略: %s", ", ".join(sorted(unknown)))
+    _CEILING_CACHE = frozenset(ceiling)
+    return _CEILING_CACHE
+
+
+def default_granted() -> frozenset[str]:
+    """未显式声明时的默认授权，同样受上限约束。
+
+    闸门在没有 deps（老调用点、部分测试）时也读这份值；两处若各写一遍，上限一收紧就会出现
+    「请求路径收紧了、兜底路径没紧」的缺口。
+    """
+    return DEFAULT_PERMISSIONS & configured_ceiling()
+
+
 def resolve_granted_permissions(values: Iterable[str] | None) -> frozenset[str]:
-    """把请求里的权限列表解析成授权集合；`None` 表示客户端未指定，使用默认集合。
+    """把请求里的权限列表解析成授权集合，并与本部署的权限上限求交。
+
+    `None` 表示客户端未指定，使用默认集合（同样受上限约束）。
 
     未知键在这里按「未授予」处理而不是抛错：这个函数也服务于老客户端与内部调用，
     权限判定必须失败关闭，但不该让整轮对话因为一个旧键名而 422。
+
+    与上限求交而不是直接采信：客户端能声明的权限是有界的，声明超出上限的部分等于没授予，
+    对应的工具会退回「逐次询问」——界面上那句「已开启」只在这个范围内成立。
     """
+    ceiling = configured_ceiling()
     if values is None:
-        return DEFAULT_PERMISSIONS
+        return default_granted()
     granted: set[str] = set()
     for value in values:
-        if value in PERMISSION_BY_KEY:
+        if value in PERMISSION_BY_KEY and value in ceiling:
             granted.add(value)
     return frozenset(granted)
 

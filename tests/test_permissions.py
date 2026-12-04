@@ -20,9 +20,12 @@ from app.runtime.permissions import (
     PERMISSION_PRESETS,
     PERMISSION_SPECS,
     Permission,
+    configured_ceiling,
+    default_granted,
     missing_permissions,
     permission_labels,
     permissions_from_metadata,
+    reset_ceiling_cache,
     resolve_granted_permissions,
     validate_permission_keys,
 )
@@ -135,7 +138,7 @@ def test_read_only_with_permission_granted_does_not_ask():
         requires_approval(
             RiskLevel.READ_ONLY,
             required_permissions=("read",),
-            granted_permissions={"read"},
+            granted_permissions=frozenset({"read"}),
         )
         is False
     )
@@ -147,7 +150,7 @@ def test_missing_risk_still_asks_even_when_permissions_granted():
         requires_approval(
             None,
             required_permissions=("execute",),
-            granted_permissions={"execute"},
+            granted_permissions=frozenset({"execute"}),
         )
         is True
     )
@@ -164,7 +167,7 @@ def test_every_builtin_tool_declares_known_permissions():
     for tool in tools:
         assert set(tool.permissions) <= valid, f"{tool.name} 声明了未知权限 {tool.permissions}"
         # 属性与 metadata 必须一致：闸门读 metadata，审批卡读 catalog（最终也读 metadata）。
-        assert list(tool.metadata.get(PERMISSIONS_METADATA_KEY, [])) == list(tool.permissions), (
+        assert list((tool.metadata or {}).get(PERMISSIONS_METADATA_KEY, [])) == list(tool.permissions), (
             f"{tool.name} 的 permissions 属性与 metadata 不一致"
         )
 
@@ -184,16 +187,115 @@ def test_capabilities_exposes_the_same_permission_catalog():
     assert capabilities.default_permissions == list(DEFAULT_PERMISSION_KEYS)
 
 
-def test_chat_request_rejects_unknown_permission():
-    from app.schemas.chat import ChatRequest
+def _chat_request(**overrides):  # noqa: ANN003, ANN202
+    """构造一个最小可用的 `ChatRequest`：把与用例无关的必填字段显式给 None。"""
+    from app.schemas.chat import ChatMessage, ChatRequest
 
+    return ChatRequest(
+        messages=[ChatMessage(role="user", content="hi")],
+        reasoning_effort=None,
+        context_anchor=None,
+        session_id=None,
+        **overrides,
+    )
+
+
+def test_chat_request_rejects_unknown_permission():
     with pytest.raises(ValueError, match="未知的权限"):
-        ChatRequest(messages=[{"role": "user", "content": "hi"}], permissions=["execute", "shell"])
+        _chat_request(permissions=["execute", "shell"])
 
 
 def test_chat_request_accepts_explicit_empty_permissions():
     """`[]` 与 `None` 语义不同：前者是「什么都不预先授权」。"""
-    from app.schemas.chat import ChatRequest
-
-    request = ChatRequest(messages=[{"role": "user", "content": "hi"}], permissions=[])
+    request = _chat_request(permissions=[])
     assert request.permissions == []
+
+
+# ---------------------------------------------------------------------
+# 权限上限（operator 层）
+# ---------------------------------------------------------------------
+@pytest.fixture(autouse=True)
+def _clear_ceiling_cache():
+    """上限按配置缓存；每个用例前清一次，否则前一条的配置会粘到后面。"""
+    reset_ceiling_cache()
+    yield
+    reset_ceiling_cache()
+
+
+def test_ceiling_defaults_to_every_permission(monkeypatch):
+    """留空 = 全部允许：不能因为引入上限就悄悄改掉既有部署的行为。"""
+    from app.config import settings
+
+    monkeypatch.setattr(settings, "permission_ceiling", "")
+
+    assert configured_ceiling() == frozenset(PERMISSION_BY_KEY)
+
+
+def test_ceiling_drops_declared_permissions_outside_it(monkeypatch):
+    """声明超出上限的部分等于没授予。
+
+    这条是整条机制的目的：`permissions` 由客户端在请求体里声明，服务端不保存「谁批准过什么」，
+    同一个源里的脚本与用户在服务端眼里是同一个 cookie——所以只能由一条用户改不动的策略兜底。
+    """
+    from app.config import settings
+
+    monkeypatch.setattr(settings, "permission_ceiling", "read,network")
+
+    granted = resolve_granted_permissions(["read", "write", "execute", "manage"])
+
+    assert granted == {"read"}, "只有上限之内的那个键留下"
+
+
+def test_ceiling_also_caps_the_default_set(monkeypatch):
+    """不传 `permissions` 时用的是默认授权，它同样不能超出上限。"""
+    from app.config import settings
+
+    monkeypatch.setattr(settings, "permission_ceiling", "read")
+
+    assert resolve_granted_permissions(None) == {"read"}
+    assert default_granted() == {"read"}
+    assert tuple(default_granted()) != DEFAULT_PERMISSION_KEYS, "默认集合本身不变，只是被上限裁过"
+
+
+def test_unknown_ceiling_keys_are_ignored_and_do_not_open_anything(monkeypatch, caplog):
+    """写错一个词只告警：既不能让启动失败，也不能静默当成「这一档不用检查」。"""
+    from app.config import settings
+
+    monkeypatch.setattr(settings, "permission_ceiling", "read,telepathy")
+
+    with caplog.at_level("WARNING"):
+        assert configured_ceiling() == {"read"}
+
+    assert "telepathy" in caplog.text
+
+
+def test_ceiling_blocks_preauthorization_of_dangerous_operations(monkeypatch):
+    """端到端：上限里没有 `manage` 时，客户端自己声明它也换不来免审批。
+
+    这是「通行证」那条留到最后的结构性缺口——`sandbox_reset` 是 SAFE_WRITE + MANAGE，
+    闸门在「权限已全部授予」时直接放行，而权限是客户端声明的。上限一收，这条路就断了。
+    """
+    from app.config import settings
+
+    monkeypatch.setattr(settings, "permission_ceiling", "read,write,execute,network,external")
+    granted = resolve_granted_permissions(["read", "write", "execute", "network", "external", "manage"])
+
+    assert requires_approval(
+        RiskLevel.SAFE_WRITE,
+        required_permissions=["manage"],
+        granted_permissions=granted,
+    ), "上限砍掉 manage 之后，重置执行环境必须仍然逐次询问"
+
+
+def test_ceiling_includes_manage_when_it_is_granted(monkeypatch):
+    """对照组：上限允许 `manage` 时行为与今天一致（预授权仍然生效）。"""
+    from app.config import settings
+
+    monkeypatch.setattr(settings, "permission_ceiling", "read,write,execute,network,external,manage")
+    granted = resolve_granted_permissions(["manage"])
+
+    assert not requires_approval(
+        RiskLevel.SAFE_WRITE,
+        required_permissions=["manage"],
+        granted_permissions=granted,
+    )

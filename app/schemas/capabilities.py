@@ -66,3 +66,6 @@ class CapabilitiesResponse(BaseModel):
     permission_presets: list[PermissionPresetOption] = Field(default_factory=list)
     #: 客户端没传 `permissions` 时服务端实际使用的默认授权。
     default_permissions: list[str] = Field(default_factory=list)
+    #: 本部署允许授予的权限上限（`PERMISSION_CEILING`）。声明超出上限的键会被服务端当成未授予，
+    #: 所以选择器应当把不在这个集合里的键标成不可选——否则用户勾了也白勾，只能靠工具反复弹审批猜出来。
+    permission_ceiling: list[str] = Field(default_factory=list)
