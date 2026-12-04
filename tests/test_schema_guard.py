@@ -85,6 +85,123 @@ def test_expected_named_objects_covers_partial_index_and_composite_unique():
     assert '"user"' in expected["ix_user_email"]
 
 
+# ---------------------------------------------------------------------
+# 主键 / 外键比对（纯函数）：缺主键 / 缺外键 / ondelete 不一致 / 全齐
+# ---------------------------------------------------------------------
+_PK_SIGNATURE = "PRIMARY KEY message(id)"
+_PK_DDL = "ALTER TABLE message ADD PRIMARY KEY (id);"
+_FK_SIGNATURE = "FOREIGN KEY message(conversation_id, user_id) REFERENCES conversation(id, user_id) ON DELETE CASCADE"
+_FK_DDL = (
+    'ALTER TABLE message ADD CONSTRAINT fk_message_conversation_user FOREIGN KEY (conversation_id, user_id) '
+    'REFERENCES conversation (id, user_id) ON DELETE CASCADE;'
+)
+
+
+def test_missing_key_constraints_reports_missing_foreign_key():
+    """缺 `fk_message_conversation_user` 是最危险的一种漂移：没有任何运行期症状。
+
+    `message.user_id` 退化成一条普通 UUID 之后，任何一条漏传 / 传错 `user_id` 的写入路径都会
+    静默成功，而同步 pull 正是按 `Message.user_id` 过滤租户——别人的消息会被投给错误租户。
+    """
+    expected = {_FK_SIGNATURE: _FK_DDL}
+
+    assert db_schema._missing_key_constraints(expected, set()) == [(_FK_SIGNATURE, _FK_DDL)]
+
+
+def test_missing_key_constraints_reports_missing_primary_key():
+    """主键丢了不会在启动时暴露：`ON CONFLICT (id)` 要等到第一条写入才 500。"""
+    expected = {_PK_SIGNATURE: _PK_DDL}
+
+    assert db_schema._missing_key_constraints(expected, set()) == [(_PK_SIGNATURE, _PK_DDL)]
+
+
+def test_missing_key_constraints_reports_ondelete_drift():
+    """外键还在、列也对，只有 ON DELETE 被改成 NO ACTION——这种漂移连「外键存在」都骗过去了。
+
+    后果是删 user 时消息不再跟着级联（或被拒），留下永远查不到也删不掉的孤儿行。
+    所以 ON DELETE 必须进签名：它不是外键的修饰，而是外键语义的一半。
+    """
+    expected = {_FK_SIGNATURE: _FK_DDL}
+    existing = {
+        "FOREIGN KEY message(conversation_id, user_id) REFERENCES conversation(id, user_id) ON DELETE NO ACTION",
+    }
+
+    assert [signature for signature, _ in db_schema._missing_key_constraints(expected, existing)] == [_FK_SIGNATURE]
+
+
+def test_missing_key_constraints_reports_column_pair_drift():
+    """配对不能按「两侧列名分别拼起来」比：`(a, b) → (y, x)` 与 `(a, b) → (x, y)` 语义完全不同。"""
+    expected = {_FK_SIGNATURE: _FK_DDL}
+    existing = {"FOREIGN KEY message(conversation_id, user_id) REFERENCES conversation(user_id, id) ON DELETE CASCADE"}
+
+    assert [signature for signature, _ in db_schema._missing_key_constraints(expected, existing)] == [_FK_SIGNATURE]
+
+
+def test_missing_key_constraints_is_empty_when_everything_matches():
+    """完全一致时不许报：守卫误报的代价是「起不来」。"""
+    expected = {_PK_SIGNATURE: _PK_DDL, _FK_SIGNATURE: _FK_DDL}
+
+    assert db_schema._missing_key_constraints(expected, set(expected)) == []
+
+
+def test_ondelete_is_normalized_before_comparison():
+    """PG 反射回 `NO ACTION`，模型侧没写 ondelete 时是 `None`；大小写也不保证。
+
+    不归一化的话，一个完全正确的库会被判成漂移、直接起不来。
+    """
+    assert db_schema._normalize_ondelete(None) == "NO ACTION"
+    assert db_schema._normalize_ondelete("cascade") == "CASCADE"
+
+
+def test_expected_key_constraints_covers_every_model_primary_key_and_foreign_key():
+    """模型里的每个主键与每个外键都要进入比对集，否则守卫对它们完全失明。"""
+    expected = db_schema._expected_key_constraints()
+    tables = Base.metadata.sorted_tables
+
+    for table in tables:
+        primary_key = [column.name for column in table.primary_key.columns]
+        assert db_schema._primary_key_signature(table.name, primary_key) in expected
+
+    foreign_keys = [
+        constraint
+        for table in tables
+        for constraint in table.constraints
+        if isinstance(constraint, ForeignKeyConstraint)
+    ]
+    assert len([signature for signature in expected if signature.startswith("FOREIGN KEY")]) == len(foreign_keys)
+    # 复合外键的配对与 ondelete 都在签名里，报错文案也要能直接复制粘贴。
+    assert _FK_SIGNATURE in expected
+    assert expected[_FK_SIGNATURE] == _FK_DDL
+
+
+def test_init_sql_declares_the_same_ondelete_as_the_models():
+    """建库脚本里的每个外键都必须带与模型相同的 ON DELETE。
+
+    `sql/init.sql` 是空库首建的唯一事实来源：那里漏写 ON DELETE 的话，新库的外键是 `NO ACTION`
+    而模型说有 CASCADE——结构比对读 metadata、首建读脚本，两边都「自洽」，只有线上行为不一致。
+    """
+    normalized_sql = re.sub(r"\s+", " ", db_schema.init_sql_text())
+    missing: list[str] = []
+
+    for table in Base.metadata.sorted_tables:
+        for constraint in table.constraints:
+            if not isinstance(constraint, ForeignKeyConstraint):
+                continue
+            target_table, _, _ = constraint.elements[0].target_fullname.rpartition(".")
+            target_columns = ", ".join(
+                element.target_fullname.rpartition(".")[2] for element in constraint.elements
+            )
+            # ondelete 归一化后才能比：`accesstoken` 的 FK 来自 fastapi-users 基表，声明是小写 `cascade`。
+            expected = (
+                f'REFERENCES "?{target_table}"? \\({target_columns}\\) '
+                f"ON DELETE {db_schema._normalize_ondelete(constraint.ondelete)}"
+            )
+            if not re.search(expected, normalized_sql):
+                missing.append(f"{table.name} → {target_table}({target_columns})")
+
+    assert missing == []
+
+
 def test_expected_named_objects_covers_every_named_check_constraint():
     """模型里的具名 CHECK 必须全部进入比对集，否则枚举列的库层兜底等于没被守护。"""
     expected = db_schema._expected_named_objects()

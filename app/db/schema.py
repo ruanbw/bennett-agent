@@ -1,8 +1,9 @@
-"""运行时 schema 守卫：执行 sql/init.sql，并逐列/逐索引比对模型与库，漂移即拒绝启动。"""
+"""运行时 schema 守卫：执行 sql/init.sql，并逐列/逐索引/逐主键外键比对模型与库，漂移即拒绝启动。"""
 
 import logging
+from collections.abc import Sequence
 
-from sqlalchemy import CheckConstraint, UniqueConstraint, text
+from sqlalchemy import CheckConstraint, ForeignKeyConstraint, UniqueConstraint, inspect, text
 from sqlalchemy.dialects import postgresql
 
 from app.config import settings
@@ -19,10 +20,12 @@ def init_sql_text() -> str:
 
 
 async def verify_schema_at_head() -> None:
-    """执行 sql/init.sql 建表，然后逐列/逐索引比对模型与库，漂移就拒绝启动。
+    """执行 sql/init.sql 建表，然后逐列 / 逐主键外键 / 逐索引比对模型与库，漂移就拒绝启动。
 
     `CREATE TABLE IF NOT EXISTS` 对既有表是 no-op，新列永远建不出来，而启动照样成功，直到某条
     冷门路径 SELECT 才 500（CI 是空库，测试抓不到）；故比对后给出可复制的 ALTER TABLE，宁可起不来。
+    三类比对的顺序是「缺列 → 缺主键/外键 → 缺索引」：越靠前越可能是根因（整张表缺失时，后两类
+    只会补出一屏噪音）。
     """
     if not settings.database_apply_schema:
         logger.warning("已跳过建库脚本（DATABASE_APPLY_SCHEMA=false）")
@@ -41,6 +44,19 @@ async def verify_schema_at_head() -> None:
             "CREATE TABLE IF NOT EXISTS 对既有表不会加列。请重建开发库"
             "（docker compose down -v && docker compose up -d postgres），"
             "或在生产上手工执行：\n" + detail
+        )
+
+    missing_keys = await _missing_keys()
+    if missing_keys:
+        detail = "\n".join(f"  {fix_sql}" for _, fix_sql in missing_keys)
+        raise RuntimeError(
+            "数据库结构已漂移：模型里声明的主键 / 外键，库里没有，或语义不一致（本地列、目标表、目标列、"
+            "ON DELETE）。这两类约束丢了都不会有「表不存在」那种响亮症状：缺 "
+            "`fk_message_conversation_user` 时 `message.user_id` 就退化成一条普通 UUID，而同步 pull "
+            "正是按它过滤租户——一条写错归属的消息会被投给另一个用户；缺主键则 `ON CONFLICT (id)` "
+            "在运行期直接 500。请重建开发库（docker compose down -v && docker compose up -d postgres），"
+            "或在生产上手工执行（约束已存在但语义不同——多半是 ON DELETE 被改过——先 "
+            "DROP CONSTRAINT 再执行对应语句）：\n" + detail
         )
 
     missing_indexes = await _missing_indexes()
@@ -62,6 +78,11 @@ async def _missing_columns() -> list[tuple[str, str]]:
     """模型有、库里没有的列，返回 `[(表名, 列名)]`。
 
     只查缺列不查多列：历史遗留的多列不影响正确性，而拒绝启动的代价远高于一次运行期 500。
+    也不比**列类型**：类型要能比就必须把反射回来的类型对象（`UUID` / `TIMESTAMPTZ` /
+    `BIGSERIAL` 的序列语义、`GUID` 这类自定义 TypeDecorator）编译成字符串再和 metadata 对字面，
+    本仓库里两边写法不同但语义相同的组合（`String(64)` vs `VARCHAR(64)`、`DateTime(timezone=True)`
+    vs `TIMESTAMP WITH TIME ZONE`）一旦被判断成漂移，正确无误的库就起不来了。类型改窄/改宽的
+    后果是写入期报错（响亮），不像缺外键那样静默放行错误租户，所以这里刻意不查。
     """
     from sqlalchemy import inspect as _inspect
 
@@ -81,6 +102,125 @@ async def _missing_columns() -> list[tuple[str, str]]:
     async with engine.connect() as connection:
         await connection.run_sync(compare)
     return missing
+
+
+async def _missing_keys() -> list[tuple[str, str]]:
+    """模型声明的主键 / 外键、库里没有或语义不一致的，返回 `[(语义签名, 补建用的 SQL)]`。
+
+    为什么单独比：`_missing_columns` 只看列名，`_missing_indexes` 只看具名对象，两类主键级约束都
+    落在它们的盲区里。后果比缺列更隐蔽——缺外键不报错，只是「租户绑定」这条不变量从库里消失，
+    任何一条漏传 `user_id` 的写入路径都会静默把消息挂到别人名下（pull 按 `Message.user_id` 过滤）。
+    """
+    expected = _expected_key_constraints()
+
+    async with engine.connect() as connection:
+        existing = await connection.run_sync(_existing_key_constraints)
+    return _missing_key_constraints(expected, existing)
+
+
+def _missing_key_constraints(expected: dict[str, str], existing: set[str]) -> list[tuple[str, str]]:
+    """`expected`（语义签名 → 补建 SQL）里未出现在 `existing` 的项，按签名排序。
+
+    纯函数：没有数据库也能测（单测直接喂一个字典和一个集合），与 `_missing_named_objects` 同理——
+    比对逻辑留在 `run_sync` 的闭包外面，才可能给「缺主键 / 缺外键 / ondelete 不一致 / 全齐」都写用例。
+    签名里不含约束名：外键大多是 `ForeignKey(...)` 内联声明的，PG 侧名字由 SQLAlchemy 自动生成，
+    按名字比在正常库上也会误报；而**误报的代价是「起不来」**，比漏报更难被容忍。
+    """
+    return [(signature, fix_sql) for signature, fix_sql in sorted(expected.items()) if signature not in existing]
+
+
+def _expected_key_constraints() -> dict[str, str]:
+    """模型声明的主键与外键 → 语义签名 → 补建它用的 SQL（只用于报错文案，不执行）。"""
+    preparer = postgresql.dialect().identifier_preparer
+    expected: dict[str, str] = {}
+    for table in Base.metadata.sorted_tables:
+        quoted_table = preparer.format_table(table)
+        primary_key = [column.name for column in table.primary_key.columns]
+        if primary_key:
+            quoted_columns = ", ".join(preparer.quote(name) for name in primary_key)
+            expected[_primary_key_signature(table.name, primary_key)] = (
+                f"ALTER TABLE {quoted_table} ADD PRIMARY KEY ({quoted_columns});"
+            )
+        for constraint in table.constraints:
+            if not isinstance(constraint, ForeignKeyConstraint):
+                continue
+            local: list[str] = []
+            targets: list[str] = []
+            target_table = ""
+            for element in constraint.elements:
+                # 逐 element 取目标：复合外键的 (本地列 → 目标列) 配对只在 element 级别是确定的，
+                # 分别拼两侧列名会把配对搞错（`(a, b) → (x, y)` 与 `(a, b) → (y, x)` 语义完全不同）。
+                target_table, _, target_column = element.target_fullname.rpartition(".")
+                local.append(element.parent.name)
+                targets.append(target_column)
+            ondelete = _normalize_ondelete(constraint.ondelete)
+            name = constraint.name or f"fk_{table.name}_{'_'.join(local)}"
+            expected[_foreign_key_signature(table.name, local, target_table, targets, ondelete)] = (
+                f"ALTER TABLE {quoted_table} ADD CONSTRAINT {preparer.quote(name)} FOREIGN KEY "
+                f"({', '.join(preparer.quote(column) for column in local)}) REFERENCES "
+                f"{preparer.quote(target_table)} ({', '.join(preparer.quote(column) for column in targets)}) "
+                f"ON DELETE {ondelete};"
+            )
+    return expected
+
+
+def _existing_key_constraints(sync_connection) -> set[str]:  # noqa: ANN001
+    """库里现有的主键与外键，折算成与 `_expected_key_constraints` 同一套语义签名。"""
+    inspector = inspect(sync_connection)
+    signatures: set[str] = set()
+    for table in Base.metadata.sorted_tables:
+        if not inspector.has_table(table.name):
+            # 整表缺失已由 `_missing_columns` 报出，这里再报一遍只会淹没根因。
+            continue
+        primary_key = inspector.get_pk_constraint(table.name) or {}
+        columns = tuple(primary_key.get("constrained_columns") or ())
+        if columns:
+            signatures.add(_primary_key_signature(table.name, columns))
+        for foreign_key in inspector.get_foreign_keys(table.name):
+            options = foreign_key.get("options") or {}
+            signatures.add(
+                _foreign_key_signature(
+                    table.name,
+                    tuple(foreign_key["constrained_columns"]),
+                    foreign_key["referred_table"],
+                    tuple(foreign_key["referred_columns"]),
+                    _normalize_ondelete(options.get("ondelete")),
+                )
+            )
+    return signatures
+
+
+def _primary_key_signature(table: str, columns: Sequence[str]) -> str:
+    """主键的语义签名：只有表名与列（不含约束名，PG 对匿名主键自动起名 `<表>_pkey`）。"""
+    return f"PRIMARY KEY {table}({', '.join(columns)})"
+
+
+def _foreign_key_signature(
+    table: str,
+    columns: Sequence[str],
+    target_table: str,
+    target_columns: Sequence[str],
+    ondelete: str,
+) -> str:
+    """外键的语义签名：本地列 → 目标表(目标列) + ON DELETE。
+
+    `ondelete` 必须进签名：它决定「删 user 时消息会不会跟着走」。从 `CASCADE` 变成 `NO ACTION`
+    之后外键照样存在、写入照样成功，只是删除会失败或留下永远查不到也删不掉的孤儿行——
+    这是最容易在改表时被「顺手」改掉、又完全没有运行期症状的一处。
+    """
+    return (
+        f"FOREIGN KEY {table}({', '.join(columns)}) "
+        f"REFERENCES {target_table}({', '.join(target_columns)}) ON DELETE {ondelete}"
+    )
+
+
+def _normalize_ondelete(value: str | None) -> str:
+    """把 ondelete 归一成可比较的形式。
+
+    PostgreSQL 反射回来的是 `NO ACTION`（没写 ondelete 时），而模型侧是 `None`；大小写也不保证
+    （`ondelete="cascade"` 是合法声明）。不归一化的话，一个完全正确的库会被判成漂移、起不来。
+    """
+    return (value or "NO ACTION").upper()
 
 
 async def _missing_indexes() -> list[tuple[str, str]]:
