@@ -14,9 +14,10 @@
     uv run python scripts/rotate_provider_keys.py
     # 3) 真正写库
     uv run python scripts/rotate_provider_keys.py --apply
-    # 4) 输出里不再有「解不开」的行后，删掉 PROVIDER_KEY_SECRET_PREVIOUS
+    # 4) 试运行退出码为 0（既无待重加密、也无解不开的行）后，删掉 PROVIDER_KEY_SECRET_PREVIOUS
 
-退出码：0 全部就绪（含试运行且无待办）；1 有行解不开、写库失败，或执行期间被后台修改而跳过。
+退出码：0 全部就绪（含试运行且无待办）；1 试运行仍有待重加密的行、有行解不开、
+写库失败，或执行期间被后台修改而跳过。
 
 必须走原始 SQL：经过 `EncryptedText` 后读到的是明文，分不清「没配密钥」与「已经是当前密钥」
 （见 `app/db/maintenance.audit_provider_key_decryption` 的同一理由）。
@@ -167,7 +168,17 @@ async def run(args: argparse.Namespace) -> int:
         # 写回是「先读后写」：中间被后台改过的行会被乐观锁跳过（多跑一次就好），
         # 但先把话说在前面，省得把一次轮换拆成两趟。
         print("  执行期间请在管理后台停止修改提供商密钥。", file=sys.stderr)
-        return EXIT_OK if not broken else EXIT_FAILED
+        # 为什么有待办就不能返回 0：模块文档约定 0 = 全部就绪（含试运行且无待办）。
+        # 预发检查会先跑一次试运行，若这里返回 0，运维会当成「可以删 PROVIDER_KEY_SECRET_PREVIOUS」；
+        # 而删掉之后，那些还没重加密的行就永久解不开（旧密钥是它们唯一的解密凭据），
+        # 只能到管理后台逐条重填。所以只要还有待办，试运行就必须返回非 0。
+        if pending:
+            print(
+                f"错误：还有 {len(pending)} 行待重加密（本次是试运行，尚未写库），不能视为就绪。"
+                "确认无误后加 --apply 真正写库。",
+                file=sys.stderr,
+            )
+        return EXIT_OK if not broken and not pending else EXIT_FAILED
 
     if pending:
         try:
