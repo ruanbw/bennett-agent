@@ -16,6 +16,8 @@
 
 from __future__ import annotations
 
+from collections.abc import AsyncIterator
+
 import pytest
 from pydantic_ai import Agent, DeferredToolRequests, Tool
 from pydantic_ai.messages import (
@@ -24,11 +26,15 @@ from pydantic_ai.messages import (
     ModelResponse,
     TextPart,
     ToolCallPart,
+    ToolReturnPart,
     UserPromptPart,
 )
-from pydantic_ai.models.function import DeltaToolCall, FunctionModel
+from pydantic_ai.models.function import AgentInfo, DeltaToolCall, FunctionModel
+from pydantic_ai.models.test import TestModel
+from pydantic_ai.usage import RunUsage
 
-from app.schemas.chat import ChatMessage
+from app.runtime.permissions import AgentRunDeps
+from app.schemas.chat import ChatMessage, ReplayedToolCall
 from app.services.approval_flow import build_approval_event
 from app.services.chat_service import build_resume_results_for, convert_chat_history
 from app.tools.approval import (
@@ -39,6 +45,11 @@ from app.tools.approval import (
     requires_approval,
 )
 from app.tools.registry import RiskLevel
+
+#: 假模型流式函数能吐的两种增量：纯文本，或「第 N 个调用」的参数分片。
+#: 写成别名是为了让签名与 `pydantic_ai.models.function.StreamFunctionDef` 对齐——
+#: `object` 不行，那让整个假模型与真协议脱钩，改协议时不会报错。
+StreamChunk = str | dict[int, DeltaToolCall]
 
 
 # ---------------------------------------------------------------------
@@ -73,7 +84,9 @@ async def test_gate_blocks_a_tool_without_risk_metadata():
     from app.tools.approval import ApprovalGate, ApprovalRequired
 
     gate = ApprovalGate()
-    ctx = RunContext(deps=None, model=None, usage=None)
+    # `deps` 必须是 `AgentRunDeps`：闸门从它读授权集合，传 None 会让用例测的是兜底路径
+    # 而不是真实路径。`model`/`usage` 是 `RunContext` 的必填项，用测试替身填上。
+    ctx = RunContext(deps=AgentRunDeps(), model=TestModel(), usage=RunUsage())
 
     with pytest.raises(ApprovalRequired):
         await gate.before_tool_execute(
@@ -139,22 +152,22 @@ def _build_agent(
     risk: RiskLevel = RiskLevel.DANGEROUS,
     *,
     permissions: tuple[str, ...] = (),
-) -> Agent[None, str | DeferredToolRequests]:
+) -> Agent[AgentRunDeps, str | DeferredToolRequests]:
     """装配一个「第一轮调用工具、看到结果后收尾」的假模型 Agent。"""
 
-    def model_fn(messages: list[ModelMessage], info: object) -> ModelResponse:  # noqa: ANN401
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         """非流式版本：`run()` 与续跑都用它（不需要增量）。"""
         for message in messages:
             for part in message.parts:
-                if getattr(part, "part_kind", "") == "tool-return":
+                if isinstance(part, ToolReturnPart):
                     return ModelResponse(parts=[TextPart(f"已完成：{part.content}")])
         return ModelResponse(parts=[ToolCallPart("write_tool", {"thing_id": 7}, tool_call_id="call-fixed")])
 
-    def stream_fn(messages: list[ModelMessage], info: object) -> object:  # noqa: ANN401
-        async def gen():
+    def stream_fn(messages: list[ModelMessage], info: AgentInfo) -> AsyncIterator[StreamChunk]:
+        async def gen() -> AsyncIterator[StreamChunk]:
             for message in messages:
                 for part in message.parts:
-                    if getattr(part, "part_kind", "") == "tool-return":
+                    if isinstance(part, ToolReturnPart):
                         yield f"已完成：{part.content}"
                         return
             # 还没有结果：发起调用
@@ -179,9 +192,12 @@ def _build_agent(
     )
     return Agent(
         FunctionModel(model_fn, stream_function=stream_fn),
+        # 显式给 deps_type：`_write_tool` 没有 `RunContext` 形参，靠推断只会得到 `object`，
+        # 而闸门读的是 `ctx.deps.permissions`。给上之后每条 `run()` 也必须带 deps。
+        deps_type=AgentRunDeps,
         tools=[tool],
         capabilities=[ApprovalGate()],
-        output_type=str | DeferredToolRequests,
+        output_type=[str, DeferredToolRequests],
     )
 
 
@@ -199,7 +215,7 @@ async def test_dangerous_tool_is_not_executed_without_approval():
     """
     agent = _build_agent(RiskLevel.DANGEROUS)
 
-    result = await agent.run("删掉 7")
+    result = await agent.run("删掉 7", deps=AgentRunDeps())
 
     assert isinstance(result.output, DeferredToolRequests)
     assert EXECUTED == []
@@ -210,7 +226,7 @@ async def test_read_only_tool_runs_without_approval():
     """只读工具不被拦：多问一次只会让用户觉得系统啰嗦。"""
     agent = _build_agent(RiskLevel.READ_ONLY)
 
-    result = await agent.run("删掉 7")
+    result = await agent.run("删掉 7", deps=AgentRunDeps())
 
     assert isinstance(result.output, str)
     assert EXECUTED == [{"thing_id": 7}]
@@ -262,7 +278,7 @@ async def test_approved_tool_executes_exactly_once():
     在批量操作上会翻倍。
     """
     agent = _build_agent()
-    first = await agent.run("删掉 7")
+    first = await agent.run("删掉 7", deps=AgentRunDeps())
     assert EXECUTED == []
 
     history = first.all_messages()
@@ -270,6 +286,7 @@ async def test_approved_tool_executes_exactly_once():
     assert pending == {"call-fixed"}
 
     second = await agent.run(
+        deps=AgentRunDeps(),
         message_history=history,
         deferred_tool_results=build_resume_results_for({"call-fixed": True}, history),
     )
@@ -282,10 +299,11 @@ async def test_approved_tool_executes_exactly_once():
 async def test_denied_tool_never_executes():
     """拒绝：工具一次都不跑，模型收到「被拒绝」而不是「工具坏了」。"""
     agent = _build_agent()
-    first = await agent.run("删掉 7")
+    first = await agent.run("删掉 7", deps=AgentRunDeps())
 
     history = first.all_messages()
     second = await agent.run(
+        deps=AgentRunDeps(),
         message_history=history,
         deferred_tool_results=build_resume_results_for({"call-fixed": False}, history),
     )
@@ -300,14 +318,14 @@ async def test_missing_decision_counts_as_denial():
     反过来的话，用户关掉页面就等于批准了一次删除。这是这一层最重要的默认值。
     """
     agent = _build_agent()
-    first = await agent.run("删掉 7")
+    first = await agent.run("删掉 7", deps=AgentRunDeps())
     history = first.all_messages()
 
     results = build_resume_results_for({}, history)
 
     assert results is not None
     assert EXECUTED == []
-    second = await agent.run(message_history=history, deferred_tool_results=results)
+    second = await agent.run(deps=AgentRunDeps(), message_history=history, deferred_tool_results=results)
     assert EXECUTED == [], "空决定必须等价于拒绝"
     assert isinstance(second.output, str)
 
@@ -350,14 +368,16 @@ def test_all_deferred_ids_is_empty_for_resolved_history():
 
 def test_resume_results_is_none_for_empty_approvals():
     """不是续跑时返回 None：不能让 pydantic-ai 以为这是续跑。"""
-    history = [ModelRequest(parts=[UserPromptPart(content="hi")])]
+    # 显式标成 `list[ModelMessage]`：`list` 是不变的，元素写成 `ModelRequest` 就赋不进
+    # 接受 `list[ModelMessage]` 的形参（真实调用方传的也是混合列表）。
+    history: list[ModelMessage] = [ModelRequest(parts=[UserPromptPart(content="hi")])]
 
     assert build_resume_results_for({}, history) is None
 
 
 def test_resume_results_is_none_when_nothing_pending():
     """历史里没有悬空调用：按普通请求处理，不要因为多出无主决定而报错。"""
-    history = [ModelRequest(parts=[UserPromptPart(content="hi")])]
+    history: list[ModelMessage] = [ModelRequest(parts=[UserPromptPart(content="hi")])]
 
     assert build_resume_results_for({"call-1": True}, history) is None
 
@@ -376,7 +396,7 @@ def test_tool_calls_are_restored_into_one_response():
         ChatMessage(
             role="assistant",
             content="好的，我来删。",
-            tool_calls=[{"tool_call_id": "c1", "tool_name": "delete_doc", "args": '{"id": 42}'}],
+            tool_calls=[ReplayedToolCall(tool_call_id="c1", tool_name="delete_doc", args='{"id": 42}')],
         ),
     ]
 
@@ -389,7 +409,9 @@ def test_tool_calls_are_restored_into_one_response():
     response = history[1]
     kinds = [part.part_kind for part in response.parts]
     assert kinds == ["text", "tool-call"]
-    assert response.parts[1].args == {"id": 42}
+    tool_call = response.parts[1]
+    assert isinstance(tool_call, ToolCallPart)
+    assert tool_call.args == {"id": 42}
 
 
 def test_resuming_requires_a_final_tool_call():
@@ -412,7 +434,7 @@ def test_broken_tool_args_are_skipped_not_fatal():
         ChatMessage(
             role="assistant",
             content="",
-            tool_calls=[{"tool_call_id": "c1", "tool_name": "delete_doc", "args": "{not json"}],
+            tool_calls=[ReplayedToolCall(tool_call_id="c1", tool_name="delete_doc", args="{not json")],
         ),
     ]
 
@@ -427,13 +449,17 @@ def test_empty_tool_args_become_empty_dict():
     messages = [
         ChatMessage(role="user", content="执行"),
         ChatMessage(
-            role="assistant", content="", tool_calls=[{"tool_call_id": "c1", "tool_name": "no_args", "args": ""}]
+            role="assistant",
+            content="",
+            tool_calls=[ReplayedToolCall(tool_call_id="c1", tool_name="no_args", args="")],
         ),
     ]
 
     _, history = convert_chat_history(messages, resuming=True)
 
-    assert history[1].parts[0].args == {}
+    part = history[1].parts[0]
+    assert isinstance(part, ToolCallPart)
+    assert part.args == {}
 
 
 # ---------------------------------------------------------------------
@@ -489,6 +515,10 @@ def test_approval_event_reads_tool_metadata_from_the_catalog():
             assert name == "sandbox_reset"
             return ("重置后已装的依赖与文件都会丢", RiskLevel.DANGEROUS)
 
+        def describe_permissions(self, name: str) -> tuple[list[str], list[str]]:
+            # 协议要求两个方法都在；这条用例只关心说明与等级。
+            return ([], [])
+
     event = build_approval_event(requests, catalog=_Catalog())
 
     assert event.tool_calls[0].description == "重置后已装的依赖与文件都会丢"
@@ -502,6 +532,9 @@ def test_unknown_tool_still_gets_an_approval_event():
     class _Catalog:
         def describe(self, name: str) -> tuple[str, RiskLevel | None]:
             return ("", None)
+
+        def describe_permissions(self, name: str) -> tuple[list[str], list[str]]:
+            return ([], [])
 
     event = build_approval_event(requests, catalog=_Catalog())
 
@@ -595,8 +628,12 @@ def test_request_rejects_approvals_for_unknown_calls():
 
     with pytest.raises(ValueError, match="不在本次对话历史中"):
         ChatRequest(
-            messages=[{"role": "user", "content": "hi"}],
+            messages=[ChatMessage(role="user", content="hi")],
             approvals={"ghost": True},
+            # 与用例无关，但合成签名里是必填项
+            reasoning_effort=None,
+            context_anchor=None,
+            session_id=None,
         )
 
 
@@ -605,13 +642,16 @@ def test_request_allows_assistant_final_message_when_resuming():
     from app.schemas.chat import ChatRequest
 
     request = ChatRequest(
+        reasoning_effort=None,
+        context_anchor=None,
+        session_id=None,
         messages=[
-            {"role": "user", "content": "删掉退款政策"},
-            {
-                "role": "assistant",
-                "content": "",
-                "tool_calls": [{"tool_call_id": "c1", "tool_name": "delete_doc", "args": "{}"}],
-            },
+            ChatMessage(role="user", content="删掉退款政策"),
+            ChatMessage(
+                role="assistant",
+                content="",
+                tool_calls=[ReplayedToolCall(tool_call_id="c1", tool_name="delete_doc", args="{}")],
+            ),
         ],
         approvals={"c1": True},
     )
@@ -626,10 +666,13 @@ def test_request_still_requires_user_final_message_otherwise():
 
     with pytest.raises(ValueError, match="最后一条消息必须是 user 消息"):
         ChatRequest(
+            reasoning_effort=None,
+            context_anchor=None,
+            session_id=None,
             messages=[
-                {"role": "user", "content": "hi"},
-                {"role": "assistant", "content": "hello"},
-            ]
+                ChatMessage(role="user", content="hi"),
+                ChatMessage(role="assistant", content="hello"),
+            ],
         )
 
 
@@ -641,7 +684,7 @@ def test_tool_calls_only_allowed_on_assistant_messages():
         ChatMessage(
             role="user",
             content="hi",
-            tool_calls=[{"tool_call_id": "c1", "tool_name": "x", "args": "{}"}],
+            tool_calls=[ReplayedToolCall(tool_call_id="c1", tool_name="x", args="{}")],
         )
 
 
@@ -654,7 +697,8 @@ def test_replayed_tool_calls_are_capped():
             role="assistant",
             content="",
             tool_calls=[
-                {"tool_call_id": f"c{i}", "tool_name": "x", "args": "{}"} for i in range(MAX_REPLAYED_TOOL_CALLS + 1)
+                ReplayedToolCall(tool_call_id=f"c{i}", tool_name="x", args="{}")
+                for i in range(MAX_REPLAYED_TOOL_CALLS + 1)
             ],
         )
 
@@ -674,7 +718,7 @@ async def test_write_permission_is_not_granted_by_default():
     """默认授权只有 read + network：没传 deps 时写入仍要审批。"""
     agent = _build_agent(RiskLevel.SAFE_WRITE, permissions=("write",))
 
-    result = await agent.run("删掉 7")
+    result = await agent.run("删掉 7", deps=AgentRunDeps())
 
     assert isinstance(result.output, DeferredToolRequests)
     assert EXECUTED == []
@@ -684,7 +728,7 @@ def test_approval_event_only_shows_permissions_that_are_still_missing():
     """已授予的权限不该出现在「本次会话允许」里：授了也解决不了这次拦截。"""
     requests = DeferredToolRequests(approvals=[ToolCallPart("sandbox_exec", {"command": "ls"}, tool_call_id="c5")])
 
-    event = build_approval_event(requests, granted_permissions={"execute"})
+    event = build_approval_event(requests, granted_permissions=frozenset({"execute"}))
 
     call = event.tool_calls[0]
     assert call.permissions == []
