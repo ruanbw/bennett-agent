@@ -201,6 +201,12 @@ async def sandbox_exec(ctx: RunContext[None], command: str, timeout_s: int = DEF
         if unusable:
             return unusable
         assert lease.provider_ref is not None  # _unusable_reason 已排除 ref 为空的租约
+        # 必须在**命令开始前**刷一次活动时间，不能只在结束后记：回收循环只看 `last_activity`
+        # （`lease.py:find_destroyable`），而一条命令可以跑几分钟。只在结束后记录时，
+        # 「用户关了页面（心跳停）+ agent 还在跑长命令」会让那台机器在命令执行到一半时被当成
+        # 空闲资源销毁，模型拿到的是一个莫名其妙的失败，用户丢的是正在跑的任务。
+        # `lease_service.touch` 内部吞掉写库失败（见其 docstring）：统计失败不该挡住执行。
+        await lease_service.touch(lease.id)
         result = await provider.exec(
             lease.provider_ref,
             cleaned,

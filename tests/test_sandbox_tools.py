@@ -75,8 +75,10 @@ class FakeProvider:
 
     name = "fake"
 
-    def __init__(self) -> None:
+    def __init__(self, events: list[str] | None = None) -> None:
         self.calls: list[str] = []
+        #: 与租约替身共用的时间线：`exec` 之前有没有发生 `touch` 是一条**顺序**断言。
+        self.events: list[str] = events if events is not None else []
         self.created: list[SandboxSpec] = []
         self.execs: list[dict[str, Any]] = []
         self.writes: list[dict[str, Any]] = []
@@ -90,6 +92,7 @@ class FakeProvider:
 
     async def create(self, spec: SandboxSpec) -> SandboxHandle:
         self.calls.append("create")
+        self.events.append("create")
         self.created.append(spec)
         self._seq += 1
         return SandboxHandle(ref=f"fake-{self._seq}", ready_ms=5)
@@ -104,6 +107,7 @@ class FakeProvider:
         owner_tag: str | None = None,
     ) -> ExecResult:
         self.calls.append("exec")
+        self.events.append("exec")
         self.execs.append(
             {
                 "ref": ref,
@@ -167,7 +171,7 @@ class FakeLeaseService:
     会话 id 只是「最后是谁在用」的归因。
     """
 
-    def __init__(self) -> None:
+    def __init__(self, events: list[str] | None = None) -> None:
         #: 每用户一台：user_id → 活动租约。
         self.active: dict[uuid.UUID, FakeLease] = {}
         #: 全部租约（含已销毁的），供断言看状态迁移。
@@ -177,6 +181,8 @@ class FakeLeaseService:
         #: 审计记录：命令文本、退出码、耗时、截断后的输出。
         self.commands: list[dict[str, Any]] = []
         self.touched: list[str] = []
+        #: 与 provider 替身共用的事件时间线：验「exec 之前刷过一次活动时间」这个顺序。
+        self.events: list[str] = events if events is not None else []
         self._seq = 0
 
     # --- 供工具层调用 -------------------------------------------------
@@ -198,6 +204,7 @@ class FakeLeaseService:
 
     async def touch(self, lease_id: str) -> None:
         self.touched.append(lease_id)
+        self.events.append("touch")
 
     async def record_command(
         self,
@@ -208,6 +215,7 @@ class FakeLeaseService:
         output_head: str,
         truncated: bool,
     ) -> None:
+        self.events.append("record_command")
         self.commands.append(
             {
                 "lease_id": lease_id,
@@ -261,6 +269,8 @@ class Env:
     leases: FakeLeaseService
     user_id: uuid.UUID
     session_id: str
+    #: provider 与租约替身共用的调用时间线（`create` / `touch` / `exec` / `record_command` / …）。
+    events: list[str]
 
 
 @pytest.fixture
@@ -270,13 +280,14 @@ def env(monkeypatch) -> Env:
     工具层只管「拿租约 / 记一次执行 / 标记失败」这类业务语义，怎么落库是 lease 层的事；
     把那一层换掉，工具层的行为（寻址、审计、重置）照样能验。
     """
-    provider = FakeProvider()
+    events: list[str] = []
+    provider = FakeProvider(events=events)
     # runtime_checkable 的 Protocol：假件漏实现一个方法时这里立刻失败，而不是等到某个
     # 分支第一次被走到。
     assert isinstance(provider, SandboxProvider)
     sandbox_service.set_provider_for_tests(provider)
 
-    fake_leases = FakeLeaseService()
+    fake_leases = FakeLeaseService(events=events)
     for name in (
         "ensure_for_scope",
         "touch",
@@ -293,6 +304,7 @@ def env(monkeypatch) -> Env:
             leases=fake_leases,
             user_id=uuid.uuid4(),
             session_id=f"sess_{uuid.uuid4().hex}",
+            events=events,
         )
     finally:
         sandbox_service.set_provider_for_tests(None)
@@ -420,6 +432,37 @@ async def test_exec_records_one_command_audit_row(env: Env):
     assert row["duration_ms"] == 7
     assert row["truncated"] is False
     assert row["output_head"] and "line-1" in row["output_head"]
+
+
+async def test_exec_touches_activity_before_running_the_command(env: Env):
+    """执行**开始前**必须刷一次活动时间。
+
+    空闲回收只按 `last_activity` 判定（`lease.py:find_destroyable`），而一条命令可以跑几分钟。
+    只在结束后记时，「用户关了页面（心跳停）+ agent 还在跑长命令」会让机器在命令跑到一半被销毁：
+    模型拿到一个无因由的失败，用户丢掉正在跑的任务。这里断言的是**顺序**，不是「有没有记」——
+    只在结束后记（`record_command`）同样会留下 `touched` 非空的假阳性。
+    """
+    with sandbox_scope(env.user_id, env.session_id):
+        await sandbox_exec(None, "python3 long_task.py")
+
+    assert "touch" in env.events, "exec 前必须刷新一次活动时间"
+    assert env.events.index("touch") < env.events.index("exec"), "touch 必须在命令开始之前"
+    # 结束后的原逻辑不变：审计仍然写一条（`record_command` 顺带刷新活动时间）。
+    assert env.events.count("touch") == 1
+    assert env.events.count("record_command") == 1
+    assert env.events == ["create", "touch", "exec", "record_command"]
+
+
+async def test_exec_touches_activity_even_when_the_command_fails(env: Env):
+    """命令失败也要先刷过活动时间：失败同样意味着「这台机器有人在用」，
+    而失败路径更不该让机器在下一次重试之前被回收掉。"""
+    env.provider.exec_error = SandboxError("boom")
+
+    with sandbox_scope(env.user_id, env.session_id):
+        text = await sandbox_exec(None, "false")
+
+    assert "执行环境暂时不可用" in text
+    assert env.events.index("touch") < env.events.index("exec")
 
 
 async def test_exec_marks_audit_row_truncated_for_big_output(env: Env):
