@@ -62,6 +62,15 @@ export const NOTICE_PREFIX = '> ⚠️ **'
 export const PARTIAL_FLUSH_INTERVAL_MS = 800
 
 /**
+ * 输入框草稿的落盘防抖（ms）。
+ *
+ * 每次按键都要读整份草稿表（`JSON.parse`）、改一条、再整份写回（`JSON.stringify`）：
+ * 上限 20 条 × 单条 8000 字符，最坏每键约 160 KB 的序列化量。中文输入法下这会被感知为
+ * 字符输入延迟。300ms 足够覆盖连续输入，又在切会话/发送/关页面这些关键节点强制写。
+ */
+export const DRAFT_WRITE_DEBOUNCE_MS = 300
+
+/**
  * 渲染通知的合并窗口（ms）。
  *
  * store 在每个增量事件后都要通知订阅者，但同一帧内渲染多次毫无意义。取 16ms ≈ 一帧：

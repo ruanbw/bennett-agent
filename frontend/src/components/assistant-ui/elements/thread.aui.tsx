@@ -58,6 +58,7 @@ import {
 import { ComposerStats } from "@/components/ComposerStats";
 import { useCopyToClipboard } from "@/hooks/use-copy-to-clipboard";
 import { messageTextForCopy } from "@/lib/message-copy";
+import { DRAFT_WRITE_DEBOUNCE_MS } from "@/lib/constants";
 import { describeCompactionNotice } from "@/lib/run-error";
 import { describeErrorHint, readKnownErrorCode } from "@/lib/run-error";
 import { describeCooldown, remainingCooldownMs } from "@/lib/rate-limit-cooldown";
@@ -569,6 +570,57 @@ const Composer: FC<{
   // 草稿按会话存：切走再回来、或刷新页面，正在组织的那句话都还在。
   // 草稿是增强手段——取不到 storage 时（隐私模式）读为空、写静默失败，不打扰用户。
   const sessionId = useChatSessionId();
+
+  // 草稿落盘：每次按键都整份 JSON 读写一遍草稿表（见 `composer-draft.writeDraft`），
+  // 中文输入法下能被感知成字符延迟。改成防抖写 + 关键节点强制写：卸载、pagehide、
+  // 发送与清空（后两处必须立刻生效，否则重新进入会话会回填已经发出去的内容）。
+  const draftTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const draftPendingRef = useRef<{ sessionId: string | null; text: string } | null>(null);
+
+  const flushDraft = useCallback(() => {
+    if (draftTimerRef.current !== null) {
+      clearTimeout(draftTimerRef.current);
+      draftTimerRef.current = null;
+    }
+    const pending = draftPendingRef.current;
+    draftPendingRef.current = null;
+    if (pending?.sessionId) writeDraft(getDraftStorage(), pending.sessionId, pending.text);
+  }, []);
+
+  const scheduleDraft = useCallback(
+    (targetSessionId: string | null, text: string) => {
+      if (!targetSessionId) return;
+      draftPendingRef.current = { sessionId: targetSessionId, text };
+      if (draftTimerRef.current !== null) return;
+      draftTimerRef.current = setTimeout(() => {
+        draftTimerRef.current = null;
+        flushDraft();
+      }, DRAFT_WRITE_DEBOUNCE_MS);
+    },
+    [flushDraft]
+  );
+
+  /** 立刻清掉某会话的草稿；顺带丢掉还没落盘的待写，否则它会把已清掉的内容写回去。 */
+  const clearDraft = useCallback((targetSessionId: string | null) => {
+    if (!targetSessionId) return;
+    if (draftPendingRef.current?.sessionId === targetSessionId) {
+      draftPendingRef.current = null;
+      if (draftTimerRef.current !== null) {
+        clearTimeout(draftTimerRef.current);
+        draftTimerRef.current = null;
+      }
+    }
+    writeDraft(getDraftStorage(), targetSessionId, "");
+  }, []);
+
+  useEffect(() => {
+    // 关页面/刷新时补一次：防抖窗口里丢掉的那几百毫秒不该变成「丢了一句草稿」
+    window.addEventListener("pagehide", flushDraft);
+    return () => {
+      window.removeEventListener("pagehide", flushDraft);
+      flushDraft();
+    };
+  }, [flushDraft]);
   const aui = useAui();
   const restoredFor = useRef<string | null>(null);
   useEffect(() => {
@@ -603,7 +655,7 @@ const Composer: FC<{
   useEffect(() => {
     const next = { sessionId, empty: composerEmpty };
     if (shouldClearDraft(lastComposer.current, next)) {
-      writeDraft(getDraftStorage(), sessionId, "");
+      clearDraft(sessionId);
     }
     lastComposer.current = next;
   }, [composerEmpty, sessionId]);
@@ -639,7 +691,7 @@ const Composer: FC<{
         // 之间有一小段窗口（用户在这期间切走会话，effect 就不会跑了）。发送失败时文本
         // 仍在输入框里，用户继续改一个字就会重新落草稿——代价远小于「已发出的内容又
         // 回到输入框」。
-        writeDraft(getDraftStorage(), sessionId, "");
+        clearDraft(sessionId);
       }}
       // 附件入口已禁用，但拖拽/粘贴仍可能绕过按钮；不要静默丢弃，也不让浏览器直接
       // 打开被拖进来的文件。真正支持附件时，这里要改成交给 AttachmentDropzone。
@@ -696,8 +748,8 @@ const Composer: FC<{
             notify("info", attachmentUnsupportedMessage(e.clipboardData.files.length));
           }}
           onChange={(e) => {
-            // 每次改动都落一次草稿；清空即删除条目（发送成功后输入框会清空）
-            writeDraft(getDraftStorage(), sessionId, e.target.value);
+            // 防抖落草稿（清空即删除条目）；发送成功与切会话会立刻 flush
+            scheduleDraft(sessionId, e.target.value);
           }}
           onKeyDown={(e) => {
             if (blocked && e.key === "Enter" && !e.shiftKey) {
