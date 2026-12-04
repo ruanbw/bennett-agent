@@ -13,10 +13,9 @@ from sqlalchemy.orm import Mapped, mapped_column
 
 from app.db.base import Base, enum_check
 from app.db.session_cache import (
+    _session_cache_backfill,
     _session_cache_delete,
-    _session_cache_get,
-    _session_cache_is_revoked,
-    _session_cache_set,
+    _session_cache_get_checked,
 )
 from app.roles import ALL_ROLES, ROLE_USER, Role
 
@@ -64,10 +63,10 @@ def hash_access_token(token: str) -> str:
 class HashedAccessTokenDatabase(SQLAlchemyAccessTokenDatabase):
     """写入摘要、**只**按摘要查询，并用 Redis 做 cache-aside 热缓存。
 
-    库是权威：撤销先删库再删缓存，进程崩溃时的缓存残留由短 TTL（默认 60s）兜住。
-    但「删键」本身挡不住**迟到回填**（见下面 `get_by_token` 的第二道标记检查），所以撤销会在
-    Redis 里留一个 TTL 比缓存更长的 `session_revoked:<摘要>` 标记。键是摘要而非原始 token，
-    Redis 被读也拿不到可回放的令牌。
+    库是权威：撤销先删库再写缓存墓碑，进程崩溃时的缓存残留由短 TTL（默认 60s）兜住。
+    撤销用的是**同一个缓存键上的墓碑值**：命中路径一次 GET 同时回答「是否撤销」与「行内容」，
+    回填路径用 SET NX + 墓碑判断，堵住「库读成功 → 撤销 → 回填」的复活窗口。键是摘要而非
+    原始 token，Redis 被读也拿不到可回放的令牌。
 
     不接受明文 token 查询：历史上的「摘要查不到就按原文再查一次」兼容分支已移除。原因是
     库里的摘要本身是 43 字符 base64url，和 `secrets.token_urlsafe()` 生成的 token 形状一致；
@@ -79,12 +78,11 @@ class HashedAccessTokenDatabase(SQLAlchemyAccessTokenDatabase):
 
     async def get_by_token(self, token: str, max_age=None):  # noqa: ANN001, ANN201
         hashed = hash_access_token(token)
-        # 撤销标记优先于缓存：登出/改密/踢人时先写标记再删键，所以「键还在、会话其实已经没了」
-        # 这段窗口里命中缓存也必须判失败——否则撤销要等缓存 TTL（默认 60 秒）才生效。
-        if await _session_cache_is_revoked(hashed):
+        # 一次 GET 同时拿到「是否已撤销」与「缓存行」：命中路径因此只有一个 RTT（原先 EXISTS +
+        # GET 是两个），而「墓碑在、行也在」本来就是自相矛盾的状态，拆开读只会多一次往返。
+        revoked, cached = await _session_cache_get_checked(hashed)
+        if revoked:
             return None
-
-        cached = await _session_cache_get(hashed)
         if cached is not None:
             return cached
 
@@ -93,12 +91,11 @@ class HashedAccessTokenDatabase(SQLAlchemyAccessTokenDatabase):
         row = await super().get_by_token(hashed, max_age)
         if row is None:
             return None
-        # 回填前**再查一次**标记：库查询是 await，这期间用户完全可能刚好登出/改密（删行 + 写标记 +
-        # 删键）。少了这一次检查，本次请求会把刚被删除的会话写回 Redis，撤销于是被「复活」到一个
-        # TTL（默认 60 秒）之后——这正是「登出立即生效」此前有 60 秒漏洞的原因。
-        if await _session_cache_is_revoked(hashed):
+        # 回填用 SET NX：库查询是 await，这期间用户完全可能刚好登出/改密（写墓碑）。NX 失败后
+        # 再 GET 一次判断是不是墓碑——是就拒绝本次会话，不是（别的请求刚回填的有效行）就继续。
+        # 撤销与回填在 Redis 单线程下只有两种顺序，两种都得到正确结果，不存在中间窗口。
+        if not await _session_cache_backfill(hashed, row):
             return None
-        await _session_cache_set(hashed, row)
         return row
 
     async def delete(self, access_token) -> None:  # noqa: ANN001

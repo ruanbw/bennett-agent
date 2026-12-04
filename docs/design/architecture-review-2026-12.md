@@ -46,7 +46,7 @@
 ## 3. 瓶颈（按三条路径）
 
 **每轮对话（TTFT 之前有 4 个串行往返）：**
-1. 会话缓存 GET（`db/session_cache.py`）——本轮撤销标记又加了 2 次检查，建议用一次 pipeline/Lua 合并；
+1. 会话缓存 GET（`db/session_cache.py`）——已合并成「单键墓碑 + 一次 GET」：撤销状态与缓存行同一次读取；
 2. 限流 Lua（`rate_limit/limiter.py`）；
 3. 模型快照 1–2 次查库（`model_service/registry.py`，注释明确不缓存）；
 4. 在途流 Lua（`rate_limit/inflight.py`）。
@@ -82,4 +82,4 @@
 - 多值 upsert、Redis pub/sub 唤醒、服务端历史权威：都需要改协议或迁移，本轮只给方案与优先级。
 - 前端 workspace 化去重 604 行：结构性重构，收益是维护成本而非运行性能。
 - step-up 权限认证：产品级改动，本轮只把默认上限收紧。
-- `session_revoked` 两次额外 Redis 检查尚未 pipeline 合并：单次约 0.2ms，列在 TTFT 优化项里。
+- 会话撤销的 Redis 往返已从「命中 2 次、未命中 4 次」压到「命中 1 次、未命中 2 次」：撤销写成同一个缓存键上的墓碑，回填用 SET NX + 墓碑判断（单键、Cluster 安全、无查后写窗口）。
