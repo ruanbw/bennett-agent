@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import Awaitable, Callable
 
 from fastapi import APIRouter, Response, status
 from fastapi.responses import PlainTextResponse
@@ -22,8 +23,18 @@ logger = logging.getLogger(__name__)
 
 router = APIRouter(tags=["ops"])
 
-#: readiness 探测数据库的超时（秒）：太长会被探针判超时，失败原因就变成「探针慢」而不是「数据库慢」。
-READY_DB_TIMEOUT_SECONDS = 2.0
+#: 每一项就绪检查的预算（秒）。四项**并发**跑，所以探针最坏也就在这个量级；
+#: 串行的话最坏是四项相加，探针自己的 `timeoutSeconds`（通常 3~5s）会先到，
+#: 于是「依赖真挂了」与「探针跑不完」在监控上无法区分。
+READY_CHECK_TIMEOUT_SECONDS = 2.0
+
+#: 兼容旧名字（文档与外部脚本引用过）。语义已从「数据库超时」扩成「每项超时」。
+READY_DB_TIMEOUT_SECONDS = READY_CHECK_TIMEOUT_SECONDS
+
+#: `required` 判定里算「通过」的状态。`disabled` 必须算通过：那一项本来就没启用
+#: （例如没开沙箱时的对象存储），把它当成失败会让整站永久 503，而响应体里写着
+#: `disabled`——看起来像「没启用」，不像故障。
+_REQUIRED_PASSING = frozenset({"ok", "disabled"})
 
 
 @router.get(
@@ -66,28 +77,17 @@ async def health_ready(response: Response) -> dict[str, object]:
     """
     required = required_dependencies()
 
-    # 用 `wait_for`：`asyncio.timeout` 是 3.11 才有的，本项目最低支持 3.10。
-    async def ping_db() -> None:
-        async with engine.connect() as connection:
-            await connection.execute(text("SELECT 1"))
-
-    try:
-        await asyncio.wait_for(ping_db(), timeout=READY_DB_TIMEOUT_SECONDS)
-        database: dict[str, object] = {"status": "ok"}
-    except (TimeoutError, asyncio.TimeoutError):
-        logger.warning("readiness 检查超时（数据库 %.1fs 内无响应）", READY_DB_TIMEOUT_SECONDS)
-        database = {"status": "unavailable", "reason": "timeout"}
-    except Exception:  # noqa: BLE001 - 任何 DB 故障都归成「不可用」
-        logger.warning("readiness 检查失败：数据库不可用", exc_info=True)
-        database = {"status": "unavailable", "reason": "unavailable"}
-
-    checks: dict[str, dict[str, object]] = {
-        "database": database,
-        "redis": await redis_health_detail(timeout=READY_DB_TIMEOUT_SECONDS),
-        "storage": await _storage_health(),
-        "provider_keys": await _provider_keys_health(),
-    }
-    failed_required = [name for name in required if str(checks[name].get("status")) != "ok"]
+    # 四项并发：串行时最坏耗时是相加，而对象存储的 `head_bucket` 读超时是 60s×3 次重试，
+    # 能把探针拖到分钟级——编排器只会看到「探针超时」，看不出是存储慢。
+    names = ("database", "redis", "storage", "provider_keys")
+    results = await asyncio.gather(
+        _bounded("database", _database_health),
+        _bounded("redis", lambda: redis_health_detail(timeout=READY_CHECK_TIMEOUT_SECONDS)),
+        _bounded("storage", _storage_health),
+        _bounded("provider_keys", _provider_keys_health),
+    )
+    checks: dict[str, dict[str, object]] = dict(zip(names, results, strict=True))
+    failed_required = [name for name in required if str(checks[name].get("status")) not in _REQUIRED_PASSING]
     if failed_required:
         response.status_code = status.HTTP_503_SERVICE_UNAVAILABLE
         overall = "not_ready"
@@ -97,6 +97,32 @@ async def health_ready(response: Response) -> dict[str, object]:
         overall = "ready"
 
     return {"status": overall, "required": sorted(required), **checks}
+
+
+async def _bounded(
+    name: str,
+    check: Callable[[], Awaitable[dict[str, object]]],
+) -> dict[str, object]:
+    """在预算内跑一项检查，并把任何失败收敛成一条结果（探针不该抛给编排器）。
+
+    超时记 `unavailable` 而不是「健康」：那是「这次没答上来」，不是「这项没问题」。
+    用 `wait_for` 而不是 `asyncio.timeout`：后者是 3.11 才有的，本项目最低支持 3.10。
+    """
+    try:
+        return await asyncio.wait_for(check(), timeout=READY_CHECK_TIMEOUT_SECONDS)
+    except (TimeoutError, asyncio.TimeoutError):
+        logger.warning("readiness 检查超时（%s 在 %.1fs 内无响应）", name, READY_CHECK_TIMEOUT_SECONDS)
+        return {"status": "unavailable", "reason": "timeout"}
+    except Exception:  # noqa: BLE001 - 任何故障都归成「这项不可用」
+        logger.warning("readiness 检查失败：%s 不可用", name, exc_info=True)
+        return {"status": "unavailable", "reason": "unavailable"}
+
+
+async def _database_health() -> dict[str, object]:
+    """`SELECT 1`：只验「连得上、能执行」，不查业务表。"""
+    async with engine.connect() as connection:
+        await connection.execute(text("SELECT 1"))
+    return {"status": "ok"}
 
 
 async def _provider_keys_health() -> dict[str, object]:
@@ -193,4 +219,4 @@ def _format_float(value: float) -> str:
     return repr(value)
 
 
-__all__ = ["READY_DB_TIMEOUT_SECONDS", "router"]
+__all__ = ["READY_CHECK_TIMEOUT_SECONDS", "READY_DB_TIMEOUT_SECONDS", "router"]

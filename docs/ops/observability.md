@@ -23,7 +23,7 @@ description: 健康探针、Prometheus 指标名与标签、请求 ID 传递、�
 
 | 检查项 | 怎么判 | 失败时 |
 | --- | --- | --- |
-| `database` | `SELECT 1`，超时 `READY_DB_TIMEOUT_SECONDS = 2.0` 秒 | `{"status": "unavailable", "reason": "timeout"\|"unavailable"}` |
+| `database` | `SELECT 1`，每项预算 `READY_CHECK_TIMEOUT_SECONDS = 2.0` 秒 | `{"status": "unavailable", "reason": "timeout"\|"unavailable"}` |
 | `redis` | `redis_health_detail(timeout=2.0)`，不泄露连接串 | `{"status": "unavailable", "reason": "timeout"\|异常类名}` |
 | `storage` | 对象存储健康检查；未开沙箱时显式报 `disabled` | `{"status": "unavailable", "reason": "not_configured"\|"error"}` |
 | `provider_keys` | 逐条试解提供商 API Key | `{"status": "degraded", "reason": "undecryptable", "providers": [...]}`；自检抛异常时是 `{"status": "unknown", "reason": "error"}` |
@@ -31,7 +31,9 @@ description: 健康探针、Prometheus 指标名与标签、请求 ID 传递、�
 判定规则：
 
 - `required` 里的依赖（`READINESS_REQUIRED_DEPENDENCIES`，默认 `database`）有任一失败 → **503**，整体 `not_ready`。
-- 其余依赖失败 → 整体 `degraded`，**仍然返回 200**。`storage` 的 `disabled` 不算失败。
+- 其余依赖失败 → 整体 `degraded`，**仍然返回 200**。
+- `disabled`（例如没开沙箱时的 `storage`）在任何情况下都算通过，**包括被写进 `required` 时**：
+  那一档本来就没启用，判它失败会让整站永久 503，而响应体里还写着 `disabled`——看着像「没启用」，不像故障。
 - 全部正常 → `ready`。
 
 `provider_keys` 不参与 `required` 判定：它只影响对话，算成不健康会让「只有模型调用失败」的实例被整体摘流。`READINESS_REQUIRED_DEPENDENCIES` 认 `database`/`redis`/`storage`/`provider_keys` 四个名字，写错名字会被忽略并打一条 WARNING——写错一个词不该让启动失败，但也不能静默当成「不用检查」。
