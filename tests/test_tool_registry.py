@@ -58,6 +58,30 @@ def test_registry_enabled_checker_resilience():
     assert reg.build_tools() == []
 
 
+def test_sandbox_file_tools_budget_for_machine_creation():
+    """读写文件的外层超时必须与 `sandbox_exec` 同口径（含建机预算）。
+
+    两个工具内部都会 `ensure_for_scope` → 建机，而冷启动拉镜像可能远超 60s。外层超时先触发时
+    pydantic-ai 直接取消这次调用：取消打在 `create` 中间，机器可能已经建出来、租约却停在
+    `provisioning`（`lease.py` 里最难回收的中间态），留下一台没人认领的孤儿机器。
+    """
+    from app.services.sandbox.base import MAX_EXEC_TIMEOUT_S
+    from app.tools import (
+        SANDBOX_TOOL_TIMEOUT_SECONDS,
+        sandbox_exec_tool,
+        sandbox_read_file_tool,
+        sandbox_write_file_tool,
+    )
+
+    assert SANDBOX_TOOL_TIMEOUT_SECONDS > MAX_EXEC_TIMEOUT_S, "含建机预算必须大于单条命令的上限"
+    for tool in (sandbox_write_file_tool, sandbox_read_file_tool):
+        assert tool.timeout == SANDBOX_TOOL_TIMEOUT_SECONDS
+        # 写死 60 的那一版就是这么来的：它只按「写一个文件很快」估，没算建机。
+        assert tool.timeout != 60.0
+        # 与 exec 同口径：同一台机器上的三种操作不该有三套超时。
+        assert tool.timeout == sandbox_exec_tool.timeout
+
+
 def test_registry_build_tools_filters_by_enabled_state():
     """`build_tools` 只挂启用的工具——这是 `agent_factory` 依赖的装配契约。"""
     reg = ToolRegistry()

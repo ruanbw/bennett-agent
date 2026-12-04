@@ -191,7 +191,11 @@ def _register_all(registry: ToolRegistry) -> None:
             "适合把脚本、配置或用户给的数据落成文件，再用 sandbox_exec 跑它。路径必须是以 "
             "/home/sandbox/workspace 开头的绝对路径。"
         ),
-        timeout=60.0,
+        # 与 exec 同口径：这个工具内部也要 `ensure_for_scope` → 建机，冷启动拉镜像可能远超 60s。
+        # 外层超时短于建机时间时，取消会打在 `create` 中间——机器可能已经建出来了，而租约停在
+        # `provisioning`（`lease.py` 里最难回收的那个中间态），于是留下一台没人认领的孤儿机器。
+        # 所以用含建机与传输余量的 `SANDBOX_TOOL_TIMEOUT_SECONDS`，不写一个看起来更快的 60。
+        timeout=SANDBOX_TOOL_TIMEOUT_SECONDS,
         enabled_checker=is_sandbox_enabled,
     )(_raw_sandbox_write_file)
 
@@ -205,7 +209,9 @@ def _register_all(registry: ToolRegistry) -> None:
             "截断的二进制或 JSON 会让你在坏文件上继续推理）。大文件请用 sandbox_exec 配合 "
             "head/tail/grep 分段看。"
         ),
-        timeout=60.0,
+        # 同上：读文件也要先建机（`ensure_for_scope`）。60s 会把一次冷启动的读文件报成超时，
+        # 并且取消打在 `create` 中间时留下孤儿机器。
+        timeout=SANDBOX_TOOL_TIMEOUT_SECONDS,
         enabled_checker=is_sandbox_enabled,
     )(_raw_sandbox_read_file)
 
