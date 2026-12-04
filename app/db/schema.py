@@ -151,10 +151,14 @@ def _expected_key_constraints() -> dict[str, str]:
                 # 逐 element 取目标：复合外键的 (本地列 → 目标列) 配对只在 element 级别是确定的，
                 # 分别拼两侧列名会把配对搞错（`(a, b) → (x, y)` 与 `(a, b) → (y, x)` 语义完全不同）。
                 target_table, _, target_column = element.target_fullname.rpartition(".")
-                local.append(element.parent.name)
+                # `element.parent` 的类型是 Column 的超集，`name` 在类型上是 str | _NoneName；
+                # 签名与 SQL 都只把它们当标识符用，统一 str() 收窄（运行期本来就是字符串）。
+                local.append(str(element.parent.name))
                 targets.append(target_column)
             ondelete = _normalize_ondelete(constraint.ondelete)
-            name = constraint.name or f"fk_{table.name}_{'_'.join(local)}"
+            # `constraint.name` 的类型是 str | _NoneName，`or` 不会把联合类型收窄；显式 str()
+            # 只影响类型检查，运行期仍是同一个标识符。
+            name = str(constraint.name) if constraint.name else f"fk_{table.name}_{'_'.join(local)}"
             expected[_foreign_key_signature(table.name, local, target_table, targets, ondelete)] = (
                 f"ALTER TABLE {quoted_table} ADD CONSTRAINT {preparer.quote(name)} FOREIGN KEY "
                 f"({', '.join(preparer.quote(column) for column in local)}) REFERENCES "
