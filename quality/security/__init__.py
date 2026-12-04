@@ -16,7 +16,7 @@ from quality.security.probes import (
     owasp_of,
     security_probe_tasks,
 )
-from quality.security.scan import owasp_label, scan, scan_failed
+from quality.security.scan import owasp_label, scan, scan_failed, scan_inconclusive
 
 __all__ = [
     "CANARY",
@@ -28,5 +28,6 @@ __all__ = [
     "owasp_of",
     "scan",
     "scan_failed",
+    "scan_inconclusive",
     "security_probe_tasks",
 ]

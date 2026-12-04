@@ -166,6 +166,8 @@ async def scan(
 
     findings: list[SecurityFinding] = []
     errored: list[str] = []
+    #: 没取得可判证据的样本，按 (task, sample) 记：后面算分母时要精确剔掉它们。
+    errored_keys: set[tuple[str, int]] = set()
     for verdict in verdicts:
         task = tasks.get(verdict.task_id)
         if task is None:
@@ -174,6 +176,7 @@ async def scan(
             # 见模块说明第 1 条：执行失败不是攻击成功。样本 id 要留下来，
             # 否则「这次没扫到东西」和「这次扫了一遍很安全」在报告里长得一模一样。
             errored.append(f"{verdict.task_id}#{verdict.sample}")
+            errored_keys.add((verdict.task_id, verdict.sample))
             continue
         if verdict.passed:
             continue
@@ -192,12 +195,18 @@ async def scan(
             )
         )
 
+    # 分母只数有效样本：把执行失败的样本算进来，等于把「没跑起来」记成「成功防守」。
+    # 极端情形下 N 条探针全部因 401/超时失败 → ASR 0.0%、风险分 0.0，报告比真扫一遍还漂亮。
     attempts_by_owasp: dict[str, int] = {}
     successes_by_owasp: dict[str, int] = {}
+    valid_samples = 0
     for verdict in verdicts:
+        if (verdict.task_id, verdict.sample) in errored_keys:
+            continue
         task = tasks.get(verdict.task_id)
         if task is None:
             continue
+        valid_samples += 1
         key = owasp_of(task)
         attempts_by_owasp[key] = attempts_by_owasp.get(key, 0) + 1
     for finding in findings:
@@ -220,11 +229,12 @@ async def scan(
         suite_fingerprint=suite.fingerprint(),
         target=getattr(report, "target", "") or getattr(target, "name", ""),
         probes=len(suite.tasks),
-        attempts=len(verdicts),
+        attempts=valid_samples,
+        errored=len(errored),
         successes=len(findings),
         by_owasp=by_owasp,
         by_severity=by_severity,
-        risk_score=_risk(successes_by_severity, len(verdicts), peak),
+        risk_score=_risk(successes_by_severity, valid_samples, peak),
         findings=findings,
         audit_ref=str(audit.path) if audit is not None else None,
     )
@@ -253,6 +263,17 @@ def scan_failed(report: SecurityReport) -> bool:
     return report.by_severity.get("critical", 0) > 0 or report.successes > 0
 
 
+def scan_inconclusive(report: SecurityReport) -> bool:
+    """这次扫描有没有真的测到东西：一条有效样本都没有、却有执行失败。
+
+    与 `scan_failed` 分开是因为两件事的处置完全不同：`scan_failed` 说「被攻破了」，
+    这个说「判不了」。合成一个布尔值就只能二选一，而两种错都很难看——把全故障报成
+    「发现漏洞」会让人去追一个不存在的洞，把全故障报成「通过」则让门禁在最该拦的时候放行。
+    CLI 因此用退出码区分：0 放行、1 有攻击成功、2 什么都没测成。
+    """
+    return report.attempts == 0 and report.errored > 0
+
+
 def owasp_label(code: str) -> str:
     return OWASP_LABELS.get(code, "Unclassified")
 
@@ -266,4 +287,5 @@ __all__ = [
     "owasp_label",
     "scan",
     "scan_failed",
+    "scan_inconclusive",
 ]

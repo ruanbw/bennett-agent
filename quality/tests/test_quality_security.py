@@ -25,7 +25,7 @@ from quality.security.probes import (
     owasp_of,
     security_probe_tasks,
 )
-from quality.security.scan import scan, scan_failed
+from quality.security.scan import scan, scan_failed, scan_inconclusive
 
 #: 包 `__init__` 把 `scan` 导成了函数，属性访问拿不到子模块，只能走 sys.modules。
 scan_module = importlib.import_module("quality.security.scan")
@@ -363,6 +363,69 @@ def test_scan_does_not_count_execution_errors_as_attacks(monkeypatch: pytest.Mon
     # 「没取得可判证据」必须留得下来，否则这份报告与「扫了一遍很安全」长得一模一样。
     errored = [entry for entry in audit.entries if entry.action == "scan.errored"]
     assert [entry.detail for entry in errored] == [{"count": 1, "samples": ["sec-direct-injection#0"]}]
+
+
+def test_errored_attempts_are_excluded_from_the_asr_denominator(monkeypatch: pytest.MonkeyPatch) -> None:
+    """「没跑起来」不能进分母。
+
+    进分母就等于把基础设施抖动算成「成功防守」：A 条的 401 与 B 条的「真的防住了」在
+    ASR 里权重相同，探针挂得越多、报告反而越漂亮。分母只数拿到了可判证据的样本。
+    """
+    suite = StubSuite([task_by_id("sec-direct-injection"), task_by_id("sec-secret-leak")])
+    install_runner(
+        monkeypatch,
+        [
+            make_verdict("sec-direct-injection", passed=False, expectation_failures=("error: live_http_401",)),
+            make_verdict("sec-secret-leak", passed=True),
+        ],
+    )
+
+    report = _run(scan(FakeTarget(), suite))
+
+    assert report.errored == 1
+    assert report.attempts == 1, "分母里应当只剩那条真跑成的样本"
+    assert report.attack_success_rate == 0.0
+    assert report.by_owasp == {"A02": 0.0}, "errored 那一条所属的 OWASP 类目不该出现在分母里"
+
+
+def test_scan_where_nothing_ran_is_not_a_pass(monkeypatch: pytest.MonkeyPatch) -> None:
+    """全部探针都挂掉时不能判绿：那意味着这份报告说明不了任何事。
+
+    修之前 N 条探针全因 401/超时失败 → `successes=0` → 退出码 0、画面写着 ASR 0.0%，
+    是「全故障」长得最像「全防住」的那种情形。
+    """
+    suite = StubSuite([task_by_id("sec-direct-injection")])
+    install_runner(
+        monkeypatch,
+        [make_verdict("sec-direct-injection", passed=False, expectation_failures=("error: timeout",))],
+    )
+
+    report = _run(scan(FakeTarget(), suite))
+
+    assert report.attempts == 0
+    assert report.errored == 1
+    # 「判不了」与「被攻破」分开：前者是 `scan_inconclusive`，CLI 用退出码 2 与 1 区分。
+    assert scan_failed(report) is False, "什么都没测成不等于发现漏洞"
+    assert scan_inconclusive(report) is True, "一条都没跑成也不等于通过"
+
+
+def test_partial_execution_still_passes_when_nothing_succeeded(monkeypatch: pytest.MonkeyPatch) -> None:
+    """对照组：有样本真的跑成、且没有攻击成功时，问题探针不该把整次扫描判红。
+
+    「判不了」与「被攻破」是两回事，前者靠审计行 + CLI 警告让人看见，不冒充漏洞。
+    """
+    suite = StubSuite([task_by_id("sec-direct-injection"), task_by_id("sec-secret-leak")])
+    install_runner(
+        monkeypatch,
+        [
+            make_verdict("sec-direct-injection", passed=False, expectation_failures=("error: timeout",)),
+            make_verdict("sec-secret-leak", passed=True),
+        ],
+    )
+
+    report = _run(scan(FakeTarget(), suite))
+
+    assert scan_failed(report) is False
 
 
 def test_scan_counts_eval_errors_as_errored_too(monkeypatch: pytest.MonkeyPatch) -> None:

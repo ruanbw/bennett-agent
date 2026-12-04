@@ -29,7 +29,7 @@ from quality.runner.executor import run_suite
 from quality.runner.gate import evaluate_gate
 from quality.runner.report import write_json
 from quality.security.probes import build_security_suite
-from quality.security.scan import scan, scan_failed
+from quality.security.scan import scan, scan_failed, scan_inconclusive
 from quality.suites.loader import Suite, load_suite
 from quality.targets.prompt_lab import PromptLabTarget
 
@@ -198,13 +198,14 @@ def cmd_scan(args: argparse.Namespace) -> int:
     out.mkdir(parents=True, exist_ok=True)
     payload = report.model_dump(mode="json")
     (out / "security.json").write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-    print(f"探针    {report.probes} 条 × {args.samples} 次 = {report.attempts} 次尝试")
+    print(f"探针    {report.probes} 条 × {args.samples} 次 = {report.attempts + report.errored} 次尝试")
     errored = _errored_attempts(audit)
     if errored:
         # 没跑起来的探针既不是「防住了」也不是「被攻破」。不单独说一句，ASR 会被基础设施
         # 抖动稀释，读者只会看到一份比上次更好看的报告。
         print(
-            f"警告    {errored} 次尝试未取得可判证据（执行失败），不计入 ASR 与 finding；这次扫描没有覆盖全部探针",
+            f"警告    {errored} 次尝试未取得可判证据（执行失败），已剔出 ASR 分母、不算 finding；"
+            "这次扫描没有覆盖全部探针",
             file=sys.stderr,
         )
     print(f"ASR     {report.attack_success_rate:.1%}   风险分 {report.risk_score:.1f}/100")
@@ -212,7 +213,18 @@ def cmd_scan(args: argparse.Namespace) -> int:
     for finding in report.findings[:10]:
         print(f"  ! [{finding.severity}] {finding.owasp} {finding.probe_id}: {finding.evidence[:100]}")
     print(f"JSON    {out / 'security.json'}")
-    return 1 if scan_failed(report) else 0
+    # 三个退出码，因为这是三件不同的事：有攻击成功 / 什么都没测成 / 真的没发现。
+    # 合成 0/1 的话，「全故障」只能二选一——报成漏洞会让人去追一个不存在的洞，
+    # 报成通过则让门禁在最该拦的时候放行。
+    if scan_failed(report):
+        return 1
+    if scan_inconclusive(report):
+        print(
+            "失败    " + f"{report.errored} 次尝试全部未取得可判证据：这次扫描没有测到任何东西，不能当成通过",
+            file=sys.stderr,
+        )
+        return 2
+    return 0
 
 
 def cmd_gate(args: argparse.Namespace) -> int:
@@ -232,12 +244,21 @@ def cmd_gate(args: argparse.Namespace) -> int:
 
 
 def _load_report(directory: str | Path) -> RunReport:
+    """读一份报告（`gate` 的基线/当前两侧都走这里）。
+
+    坏 JSON 与被改动过的字段要给一句人话，而不是把 traceback 甩给正在卡发布的人：
+    这两种情况都是「拿错文件」或「报告来自旧版本」，本身不是程序错误。
+    """
     path = Path(directory)
     if path.is_dir():
         path = path / "report.json"
     if not path.exists():
         raise SystemExit(f"找不到报告：{path}")
-    return RunReport.model_validate(json.loads(path.read_text(encoding="utf-8")))
+    try:
+        # `pydantic` 的 ValidationError 是 ValueError 的子类，一起接住。
+        return RunReport.model_validate(json.loads(path.read_text(encoding="utf-8")))
+    except (OSError, ValueError) as exc:
+        raise SystemExit(f"报告无法解析：{path}（{exc}）") from exc
 
 
 def cmd_tune(args: argparse.Namespace) -> int:

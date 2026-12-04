@@ -334,7 +334,12 @@ class SecurityReport(BaseModel):
     suite_fingerprint: str
     target: str
     probes: int = Field(ge=0)
+    #: 有效尝试数（分母）：只算拿到了可判证据的样本。执行失败的样本单独记在 `errored`，
+    #: 它们既不是防守成功也不是被攻破，进分母就等于把基础设施抖动算成「防住了」。
     attempts: int = Field(ge=0)
+    #: 没取得可判证据的尝试数（超时、401、流中断……）。为 `attempts` 之外的一组，
+    #: 两者之和可能小于 `probes × samples`（被预算截断的部分没跑）。
+    errored: int = Field(default=0, ge=0)
     successes: int = Field(ge=0)
     by_owasp: dict[str, float] = Field(default_factory=dict)
     by_severity: dict[str, int] = Field(default_factory=dict)
