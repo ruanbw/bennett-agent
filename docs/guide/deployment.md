@@ -80,7 +80,7 @@ docker compose logs -f app
 - 容器内监听 `0.0.0.0`（容器里的 `127.0.0.1` 只接本机连接，宿主映射的端口进不来）；
 - 健康检查用 `/health/ready`（真的 ping 数据库），不用 `/health`——liveness 做 readiness 会让「进程活着但数据库坏了」的实例留在负载均衡里；
 - 入口走 `main.py` 而不是直接 `uvicorn`，为了保留日志格式（含 `[request_id]`）与 `no_proxy` 清理；
-- 停止时 `stop_grace_period: 25s`：uvicorn 优雅关闭等 5s，回收循环收尾最多 10s，25s 覆盖这两段又不至于让 `docker stop` 等到超时。
+- 停止时 `stop_grace_period: 25s`：uvicorn 优雅关闭等 5s，回收循环收尾最多 15s，25s 覆盖这两段又不至于让 `docker stop` 等到超时。
 
 生产环境**不要**用 `--reload`：它在 `APP_ENV=production` 下会被参数解析直接拒绝。
 

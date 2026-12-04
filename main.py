@@ -61,19 +61,17 @@ async def _run_all(host: str, port: int) -> None:
     """一条命令跑全套：API + 沙箱回收。
 
     必须共用一个事件循环：engine、限流器、Redis 都是进程级单例，连接绑在创建它的 loop 上，起子进程就是两份连接池。
-    停机顺序不能反：`serve()` 返回后才置 `stop`，否则正在销毁的沙箱会停在 `destroying`，没有任何代码能回收它。
+    回收循环本身不在这里起：它挂在 `app.server:lifespan`，所以 `uvicorn app.server:app` 直启也
+    拿得到，且停机时由 lifespan 等它把手上的销毁跑完（顺序靠 lifespan 保证，不靠本函数）。
     """
     import uvicorn
 
     from app.db import engine
     from app.services.http_client import close_http_client
     from app.services.redis_client import close_redis
-    from app.services.sandbox.reaper import run_reaper
 
     # 建库脚本不在这里跑：`app.server:lifespan` 已经跑了一次，且它覆盖 `uvicorn app.server:app` 直启的路径。
     # 两处都跑等于每次启动多一轮全表 DDL 与锁，纯粹是浪费。
-    stop = asyncio.Event()
-    loops = [asyncio.create_task(run_reaper(stop), name="sandbox-reaper")]
     server = uvicorn.Server(
         uvicorn.Config(
             "app.server:app",
@@ -100,11 +98,6 @@ async def _run_all(host: str, port: int) -> None:
     try:
         await server.serve()
     finally:
-        stop.set()
-        # 给它们一点时间把手上的活收尾；超时也不阻塞退出（SIGKILL 兜底）。
-        await asyncio.wait(loops, timeout=10)
-        for task in loops:
-            task.cancel()
         try:
             await close_redis()
         except Exception:  # noqa: BLE001 - 收尾失败不遮蔽其他清理

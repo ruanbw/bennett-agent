@@ -95,7 +95,7 @@ description: 文档别处没直接回答的 15 个问题：会话镜像与回放
 
 ### 重启后端会掐断正在进行的对话吗？
 
-会。优雅关闭只等 5 秒（`timeout_graceful_shutdown=5`），远小于单轮 600 秒的预算，在飞的 SSE 会被中止，前端按不完整收尾。历史不受影响——浏览器 IndexedDB 与服务端镜像都还在，重连后下一轮用客户端回放的历史继续。停机顺序也是刻意的：先等 `serve()` 返回再置回收循环的 stop，正在销毁的沙箱租约不会停在 `destroying` 没人管。
+会。优雅关闭只等 5 秒（`timeout_graceful_shutdown=5`），远小于单轮 600 秒的预算，在飞的 SSE 会被中止，前端按不完整收尾。历史不受影响——浏览器 IndexedDB 与服务端镜像都还在，重连后下一轮用客户端回放的历史继续。停机顺序也是刻意的：`serve()` 返回后 lifespan 先置回收循环的 stop，并等当前这一轮跑完（最多 15s），所以正在销毁的沙箱租约不会被半路掐断、停在 `destroying` 没人管。
 
 依据：`main.py:_run_all`、`frontend/src/lib/chat-transport.ts`。一轮对话的时间预算见[一轮对话的链路](../design/request-lifecycle.md)。
 

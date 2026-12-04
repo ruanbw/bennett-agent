@@ -38,6 +38,11 @@ logger = logging.getLogger(__name__)
 #: 再小只是白扫表，再大则「静置 10 分钟回收」会变成「静置 15 分钟」。
 REAP_INTERVAL_SECONDS = 60
 
+#: 回收权租约的 Redis 键尾缀与 TTL。TTL 必须 > 间隔：拿到租约的进程每轮续期，
+#: 而它崩溃后最多等 3 轮就有别人接手——否则「两个进程同时回收」和「没人回收」都会发生。
+REAPER_LEASE_KEY_SUFFIX = "sandbox:reaper:leader"
+REAPER_LEASE_TTL_SECONDS = REAP_INTERVAL_SECONDS * 3
+
 
 @dataclass(slots=True)
 class ReapSummary:
@@ -122,14 +127,41 @@ async def reap_once(*, now: datetime | None = None, provider: SandboxProvider | 
     return summary
 
 
+async def _acquire_reaper_lease(instance_id: str) -> bool:
+    """抢回收权：拿到（或已经持有）返回 True。
+
+    为什么需要它：回收循环有两个启动点（`main.py` 的常驻任务与 `app.server:lifespan`），
+    以 `python main.py` 启动时两个都在跑。`mark_destroying` 是条件 UPDATE，双跑不会重复
+    销毁同一台，但两轮扫描会把同样的机器各查一遍、日志也重复。
+
+    Redis 不可用时**照常回收**：回收是清理资源，停手比重复跑更危险（机器会一直占配额）。
+    """
+    key = f"{settings.redis_key_prefix}:{REAPER_LEASE_KEY_SUFFIX}"
+    try:
+        redis = get_redis()
+        if await redis.set(key, instance_id, nx=True, ex=REAPER_LEASE_TTL_SECONDS):
+            return True
+        if await redis.get(key) == instance_id:
+            await redis.expire(key, REAPER_LEASE_TTL_SECONDS)
+            return True
+        return False
+    except Exception:  # noqa: BLE001 - 见 docstring
+        logger.warning("回收：取不到 Redis 租约，本轮照常回收（可能与其它进程重复扫）", exc_info=True)
+        return True
+
+
 async def run_reaper(stop: asyncio.Event) -> None:
     """worker 里的常驻循环。`stop` 由 SIGTERM 置位，等当前这一轮跑完再退。"""
+    instance_id = uuid.uuid4().hex
     logger.info("沙箱回收循环启动（间隔 %ss）", REAP_INTERVAL_SECONDS)
     while not stop.is_set():
-        try:
-            await reap_once()
-        except Exception:  # noqa: BLE001 - 一轮失败不该让循环退出，否则再也不回收
-            logger.warning("沙箱回收失败（下一轮重试）", exc_info=True)
+        if not await _acquire_reaper_lease(instance_id):
+            logger.debug("回收：另一个进程持有回收权，本轮跳过")
+        else:
+            try:
+                await reap_once()
+            except Exception:  # noqa: BLE001 - 一轮失败不该让循环退出，否则再也不回收
+                logger.warning("沙箱回收失败（下一轮重试）", exc_info=True)
         try:
             # 用 wait_for 而不是 sleep：收到停机信号时能立刻退出，不用等满 60 秒。
             await asyncio.wait_for(stop.wait(), timeout=REAP_INTERVAL_SECONDS)

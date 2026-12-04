@@ -27,7 +27,7 @@ Bennett Agent 是一个长驻进程：一条 HTTP 服务 + 一条常驻后台回
 
 这条回路必须常驻。触发条件是「没人发请求了」，挂在请求路径上就永远不会触发。销毁失败不是终态：租约落成 `destroy_failed`，下一轮回收会重新抢它；只有机器真的被 provider 确认销毁才写 `destroyed`。
 
-它跑在 `python main.py` 起的那个进程里。直接 `uvicorn app.server:app` 只会起 API，回收循环不存在——`/health` 仍然是 200，症状要等机器堆满才出现。
+它挂在 `app.server:lifespan` 里，所以 `python main.py` 与 `uvicorn app.server:app` 两种启动方式都有回收循环。回收权用一条 Redis 租约（`sandbox:reaper:leader`，TTL 3 个间隔）互斥：两个进程同时跑时只有一个真的回收，持有者每轮续期，它崩了最多 3 轮就有别人接手。Redis 不可用时**照常回收**（`mark_destroying` 是条件 UPDATE，重复扫描不会重复销毁）——回收是清理资源，停手比重复跑更危险。
 
 ### 3. 同步长轮询回路
 

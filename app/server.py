@@ -3,6 +3,7 @@
 前端由 Vite 独立运行（`cd frontend && npm run dev`），经 `VITE_API_BASE_URL` 直连本服务。
 """
 
+import asyncio
 import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -27,6 +28,7 @@ from app.prompts import prompt_manager
 from app.services.http_client import close_http_client
 from app.services.model_service import seed_default_provider
 from app.services.redis_client import close_redis
+from app.services.sandbox.reaper import run_reaper
 from app.version import APP_VERSION
 
 logger = logging.getLogger(__name__)
@@ -114,9 +116,27 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     await _ensure_object_storage()
     await _discover_mcp_tools()
 
+    # 回收循环必须挂在 lifespan 里，而不是只挂在 `main.py`：以 `uvicorn app.server:app`
+    # 直启时（文档里存在这条路径）没有任何进程回收，租约停在 ready 且 provider_ref 指向
+    # 已被 provider 超时杀掉的机器，之后每次 exec 都是「执行环境不存在」，而且**永远不会
+    # 重建**，节点池配额只增不减。两个启动点同时跑也安全：`run_reaper` 靠 Redis 租约互斥。
+    stop_reaper = asyncio.Event()
+    reaper_task = asyncio.create_task(run_reaper(stop_reaper), name="sandbox-reaper")
+
     try:
         yield
     finally:
+        # 先停回收：停机的顺序是「不再接活 → 收尾」，而正在销毁的机器由 `main.py` 那条
+        # 任务在 serve() 返回后继续跑完（见那里的注释）。
+        stop_reaper.set()
+        try:
+            # 等当前这一轮回收跑完（通常 <5s）：正在销毁的机器不能被半路取消，否则租约停在
+            # `destroying`，要等 15 分钟才能被重抢。上限 15s 是为了和 `docker-compose.yml` 的
+            # `stop_grace_period: 25s`（5s 优雅关闭 + 15s 收尾）对齐。
+            await asyncio.wait_for(reaper_task, timeout=15)
+        except (asyncio.TimeoutError, asyncio.CancelledError):
+            reaper_task.cancel()
+
         # yield 点收到异常（上层取消）也要走到关闭，否则 httpx 客户端与连接池都会漏。
         try:
             await close_http_client()

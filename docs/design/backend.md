@@ -169,30 +169,35 @@ MCP 发现放在启动而不是第一轮：发现要建连，放到第一轮会�
 
 ## API 与回收共用一个事件循环
 
-`main.py` 的 `_run_all` 用 `asyncio.run` 起一个事件循环，同时跑两件事：
+`main.py` 的 `_run_all` 用 `asyncio.run` 起一个事件循环跑 uvicorn；沙箱回收循环挂在
+`app.server:lifespan`，所以 `python main.py` 与 `uvicorn app.server:app` 两条启动路径都有它：
 
 ```text
 asyncio.run(_run_all(...))
-  ├─ asyncio.create_task(run_reaper(stop))   # 沙箱空闲回收，间隔 60s
   └─ await server.serve()                     # uvicorn
+       └─ lifespan: create_task(run_reaper(stop))   # 沙箱空闲回收，间隔 60s
 ```
 
 必须共用一个 loop：数据库引擎、限流器、Redis 客户端都是进程级单例，
 连接绑在创建它的 loop 上，起子进程就是两份连接池。
+
+多个进程（或多个启动路径同时跑）时，回收权靠 Redis 租约互斥，见 [运维](../ops/index.md)。
 
 ### 停机顺序
 
 ```text
 serve() 返回
   ▼
-stop.set()                      # 先置位，让回收循环知道该退
+lifespan finally: stop.set()                    # 先置位，让回收循环知道该退
   ▼
-await asyncio.wait(loops, 10)   # 给回收循环 10s 收尾
+await wait_for(reaper_task, 15)                 # 等当前这一轮跑完（不能把销毁半路取消）
   ▼
-task.cancel()
+reaper_task.cancel()（只在超时时）
   ▼
 close_redis() → close_http_client() → engine.dispose()
 ```
+
+15 秒是为了和 `docker-compose.yml` 的 `stop_grace_period: 25s`（5s 优雅关闭 + 15s 收尾）对齐。
 
 `stop.set()` 必须在 `serve()` 返回之后：反过来的话，正在销毁的沙箱会停在 `destroying` 状态，
 没有任何代码能回收它。三个关闭动作各自 try/except，互不遮蔽。

@@ -307,3 +307,49 @@ async def test_ban_list_includes_destroy_failed_machines():
 
     assert [lease.id for lease in leases] == ["sbx_left_behind"]
     assert "'destroy_failed'" in _sql(session.statements[0])
+
+
+# ---------------------------------------------------------------------
+# 4. 回收权租约：两个启动点（main.py 与 lifespan）不会各扫一遍
+# ---------------------------------------------------------------------
+class _LeaseRedis:
+    """只实现租约用到的三个命令；语义按 Redis（`SET NX EX` / `GET` / `EXPIRE`）。"""
+
+    def __init__(self) -> None:
+        self.values: dict[str, str] = {}
+
+    async def set(self, key: str, value: str, *, nx: bool = False, ex: int | None = None) -> bool:
+        if nx and key in self.values:
+            return False
+        self.values[key] = value
+        return True
+
+    async def get(self, key: str) -> str | None:
+        return self.values.get(key)
+
+    async def expire(self, key: str, seconds: int) -> bool:
+        return key in self.values
+
+
+class _BrokenRedis:
+    async def set(self, *args: object, **kwargs: object) -> bool:
+        raise ConnectionError("redis down")
+
+
+async def test_reaper_lease_is_exclusive_and_renewable(monkeypatch):
+    """同一时刻只有一个进程回收；持有者续期后仍然是它。"""
+    redis = _LeaseRedis()
+    monkeypatch.setattr(reaper, "get_redis", lambda: redis)
+
+    assert await reaper._acquire_reaper_lease("a") is True
+    assert await reaper._acquire_reaper_lease("b") is False, "第二个进程不该同时回收"
+    assert await reaper._acquire_reaper_lease("a") is True
+
+    assert redis.values[f"{settings.redis_key_prefix}:{reaper.REAPER_LEASE_KEY_SUFFIX}"] == "a"
+
+
+async def test_reaper_still_runs_when_redis_is_down(monkeypatch):
+    """Redis 不可用时宁可重复扫，也不能停手：停手等于机器永远占着配额。"""
+    monkeypatch.setattr(reaper, "get_redis", lambda: _BrokenRedis())
+
+    assert await reaper._acquire_reaper_lease("a") is True
