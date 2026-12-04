@@ -48,6 +48,9 @@ DESTROY_USER_BANNED = "user_banned"
 DESTROY_USER_RESET = "user_reset"
 #: provider 侧销毁失败。独立原因，好让「机器还在、租约说没了」被一条 SQL 捞出来。
 DESTROY_ERROR = "error"
+#: provider 说这台机器已经不存在（`SandboxNotFound`）：既不是用户要求的重置，也不是我们拆的。
+#: 单独一个原因，运维才能把「机器自己没了」与「我们拆掉了」分开统计。
+DESTROY_VANISHED = "vanished"
 
 #: 唯一索引覆盖的状态：同一 `(user_id, session_id)` 同时最多一条；`paused` 也算活着，
 #: 它随时能恢复，同一会话再建一台会让用户看到两个 workspace。
@@ -469,6 +472,35 @@ async def mark_destroy_failed(
     await session.commit()
 
 
+async def mark_vanished(session: AsyncSession, lease_id: str, *, now: datetime | None = None) -> bool:
+    """`LIVE_STATES → destroyed`：provider 明确说这台机器已经不存在（`SandboxNotFound`）。返回是否改到。
+
+    机器被外部删掉（宿主机重启、节点池回收、控制面被硬杀）之后，租约仍停在 `ready`，
+    `get_active_lease` 会一直把同一台不存在的机器交回去，于是每次 exec 都失败——直到 600s 空闲回收
+    或 4h 硬上限，而用户看到的只有「请重试」。
+
+    为什么直接到 `destroyed` 而不绕 `destroying`：那个中间态的用途是「销毁权已被某个进程抢到、
+    机器可能还在跑」，而这里机器已经没了，没有第二个销毁者要争、也没有资源要还；多绕一步只会在
+    中途失败时留下一个既不是活动租约、也不会被重试的行。
+    为什么不是 `destroy_failed`：它在 `OPEN_STATES` 里，会继续占住该用户唯一的容量位
+    （`sandbox_max_per_user` 默认 1），下一次 exec 拿到的是「资源已满」——正是要修的那个死循环。
+    `destroyed` 既不在 `LIVE_STATES`（不再被复用）也不在 `OPEN_STATES`（不再占容量），下一次调用
+    就能重建。
+    """
+    claimed = await session.scalar(
+        update(SandboxLease)
+        .where(SandboxLease.id == lease_id, SandboxLease.state.in_(LIVE_STATES))
+        .values(
+            state=STATE_DESTROYED,
+            destroyed_at=now or datetime.now(timezone.utc),
+            destroy_reason=DESTROY_VANISHED,
+        )
+        .returning(SandboxLease.id)
+    )
+    await session.commit()
+    return claimed is not None
+
+
 async def record_command(
     session: AsyncSession,
     lease_id: str,
@@ -541,6 +573,7 @@ __all__ = [
     "DESTROY_SESSION_DELETED",
     "DESTROY_USER_BANNED",
     "DESTROY_USER_RESET",
+    "DESTROY_VANISHED",
     "HEARTBEAT_KEY_PREFIX",
     "LIVE_STATES",
     "OPEN_STATES",
@@ -564,6 +597,7 @@ __all__ = [
     "mark_destroy_failed",
     "mark_destroyed",
     "mark_destroying",
+    "mark_vanished",
     "new_lease_id",
     "record_command",
     "touch_activity",

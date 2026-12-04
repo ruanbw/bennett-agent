@@ -181,6 +181,8 @@ class FakeLeaseService:
         #: 审计记录：命令文本、退出码、耗时、截断后的输出。
         self.commands: list[dict[str, Any]] = []
         self.touched: list[str] = []
+        #: 被 `mark_vanished` 终结掉的租约 id（`SandboxNotFound` 的自愈路径）。
+        self.vanished: list[str] = []
         #: 与 provider 替身共用的事件时间线：验「exec 之前刷过一次活动时间」这个顺序。
         self.events: list[str] = events if events is not None else []
         self._seq = 0
@@ -246,6 +248,17 @@ class FakeLeaseService:
             lease.state = STATE_DESTROYED
             self.active.pop(lease.user_id, None)
 
+    async def mark_vanished(self, lease_id: str) -> None:
+        """provider 说机器已经不存在：租约直接终结（与 `lease.py:mark_vanished` 同语义）。
+
+        必须移出 `active`：`get_active_lease` 只认活动状态，留在里面就等于「下一次还是这台死机器」。
+        """
+        self.vanished.append(lease_id)
+        lease = self._find(lease_id)
+        if lease is not None:
+            lease.state = STATE_DESTROYED
+            self.active.pop(lease.user_id, None)
+
     # --- 内部 ---------------------------------------------------------
 
     def _find(self, lease_id: str) -> FakeLease | None:
@@ -294,6 +307,7 @@ def env(monkeypatch) -> Env:
         "record_command",
         "claim_for_reset",
         "mark_failed",
+        "mark_vanished",
         "finish_reset",
     ):
         monkeypatch.setattr(lease_service, name, getattr(fake_leases, name))
@@ -414,6 +428,43 @@ async def test_not_found_message_has_no_ownership_wording(env: Env):
     assert "执行环境不存在或已回收" in text
     for leaked in ("不属于", "无权", "越权", "权限", "forbidden", "permission", "fake-1", "deadbeef"):
         assert leaked not in text
+
+
+# ---------------------------------------------------------------------
+# ③b 机器被外部删掉：租约必须一起终结，否则「下次执行自动重建」是句谎话
+# ---------------------------------------------------------------------
+async def test_not_found_discards_the_lease_so_the_next_exec_rebuilds(env: Env):
+    """exec 撞 `SandboxNotFound` 之后，租约不许再以 `ready` 交回来。
+
+    不自愈的话 `get_active_lease` 每次都返回同一台不存在的机器，之后每次 exec 都失败——直到
+    600s 空闲回收或 4h 硬上限——而失败文案承诺的正是「下次执行会自动创建新环境」。
+    所以这里同时验两件事：租约被终结，以及那句承诺真的兑现（下一次拿到了另一台机器）。
+    """
+    env.provider.exec_error = SandboxNotFound("container fake-1 not found")
+
+    with sandbox_scope(env.user_id, env.session_id):
+        text = await sandbox_exec(None, "ls")
+        stale = env.leases.active.get(env.user_id)
+        env.provider.exec_error = None
+        await sandbox_exec(None, "ls")
+
+    assert "下次执行会自动创建新环境" in text
+    assert stale is None, "失效租约不许继续作为活动租约出现"
+    assert env.leases.vanished == [env.leases.all_leases[0].id]
+    assert [lease.state for lease in env.leases.all_leases] == [STATE_DESTROYED, STATE_READY]
+    assert len(env.provider.created) == 2
+    assert env.provider.execs[0]["ref"] != env.provider.execs[-1]["ref"]
+
+
+async def test_generic_failure_keeps_the_lease(env: Env):
+    """普通失败（后端抖一下、命令本身出错）不许终结租约：机器还在，扔掉它等于白付一次冷启动。"""
+    env.provider.exec_error = SandboxError("backend hiccup")
+
+    with sandbox_scope(env.user_id, env.session_id):
+        await sandbox_exec(None, "ls")
+
+    assert env.leases.vanished == []
+    assert env.leases.active[env.user_id].state == STATE_READY
 
 
 # ---------------------------------------------------------------------

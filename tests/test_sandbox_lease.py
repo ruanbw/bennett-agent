@@ -44,9 +44,11 @@ from app.services.sandbox.base import (
 from app.services.sandbox.lease import (
     DESTROY_HARD_TTL,
     DESTROY_IDLE,
+    DESTROY_VANISHED,
     LIVE_STATES,
     OPEN_STATES,
     STATE_DESTROY_FAILED,
+    STATE_DESTROYED,
     STATE_READY,
     DestroyCandidate,
     LeaseView,
@@ -81,6 +83,8 @@ class _RecordingSession:
         self._counts = list(counts or [])
         self._rows = list(rows or [])
         self.statements: list[object] = []
+        #: 写路径的提交次数：状态迁移必须立刻对其他 worker / 回收循环可见。
+        self.commits = 0
 
     async def scalar(self, statement: object) -> int | None:
         self.statements.append(statement)
@@ -89,6 +93,10 @@ class _RecordingSession:
     async def scalars(self, statement: object) -> _Rows:
         self.statements.append(statement)
         return _Rows(self._rows)
+
+    async def commit(self) -> None:
+        """只当「事务边界」用：本文件不连数据库，条件 UPDATE 改到了没有由 `counts` 预设。"""
+        self.commits += 1
 
 
 def _sql(statement: object) -> str:
@@ -319,6 +327,49 @@ async def test_ban_list_includes_destroy_failed_machines():
 
     assert [lease.id for lease in leases] == ["sbx_left_behind"]
     assert "'destroy_failed'" in _sql(session.statements[0])
+
+
+# ---------------------------------------------------------------------
+# 3b. 机器被外部删掉：租约落成 destroyed（不占容量、不再被复用）
+# ---------------------------------------------------------------------
+async def test_mark_vanished_terminates_a_live_lease():
+    """provider 说机器不存在时，租约必须当场终结，而且只能终结**活动**的那几种状态。
+
+    `destroying` / `destroy_failed` 各有自己的重试路径（`mark_destroying` 允许重抢、回收循环会把
+    它们放进候选），在这里顺手改掉它们会打断那条路径。
+    """
+    session = _RecordingSession(counts=[1])
+
+    changed = await lease_repo.mark_vanished(cast(Any, session), "sbx_gone")  # noqa: SLF001
+
+    assert changed is True
+    assert session.commits == 1, "状态迁移必须立刻提交，否则下一次 exec 还读到 ready 的旧行"
+    sql = _sql(session.statements[0])
+    for state in LIVE_STATES:
+        assert f"'{state}'" in sql
+    assert "'destroyed'" in sql
+    # 原因单独记 `vanished`：运维才分得清「机器自己没了」与「我们拆掉了」。
+    assert f"'{DESTROY_VANISHED}'" in sql
+    assert "destroyed_at" in sql
+
+
+async def test_mark_vanished_reports_when_another_actor_already_moved_the_lease():
+    """条件 UPDATE 没改到行（回收循环已经先动手）就返回 False，不假装自己改了。"""
+    session = _RecordingSession(counts=[None])
+
+    assert await lease_repo.mark_vanished(cast(Any, session), "sbx_gone") is False  # noqa: SLF001
+
+
+def test_vanished_lease_frees_both_the_unique_slot_and_the_capacity_slot():
+    """终态必须是 `destroyed`：它既不在 `LIVE_STATES`（不再被 `get_active_lease` 复用），
+    也不在 `OPEN_STATES`（不占该用户唯一的容量位）。
+
+    落 `destroy_failed` 的话（`OPEN_STATES` 里），`sandbox_max_per_user` 默认 1 会让下一次 exec
+    拿到「资源已满」，用户照样重建不出机器——正是要修的那个死循环。
+    """
+    assert STATE_DESTROYED not in LIVE_STATES
+    assert STATE_DESTROYED not in OPEN_STATES
+    assert STATE_DESTROY_FAILED in OPEN_STATES
 
 
 # ---------------------------------------------------------------------

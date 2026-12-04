@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import logging
+import uuid
 
 from pydantic_ai import RunContext
 
@@ -35,6 +36,8 @@ NO_SCOPE_MESSAGE = (
 
 #: 分开写是因为模型的下一步不同：池满该等、超时该缩小范围、不存在该重试（重试会重建）。
 ERR_CAPACITY = "当前执行环境资源已满，请稍后再试。"
+#: 「下次执行会自动创建新环境」这句承诺由 `_discard_vanished_lease` 兑现：机器没了却把租约留在
+#: `ready`，重试永远撞同一台不存在的机器，这句话就成了谎言（用户被卡到空闲回收 / 硬上限为止）。
 ERR_NOT_FOUND = "执行环境不存在或已回收，请重试；下次执行会自动创建新环境。"
 ERR_TIMEOUT = "命令超时（可调大 timeout_s 或缩小范围）。"
 ERR_GENERIC = "执行环境暂时不可用，请稍后再试。"
@@ -160,6 +163,21 @@ def _clamp_max_bytes(max_bytes: int | None) -> int:
     return max(1, min(value, MAX_READ_BYTES))
 
 
+async def _discard_vanished_lease(lease_id: str | None, *, user_id: uuid.UUID) -> None:
+    """provider 说机器不存在时，把这条租约一起终结掉（`lease_service.mark_vanished`）。
+
+    不自愈的代价是永久失败：租约停在 `ready`，`get_active_lease` 每次照旧交回同一台不存在的机器，
+    于是每次 exec 都撞 `SandboxNotFound`，直到 600s 空闲回收或 4h 硬上限才轮到重建。
+    这里只终结**我们自己刚用过的那一条**租约（按 lease_id），不复用 `claim_for_reset`：后者按 user
+    找当前活动租约，并发下可能抢到另一条刚建好的租约并把它拆掉。
+    `lease_id is None` 是 `ensure_for_scope` 自己抛的错（建机阶段就失败了），没有租约可终结。
+    """
+    if lease_id is None:
+        return
+    logger.info("沙箱机器已不存在，终结租约以便下次重建 (user=%s, lease=%s)", user_id, lease_id)
+    await lease_service.mark_vanished(lease_id)
+
+
 def _error_message(exc: SandboxError) -> str:
     """异常 → 给模型看的中文，不透传 `str(exc)`（含容器名 / sandbox id，且文案会随后端变化）。
     `SandboxNotFound` 不能细化：「不存在」与「不属于你」必须长得一样，否则这工具就是存在性探测器。
@@ -193,10 +211,14 @@ async def sandbox_exec(ctx: RunContext[None], command: str, timeout_s: int = DEF
         return "命令为空，没有执行。请给出要执行的具体命令。"
 
     owner = owner_tag(scope.user_id)
+    # 先留一个空位：`SandboxNotFound` 的自愈要知道是哪一条租约，而 `ensure_for_scope` 自己抛错时
+    # 还没有租约可谈（此时它仍是 None）。
+    vanished_lease_id: str | None = None
     try:
         # provider 构造也在 try 里：后端配置写错抛的是 `SandboxError`，不该以异常形式漏给模型。
         provider = get_provider()
         lease = await lease_service.ensure_for_scope(user_id=scope.user_id, session_id=scope.session_id)
+        vanished_lease_id = lease.id
         unusable = _unusable_reason(lease)
         if unusable:
             return unusable
@@ -216,6 +238,10 @@ async def sandbox_exec(ctx: RunContext[None], command: str, timeout_s: int = DEF
         )
     except SandboxError as exc:
         logger.info("沙箱命令执行失败 (user=%s): %s", scope.user_id, type(exc).__name__)
+        if isinstance(exc, SandboxNotFound):
+            # 机器被外部删掉了：文案承诺「下次执行会自动创建新环境」，所以必须先把这条租约终结，
+            # 否则下一次（以及之后每一次）都还是拿到同一台不存在的机器。
+            await _discard_vanished_lease(vanished_lease_id, user_id=scope.user_id)
         return _error_message(exc)
     except Exception:  # noqa: BLE001 - 工具契约是「永远返回文案，不把异常抛给模型」
         logger.exception("沙箱命令执行出现未预期异常 (user=%s)", scope.user_id)
@@ -255,9 +281,11 @@ async def sandbox_write_file(ctx: RunContext[None], path: str, content: str) -> 
             "请拆成多个文件或分段写入（例如先写主体，再用 sandbox_exec 追加），不要重发同一份内容。"
         )
 
+    vanished_lease_id: str | None = None
     try:
         provider = get_provider()
         lease = await lease_service.ensure_for_scope(user_id=scope.user_id, session_id=scope.session_id)
+        vanished_lease_id = lease.id
         unusable = _unusable_reason(lease)
         if unusable:
             return unusable
@@ -266,6 +294,9 @@ async def sandbox_write_file(ctx: RunContext[None], path: str, content: str) -> 
         await provider.put_file(lease.provider_ref, target, data, owner_tag=owner_tag(scope.user_id))
     except SandboxError as exc:
         logger.info("沙箱写文件失败 (user=%s): %s", scope.user_id, type(exc).__name__)
+        if isinstance(exc, SandboxNotFound):
+            # 与 exec 同一条自愈路径：机器没了，租约也必须一起终结，否则下一次调用还是这台死机器。
+            await _discard_vanished_lease(vanished_lease_id, user_id=scope.user_id)
         return _error_message(exc)
     except Exception:  # noqa: BLE001
         logger.exception("沙箱写文件出现未预期异常 (user=%s)", scope.user_id)
@@ -289,9 +320,11 @@ async def sandbox_read_file(ctx: RunContext[None], path: str, max_bytes: int = M
         return _rejected_path_message(path)
 
     limit = _clamp_max_bytes(max_bytes)
+    vanished_lease_id: str | None = None
     try:
         provider = get_provider()
         lease = await lease_service.ensure_for_scope(user_id=scope.user_id, session_id=scope.session_id)
+        vanished_lease_id = lease.id
         unusable = _unusable_reason(lease)
         if unusable:
             return unusable
@@ -299,6 +332,9 @@ async def sandbox_read_file(ctx: RunContext[None], path: str, max_bytes: int = M
         data = await provider.get_file(lease.provider_ref, target, max_bytes=limit, owner_tag=owner_tag(scope.user_id))
     except SandboxError as exc:
         logger.info("沙箱读文件失败 (user=%s): %s", scope.user_id, type(exc).__name__)
+        if isinstance(exc, SandboxNotFound):
+            # 同 exec：读不到不是「文件问题」而是机器没了，租约必须一起终结。
+            await _discard_vanished_lease(vanished_lease_id, user_id=scope.user_id)
         return _error_message(exc)
     except Exception:  # noqa: BLE001
         logger.exception("沙箱读文件出现未预期异常 (user=%s)", scope.user_id)

@@ -114,11 +114,29 @@ async def finish_reset(lease_id: str) -> None:
         logger.exception("沙箱已销毁但租约状态未落库 (lease=%s)", lease_id)
 
 
+async def mark_vanished(lease_id: str) -> None:
+    """provider 说这台机器已经不存在时，把租约终结成 `destroyed`，让下一次调用重建；失败只记日志。
+
+    为什么必须终结：租约停在 `ready` 时 `get_active_lease` 会一直交回同一台不存在的机器，之后每次
+    exec 都失败，直到空闲回收或硬上限——用户看到的是「请重试」，而重试永远不会好。
+    为什么不落 `destroy_failed`：它在 `OPEN_STATES` 里会继续占着该用户唯一的容量位
+    （`sandbox_max_per_user` 默认 1），下一次 exec 拿到「资源已满」，同样重建不出来。
+    写库失败只记日志：工具层的契约是「永远返回文案」，而且这时机器确实已经没了，
+    下一次调用会再走一遍这条路径。
+    """
+    try:
+        async with async_session_maker() as session:
+            await lease_repo.mark_vanished(session, lease_id)
+    except Exception:  # noqa: BLE001 - 见 docstring
+        logger.exception("终结已消失的沙箱租约失败 (lease=%s)", lease_id)
+
+
 __all__ = [
     "claim_for_reset",
     "ensure_for_scope",
     "finish_reset",
     "mark_failed",
+    "mark_vanished",
     "record_command",
     "touch",
 ]
