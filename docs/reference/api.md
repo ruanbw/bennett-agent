@@ -365,7 +365,7 @@ X-RateLimit-Reset: 12
 | PATCH | `/api/admin/providers/{provider_id}` | admin | `ProviderUpdate` → `ProviderRead` | 换 `base_url` 必须重填 `api_key`，否则 400 |
 | DELETE | `/api/admin/providers/{provider_id}` | admin | — → 204 | 不存在 404，连带删除其模型 |
 | POST | `/api/admin/providers/{provider_id}/test` | admin | — → `ProviderTestResult` | 测试失败是预期结果：200 + `ok=false`，原因在 `error` |
-| POST | `/api/admin/providers/{provider_id}/sync` | admin | — → `ProviderSyncResult` | 上游故障 502，提供商不存在 404 |
+| POST | `/api/admin/providers/{provider_id}/sync` | admin | query `enable_new`（默认 `false`）→ `ProviderSyncResult` | 上游故障 502，提供商不存在 404。**新模型默认不启用** |
 
 ### 模型
 
@@ -373,6 +373,7 @@ X-RateLimit-Reset: 12
 | --- | --- | --- | --- | --- |
 | GET | `/api/admin/providers/{provider_id}/models` | admin | — → `ModelRead[]` | 某提供商下的全部模型（含停用的） |
 | POST | `/api/admin/providers/{provider_id}/models` | admin | `ModelCreate` → 201 `ModelRead` | 同提供商下重复 409；停用的模型设为默认 400；字段越界是 422 |
+| PATCH | `/api/admin/providers/{provider_id}/models` | admin | `{"enabled": bool}` → `{"updated": int}` | 批量启用/停用整个目录；停用会一并清掉默认标记 |
 | PATCH | `/api/admin/models/{model_uuid}` | admin | `ModelUpdate` → `ModelRead` | 只传要改的字段；所属提供商不存在 409 |
 | DELETE | `/api/admin/models/{model_uuid}` | admin | — → 204 | 不存在 404 |
 

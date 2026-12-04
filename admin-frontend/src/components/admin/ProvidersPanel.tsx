@@ -62,6 +62,7 @@ import {
   formatContextWindow,
   listProviderModels,
   listProviders,
+  setProviderModelsEnabled,
   syncProvider,
   testProvider,
   updateModel,
@@ -210,6 +211,26 @@ export function ProvidersPanel() {
       })();
     },
     [run, refreshModels],
+  );
+
+  const handleBulkEnabled = useCallback(
+    (provider: AdminProvider, enabled: boolean) => {
+      // 目录化提供商一次同步就是几百个模型，逐个点开关不现实；但「开放整个目录」仍是一次
+      // 显式动作（新模型默认不启用，见 lib/admin.ts 的 syncProvider）。这里不做二次确认：
+      // 停用/启用都是可逆的，且模型表里每个开关本来就是点一下就生效。
+      void (async () => {
+        const key = `bulk:${provider.id}:${enabled ? 'on' : 'off'}`;
+        const ok = await run(key, async () => {
+          const result = await setProviderModelsEnabled(provider.id, enabled);
+          notify(
+            'success',
+            enabled ? `已启用 ${result.updated} 个模型` : `已停用 ${result.updated} 个模型`,
+          );
+        });
+        if (ok) void refreshModels(provider.id);
+      })();
+    },
+    [refreshModels, run],
   );
 
   const handleToggleModel = useCallback(
@@ -633,6 +654,7 @@ export function ProvidersPanel() {
                           error={modelStateByProvider.get(provider.id)?.error ?? null}
                           onRetry={() => reloadModels(provider.id)}
                           busy={busy}
+                          onBulkEnabled={(enabled) => handleBulkEnabled(provider, enabled)}
                           onToggleModel={handleToggleModel}
                           onSetDefault={handleSetDefault}
                           onEditModel={setEditingModel}
@@ -742,6 +764,7 @@ function ModelsArea({
   error,
   onRetry,
   busy,
+  onBulkEnabled,
   onToggleModel,
   onSetDefault,
   onEditModel,
@@ -756,6 +779,7 @@ function ModelsArea({
   error: unknown;
   onRetry: () => void;
   busy: string | null;
+  onBulkEnabled: (enabled: boolean) => void;
   onToggleModel: (model: AdminModel) => void;
   onSetDefault: (model: AdminModel) => void;
   onEditModel: (model: AdminModel) => void;
@@ -918,6 +942,28 @@ function ModelsArea({
           {models.length === 0 ? '暂无' : `共 ${models.length} 个，已启用 ${models.filter((m) => m.enabled).length} 个`}
         </span>
         <div className="ml-auto flex items-center gap-1.5">
+          {models.some((model) => !model.enabled) && (
+            <Button
+              variant="outline"
+              size="xs"
+              className="cursor-pointer"
+              disabled={busyAny}
+              onClick={() => onBulkEnabled(true)}
+            >
+              全部启用
+            </Button>
+          )}
+          {models.some((model) => model.enabled) && (
+            <Button
+              variant="ghost"
+              size="xs"
+              className="cursor-pointer"
+              disabled={busyAny}
+              onClick={() => onBulkEnabled(false)}
+            >
+              全部停用
+            </Button>
+          )}
           <div className="relative w-full max-w-56 min-w-40">
             <Search
               className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground"

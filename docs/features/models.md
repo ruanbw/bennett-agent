@@ -26,7 +26,7 @@ description: 提供商与模型的两层数据模型、OpenAI 兼容端点接入
 
 预设只在**创建时**把 `base_url` / `auth_style` / `extra_headers` 抄进库。运行时只读库，所以预设目录更新不会改动已有提供商——要跟进只能删掉重建。认证方式由 `auth_style` 决定 key 放在哪个头：`bearer` / `x-api-key` / `x-goog-api-key` / `none`。
 
-「同步模型」是显式动作：把 `base_url` 拼成模型列表地址请求一次。路径里已有 `v<数字>` 段（`/v1`、`/v1beta/openai`、`/api/paas/v4`）就直接拼 `/models`，否则补 `/v1/models`——重复拼 `/v1` 会让提供商返回 404，而 404 很容易被误读成「提供商不可用」。兼容裸数组、`data` 数组、`models` 数组三种形状，只识别 Anthropic 形状的分页（`has_more` + `last_id`），翻页上限 20 页、每页超时 15 秒。同步是**只增不删**：上游这次没返回的模型不会被删（可能只是一次返回不完整），已存在模型的 `enabled` 与 `is_default` 也保持不变；只有 `context_window` / `max_output_tokens` 在上游给了非空值时才覆盖——大多数厂商的 `/v1/models` 不报窗口，无条件赋值会把 NULL 写进手填值，而 NULL 等于「不知道窗口」，上下文守卫会被永久静默关闭。
+「同步模型」是显式动作：把 `base_url` 拼成模型列表地址请求一次。路径里已有 `v<数字>` 段（`/v1`、`/v1beta/openai`、`/api/paas/v4`）就直接拼 `/models`，否则补 `/v1/models`——重复拼 `/v1` 会让提供商返回 404，而 404 很容易被误读成「提供商不可用」。兼容裸数组、`data` 数组、`models` 数组三种形状，只识别 Anthropic 形状的分页（`has_more` + `last_id`），翻页上限 20 页、每页超时 15 秒。同步是**只增不删**：上游这次没返回的模型不会被删（可能只是一次返回不完整），已存在模型的 `enabled` 与 `is_default` 也保持不变；**新增的模型默认不启用**——「把上游目录抄下来」和「对所有用户开放」是两件事，OpenRouter 这类目录化提供商一次就是几百个模型、含按 token 计价的高价项，而启用意味着每个登录用户都能用服务端 key 调它。要一次开放就带 `enable_new=true` 同步，或在模型列表里点「全部启用」（`PATCH /api/admin/providers/{id}/models`）；只有 `context_window` / `max_output_tokens` 在上游给了非空值时才覆盖——大多数厂商的 `/v1/models` 不报窗口，无条件赋值会把 NULL 写进手填值，而 NULL 等于「不知道窗口」，上下文守卫会被永久静默关闭。
 
 首次启动时可以用 `LITELLM_API_BASE` / `MODEL_NAME` 引导出一条名为「默认网关」的提供商（`BOOTSTRAP_PROVIDER_FROM_ENV`，默认开启；只写库、不联网）。引导前会校验地址格式，失败只告警不阻止启动。
 

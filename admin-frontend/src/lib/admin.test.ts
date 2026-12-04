@@ -123,6 +123,20 @@ describe('describeProviderSync', () => {
     expect(text).not.toContain('新增 0');
   });
 
+  it('新增的模型默认未启用时，明确告诉管理员要手动打开', () => {
+    // 不说这句，管理员看到刚同步出来的模型是灰的，只能自己猜是「没同步成功」还是「没启用」。
+    const text = describeProviderSync({ fetched: 7, created: 2, updated: 0 });
+
+    expect(text).toContain('新增的 2 个模型默认未启用');
+    expect(text).toContain('全部启用');
+  });
+
+  it('显式开启 enable_new 时不提「未启用」', () => {
+    const text = describeProviderSync({ fetched: 7, created: 2, updated: 0, created_enabled: 2 });
+
+    expect(text).not.toContain('默认未启用');
+  });
+
   it('上游返回空列表时提醒已保存模型不会被删', () => {
     const text = describeProviderSync({ fetched: 0, created: 0, updated: 0 });
 

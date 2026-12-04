@@ -14,6 +14,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.db import User, delete_user_access_tokens, get_async_session
 from app.roles import Role
 from app.schemas.admin import (
+    ModelBulkResult,
+    ModelBulkUpdate,
     ModelCreate,
     ModelRead,
     ModelUpdate,
@@ -199,14 +201,33 @@ async def test_provider(provider_id: uuid.UUID):
     response_model=ProviderSyncResult,
     summary="同步提供商模型列表",
 )
-async def sync_provider(provider_id: uuid.UUID, admin: User = Depends(current_admin)):  # noqa: B008
+async def sync_provider(
+    provider_id: uuid.UUID,
+    enable_new: bool = False,
+    admin: User = Depends(current_admin),  # noqa: B008
+):
+    """把上游模型列表抄进库。
+
+    `enable_new` 默认 **false**：新模型默认不启用。启用即意味着每个登录用户都能用服务端 key
+    调它，而目录化提供商一次同步就是几百个模型、含高价项——「开放整个目录」应当是独立决定，
+    不是同步的副作用。要一次开放就带 `enable_new=true`，或在模型列表里用批量启用。
+    """
     try:
-        fetched, created, updated = await model_service.sync_provider_models(provider_id, actor=admin.id)
+        fetched, created, updated = await model_service.sync_provider_models(
+            provider_id,
+            enable_new=enable_new,
+            actor=admin.id,
+        )
     except ProviderNotFoundError:
         raise HTTPException(status_code=404, detail="提供商不存在") from None
     except ProviderFetchError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from None
-    return ProviderSyncResult(fetched=fetched, created=created, updated=updated)
+    return ProviderSyncResult(
+        fetched=fetched,
+        created=created,
+        updated=updated,
+        created_enabled=created if enable_new else 0,
+    )
 
 
 # ---------------------------------------------------------------------
@@ -221,6 +242,30 @@ async def list_provider_models(provider_id: uuid.UUID):
     provider = await _require_provider(provider_id)
     models = await model_service.list_provider_models(provider_id)
     return [_model_read(model, provider) for model in models]
+
+
+@router.patch(
+    "/providers/{provider_id}/models",
+    response_model=ModelBulkResult,
+    summary="批量启用/停用某提供商的全部模型",
+)
+async def bulk_update_provider_models(
+    provider_id: uuid.UUID,
+    payload: ModelBulkUpdate,
+    admin: User = Depends(current_admin),  # noqa: B008
+):
+    """一次开放或关闭整个上游目录（同步默认不启用，这里是那个「显式决定」）。
+
+    不做成逐个 PATCH：目录化提供商一次几百个模型，逐个点既慢又容易点漏，而「漏了几个没启用」
+    在界面上看不出来——用户只会觉得「这个模型怎么用不了」。
+    """
+    await _require_provider(provider_id)
+    updated = await model_service.set_provider_models_enabled(
+        provider_id,
+        enabled=payload.enabled,
+        actor=admin.id,
+    )
+    return ModelBulkResult(updated=updated)
 
 
 @router.post(

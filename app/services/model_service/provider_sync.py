@@ -461,6 +461,32 @@ async def update_provider_model(
         return model
 
 
+async def set_provider_models_enabled(
+    provider_id: uuid.UUID,
+    *,
+    enabled: bool,
+    actor: uuid.UUID | None = None,
+) -> int:
+    """把一个提供商下的模型全部启用或停用，返回受影响行数。
+
+    存在理由是「新模型默认不启用」的另一半：目录化提供商一次同步几百个，逐个点开关不现实，
+    但开放整个目录应当是**一次显式动作**。停用会连带清掉默认标记（见 `provider_repo`）。
+    """
+    async with async_session_maker() as session:
+        updated = await provider_repo.set_models_enabled(session, provider_id, enabled=enabled)
+        await session.commit()
+        _log_provider_write(
+            "update",
+            target="provider_models",
+            target_id=provider_id,
+            actor=actor,
+            # 只记字段名：审计行的契约是「值绝不进日志」（见 `_log_provider_write`）。
+            changed=["enabled"],
+        )
+        logger.info("批量更新模型启用状态 (provider=%s, enabled=%s, rows=%d)", provider_id, enabled, updated)
+        return updated
+
+
 async def delete_provider_model(model_uuid: uuid.UUID, *, actor: uuid.UUID | None = None) -> bool:
     async with async_session_maker() as session:
         if not await provider_repo.delete_model(session, model_uuid):
@@ -605,11 +631,21 @@ async def test_provider_connection(provider_id: uuid.UUID) -> int:
     return len(await _fetch_remote_models(provider))
 
 
-async def sync_provider_models(provider_id: uuid.UUID, *, actor: uuid.UUID | None = None) -> tuple[int, int, int]:
+async def sync_provider_models(
+    provider_id: uuid.UUID,
+    *,
+    enable_new: bool = False,
+    actor: uuid.UUID | None = None,
+) -> tuple[int, int, int]:
     """把上游模型列表同步进库，返回 `(上游数量, 新增, 更新)`。
 
     已存在模型的 `enabled` / `is_default` 保持不变；上游不再返回的模型不删除，那可能只是一时不完整。
     上游重复 id 与并发同步都会撞 `uq_provider_model`：循环里跳过重复，提交处把冲突翻译成可重试提示。
+
+    **新模型默认不启用**（`enable_new=False`）。同步是「把上游目录抄下来」，不是「对所有用户开放」：
+    OpenRouter 这类目录化提供商一次就是几百个模型，含按 token 计价的高价项，而启用即意味着
+    每个登录用户都能用服务端 key 调它。开放整个目录必须是一次独立的决定（「全部启用」或逐个打开），
+    不能是同步的副作用。
     """
     provider = await get_provider(provider_id)
     if provider is None:
@@ -645,6 +681,7 @@ async def sync_provider_models(provider_id: uuid.UUID, *, actor: uuid.UUID | Non
                     context_window=item.context_window,
                     max_output_tokens=item.max_output_tokens,
                     raw=dict(item.raw) if item.raw else None,
+                    enabled=enable_new,
                 )
                 created += 1
                 continue

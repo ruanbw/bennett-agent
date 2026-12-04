@@ -265,6 +265,19 @@ class ProviderSyncResult(BaseModel):
     fetched: int
     created: int
     updated: int
+    #: 本次新增的模型里有几个是启用状态。同步默认不启用新模型（`enable_new=false`），
+    #: 管理端据此提示「要在下方逐个打开，或用『全部启用』」——不该让管理员自己去数。
+    created_enabled: int = 0
+
+
+class ModelBulkUpdate(BaseModel):
+    """把一个提供商下的模型整体启用/停用。"""
+
+    enabled: bool
+
+
+class ModelBulkResult(BaseModel):
+    updated: int
 
 
 class ProviderTestResult(BaseModel):

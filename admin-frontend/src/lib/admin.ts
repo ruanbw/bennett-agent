@@ -98,6 +98,8 @@ export interface ProviderSyncResult {
   fetched: number;
   created: number;
   updated: number;
+  /** 本次新增里已启用的个数。同步默认不启用新模型（见 `syncProvider` 的注释）。 */
+  created_enabled?: number;
 }
 
 export interface ProviderTestResult {
@@ -227,8 +229,27 @@ export function testProvider(id: string): Promise<ProviderTestResult> {
   return request<ProviderTestResult>(`/api/admin/providers/${id}/test`, { method: 'POST' });
 }
 
+/**
+ * 同步上游模型清单。
+ *
+ * 新模型默认**不启用**：启用即意味着每个登录用户都能用服务端 key 调它，而目录化提供商一次同步
+ * 就是几百个模型、含按 token 计价的高价项。「开放整个目录」必须是一次独立决定，所以这里不传
+ * `enable_new`——要开放就走 `setProviderModelsEnabled`（模型列表里的「全部启用」）。
+ */
 export function syncProvider(id: string): Promise<ProviderSyncResult> {
   return request<ProviderSyncResult>(`/api/admin/providers/${id}/sync`, { method: 'POST' });
+}
+
+/** 一次性启用/停用某提供商下的全部模型；返回实际改动的行数。 */
+export function setProviderModelsEnabled(
+  providerId: string,
+  enabled: boolean,
+): Promise<{ updated: number }> {
+  return request<{ updated: number }>(`/api/admin/providers/${providerId}/models`, {
+    method: 'PATCH',
+    body: JSON.stringify({ enabled }),
+    headers: { 'Content-Type': 'application/json' },
+  });
 }
 
 export function listProviderModels(providerId: string): Promise<AdminModel[]> {
@@ -399,7 +420,14 @@ export function describeProviderSync(result: ProviderSyncResult): string {
   if (result.updated > 0) parts.push(`更新 ${result.updated}`);
   if (result.created === 0 && result.updated === 0) parts.push('没有变化');
 
-  return `同步完成：${parts.join('，')}；上游未返回的模型不会自动删除。`;
+  const base = `同步完成：${parts.join('，')}；上游未返回的模型不会自动删除。`;
+  // 新模型默认不启用，这句必须说出来：不说的话，管理员会以为同步完就能用，
+  // 而界面上这些模型是灰的，只能自己猜是没同步成功还是没启用。
+  const newlyDisabled = result.created - (result.created_enabled ?? 0);
+  if (newlyDisabled > 0) {
+    return `${base}新增的 ${newlyDisabled} 个模型默认未启用，可在下方逐个打开或用「全部启用」。`;
+  }
+  return base;
 }
 
 /**

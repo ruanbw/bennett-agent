@@ -154,6 +154,25 @@ async def get_model(session: AsyncSession, model_uuid: uuid.UUID) -> ProviderMod
     return await session.get(ProviderModel, model_uuid)
 
 
+async def set_models_enabled(session: AsyncSession, provider_id: uuid.UUID, *, enabled: bool) -> int:
+    """把一个提供商下的模型全部启用或停用，返回受影响行数。
+
+    停用时同时清掉 `is_default`：与单条更新的口径一致（停用的模型不能当默认模型），
+    否则会出现「默认模型是停用状态」，而 `resolve_request_model` 只认启用行——默认值指向一个
+    用不了的模型，用户每次选默认都会失败。
+    """
+    values: dict[str, object] = {"enabled": enabled}
+    if not enabled:
+        values["is_default"] = False
+    result = await session.execute(
+        update(ProviderModel).where(ProviderModel.provider_id == provider_id).values(**values)
+    )
+    # `Session.execute` 的静态返回类型是 `Result`，但 UPDATE 实际给的是有 `rowcount` 的
+    # `CursorResult`。用 `getattr` 而不是 `assert isinstance(...)`：`-O` 下断言会被剥掉，
+    # 而这里读的属性本来就存在（同 `app/api/admin.py` 的写法）。
+    return int(getattr(result, "rowcount", 0) or 0)
+
+
 async def insert_model(
     session: AsyncSession,
     *,
