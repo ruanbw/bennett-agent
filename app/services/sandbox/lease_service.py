@@ -78,9 +78,14 @@ async def claim_for_reset(*, user_id: uuid.UUID) -> tuple[LeaseView | None, bool
     """抢占这个用户当前租约的销毁权，返回 `(租约, 是否抢到)`。
     `lease is None` 是「还没有环境」、`won=False` 是「正在建或在被回收」，调用方必须分开说话；
     只有真抢到才能销毁机器。这里不吞异常：读不到租约时工具层该回统一失败文案。
+
+    候选口径是 `get_resettable_lease` 而不是 `get_active_lease`：后者只认 `LIVE_STATES`，于是一条
+    `destroy_failed`（provider 说没销毁成功、机器还在跑）在 reset 眼里等于「没有环境」——用户既删不掉
+    它，`ensure_lease` 又因它占容量而建不出新的，只能等回收循环。`mark_destroying` 本来就允许从
+    `destroy_failed` / 卡住的 `destroying` 重抢，缺的只是「把它选出来」这一步。
     """
     async with async_session_maker() as session:
-        lease = await lease_repo.get_active_lease(session, user_id=user_id)
+        lease = await lease_repo.get_resettable_lease(session, user_id=user_id)
         if lease is None:
             return None, False
         # 条件 UPDATE 抢占销毁权：回收循环可能同时在场，先读后写会把机器从长任务下面抽走。

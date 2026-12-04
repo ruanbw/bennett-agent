@@ -15,8 +15,8 @@
 from __future__ import annotations
 
 import uuid
-from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from dataclasses import dataclass, field, replace
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, cast
 
@@ -31,7 +31,7 @@ from app.config.settings import (
     Settings,
 )
 from app.db import SandboxLease
-from app.services.sandbox import artifacts, reaper
+from app.services.sandbox import artifacts, lease_service, reaper
 from app.services.sandbox import lease as lease_repo
 from app.services.sandbox.base import (
     MAX_EXEC_TIMEOUT_S,
@@ -42,6 +42,7 @@ from app.services.sandbox.base import (
     SandboxSpec,
 )
 from app.services.sandbox.lease import (
+    DESTROY_ERROR,
     DESTROY_HARD_TTL,
     DESTROY_IDLE,
     DESTROY_VANISHED,
@@ -79,15 +80,25 @@ class _Rows:
 class _RecordingSession:
     """记录语句、按序吐出预设结果。用来验「哪条 SQL 带上了哪些状态」，不连数据库。"""
 
-    def __init__(self, *, counts: list[int | None] | None = None, rows: list[SandboxLease] | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        counts: list[int | None] | None = None,
+        rows: list[SandboxLease] | None = None,
+        #: `session.scalar(select(SandboxLease))` 这类「取一行」的调用（`get_active_lease` 等）用它。
+        scalar_rows: list[SandboxLease | None] | None = None,
+    ) -> None:
         self._counts = list(counts or [])
         self._rows = list(rows or [])
+        self._scalar_rows = list(scalar_rows or [])
         self.statements: list[object] = []
         #: 写路径的提交次数：状态迁移必须立刻对其他 worker / 回收循环可见。
         self.commits = 0
 
-    async def scalar(self, statement: object) -> int | None:
+    async def scalar(self, statement: object) -> object:
         self.statements.append(statement)
+        if self._scalar_rows:
+            return self._scalar_rows.pop(0)
         return self._counts.pop(0) if self._counts else 0
 
     async def scalars(self, statement: object) -> _Rows:
@@ -117,8 +128,24 @@ def _lease(lease_id: str, *, ref: str = "fake-1") -> LeaseView:
     )
 
 
-def _candidate(lease_id: str, *, reason: str, ref: str = "fake-1") -> DestroyCandidate:
-    return DestroyCandidate(lease=_lease(lease_id, ref=ref), reason=reason)
+def _candidate(lease_id: str, *, reason: str, ref: str = "fake-1", state: str = STATE_READY) -> DestroyCandidate:
+    return DestroyCandidate(lease=replace(_lease(lease_id, ref=ref), state=state), reason=reason)
+
+
+class _SessionMaker:
+    """把 `async_session_maker()` 换成一个固定会话：`lease_service` 自己开会话，用例只关心语句。"""
+
+    def __init__(self, session: _RecordingSession) -> None:
+        self._session = session
+
+    def __call__(self) -> _SessionMaker:
+        return self
+
+    async def __aenter__(self) -> _RecordingSession:
+        return self._session
+
+    async def __aexit__(self, *exc_info: object) -> bool:
+        return False
 
 
 class FakeProvider:
@@ -162,6 +189,10 @@ class ReapHarness:
     #: `mark_destroy_failed` 落下的 (lease_id, error)
     failed_marks: list[tuple[str, str]] = field(default_factory=list)
     marked_destroying: list[str] = field(default_factory=list)
+    #: 抢占会失败的租约：模拟「扫描之后它又被 touch 过」（条件 UPDATE 复查活动时间没过）。
+    claim_lost: set[str] = field(default_factory=set)
+    #: 每次抢占传下去的 `idle_before`（None = 没传，即不复查活动时间）。
+    claim_idle_before: dict[str, datetime | None] = field(default_factory=dict)
 
     async def find_destroyable(self, session, *, now=None, idle_seconds=None):  # noqa: ANN001, ANN201, ARG002
         return self.candidates
@@ -172,9 +203,12 @@ class ReapHarness:
     async def heartbeat_alive(self, redis, lease_id: str) -> bool:  # noqa: ANN001, ARG002
         return lease_id in self.heartbeats
 
-    async def mark_destroying(self, session, lease_id: str, *, now=None) -> bool:  # noqa: ANN001, ANN201, ARG002
+    async def mark_destroying(self, session, lease_id: str, *, now=None, idle_before=None) -> bool:  # noqa: ANN001, ANN201, ARG002
         if lease_id in self.mark_destroying_raises:
             raise RuntimeError("database is down")
+        self.claim_idle_before[lease_id] = idle_before
+        if lease_id in self.claim_lost:
+            return False
         self.marked_destroying.append(lease_id)
         return True
 
@@ -239,6 +273,72 @@ async def test_idle_lease_with_live_heartbeat_is_skipped(reap: ReapHarness):
     assert summary.destroyed == 0
     assert reap.marked_destroying == []
     assert reap.provider.destroyed == []
+
+
+# ---------------------------------------------------------------------
+# 1b. 陈旧快照：扫描之后被 touch 过的机器不能被拆
+# ---------------------------------------------------------------------
+async def test_activity_after_the_scan_wins_the_race(reap: ReapHarness):
+    """候选是几轮 SQL 之前的快照，而排在前面的候选可能要拆几分钟（导出产物 + provider 销毁）。
+
+    这期间用户重新开始用（touch + 一条长命令）完全正常。条件 UPDATE 不复查活动时间，就会照旧
+    把正在跑的机器抽走。`idle_before` 就是把「本轮扫描的空闲阈值」一起带进那条 UPDATE。
+    """
+    now = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    reap.candidates = [_candidate("sbx_busy", reason=DESTROY_IDLE)]
+    # 抢占失败 = 条件 UPDATE 里那条「活动时间仍然早于阈值」没过。
+    reap.claim_lost = {"sbx_busy"}
+
+    summary = await reaper.reap_once(now=now, provider=reap.provider)
+
+    assert summary.destroyed == 0
+    assert summary.skipped_stale_snapshot == 1
+    assert reap.destroyed == [], "抢占失败就不能再往下导出 + 销毁"
+    assert reap.provider.destroyed == []
+    assert reap.claim_idle_before["sbx_busy"] == now - timedelta(seconds=settings.sandbox_idle_seconds)
+
+
+async def test_hard_ttl_and_destroy_failed_claims_do_not_recheck_activity(reap: ReapHarness):
+    """硬上限与 `destroy_failed` 不复查活动时间。
+
+    硬上限由硬时钟兜底：对活动时间网开一面就等于「一次 touch 就能无限续命」，而 provider 侧
+    `timeout=hard_ttl` 已经把机器杀了。`destroy_failed` 则是「机器已经坏了，越早重试越好」，
+    用空闲阈值拖住它只会让这台拆不掉的机器留得更久。
+    """
+    reap.candidates = [
+        _candidate("sbx_expired", reason=DESTROY_HARD_TTL),
+        _candidate("sbx_stuck", reason=DESTROY_ERROR, state=STATE_DESTROY_FAILED),
+    ]
+
+    summary = await reaper.reap_once(provider=reap.provider)
+
+    assert summary.destroyed == 2
+    assert reap.claim_idle_before == {"sbx_expired": None, "sbx_stuck": None}
+
+
+async def test_mark_destroying_rechecks_activity_only_when_asked():
+    """`idle_before` 是可选的活动时间谓词：传了才复查，不传保持「用户当场要求销毁」的原语义。"""
+    moment = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    session = _RecordingSession(counts=[None])
+
+    won = await lease_repo.mark_destroying(
+        cast(Any, session), "sbx_busy", now=moment, idle_before=moment - timedelta(seconds=600)
+    )
+
+    assert won is False, "条件 UPDATE 没匹配到行就是没抢到"
+    sql = _sql(session.statements[0])
+    assert "last_activity" in sql, "必须复查活动时间（coalesce 到 created_at）"
+    assert "created_at" in sql
+    assert "'destroying'" in sql, "状态条件不能被活动时间谓词替换掉"
+
+
+async def test_mark_destroying_keeps_the_old_semantics_without_idle_before():
+    """reset 等调用方不传 `idle_before`：那是用户当场要求的销毁，活动时间是新的才正常。"""
+    moment = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    session = _RecordingSession(counts=[1])
+
+    assert await lease_repo.mark_destroying(cast(Any, session), "sbx_now", now=moment) is True
+    assert "last_activity" not in _sql(session.statements[0])
 
 
 # ---------------------------------------------------------------------
@@ -327,6 +427,88 @@ async def test_ban_list_includes_destroy_failed_machines():
 
     assert [lease.id for lease in leases] == ["sbx_left_behind"]
     assert "'destroy_failed'" in _sql(session.statements[0])
+
+
+def _destroy_failed_row(user_id: uuid.UUID, *, lease_id: str = "sbx_stuck") -> SandboxLease:
+    return SandboxLease(
+        id=lease_id,
+        user_id=user_id,
+        session_id="sess_x",
+        provider="fake",
+        provider_ref="fake-1",
+        template="tpl",
+        template_version="1",
+        state=STATE_DESTROY_FAILED,
+        hard_expires_at=datetime.now(timezone.utc),
+    )
+
+
+async def test_destroy_failed_is_retried_even_when_the_heartbeat_is_alive(reap: ReapHarness):
+    """`destroy_failed` 不看心跳：它已经坏了，应当尽快重试。
+
+    心跳只证明「客户端还在看」，而 `get_active_lease` 不认 `destroy_failed`——用户开不出新环境。
+    用心跳拖住重试，等于让一台拆不掉的机器一直占着该用户唯一的容量位，直到用户关掉页面为止。
+    """
+    reap.candidates = [_candidate("sbx_stuck", reason=DESTROY_ERROR, state=STATE_DESTROY_FAILED)]
+    reap.heartbeats = {"sbx_stuck"}
+
+    summary = await reaper.reap_once(provider=reap.provider)
+
+    assert summary.skipped_heartbeat == 0
+    assert summary.destroyed == 1
+    assert reap.provider.destroyed == ["fake-1"]
+
+
+async def test_reset_can_claim_a_destroy_failed_lease(monkeypatch):
+    """reset 必须能选中 `destroy_failed`（以及卡住的 `destroying`）：它不在 LIVE_STATES 里，
+    但机器一定还在跑。只看 LIVE_STATES 会让 reset 回「无需重置」，用户既删不掉也建不出新的。
+    """
+    user_id = uuid.uuid4()
+    session = _RecordingSession(counts=[1], scalar_rows=[_destroy_failed_row(user_id)])
+    monkeypatch.setattr(lease_service, "async_session_maker", _SessionMaker(session))
+
+    lease, won = await lease_service.claim_for_reset(user_id=user_id)
+
+    assert lease is not None
+    assert lease.id == "sbx_stuck"
+    assert won is True
+    candidates_sql = _sql(session.statements[0])
+    assert "'destroy_failed'" in candidates_sql
+    # 卡住的 `destroying` 也属于「机器可能还在」，同样要能被重新抢进销毁流程。
+    assert "'destroying'" in candidates_sql
+    # 抢到之后就是那条把状态改成 destroying 的 UPDATE。
+    assert "'destroying'" in _sql(session.statements[1])
+
+
+async def test_capacity_message_says_the_last_destroy_failed():
+    """只因 `destroy_failed` 占满容量时，文案必须说清「正在重试销毁」。
+
+    笼统的「资源已满」暗示「等别人用完就好」，而这里的占用者不会自己消失（`get_active_lease`
+    不认 `destroy_failed`，回收循环又要等心跳过期）。用户照着那句话只能反复重试一个永远不会
+    成功的请求。
+    """
+    session = _RecordingSession(counts=[settings.sandbox_max_per_user, 1])
+
+    with pytest.raises(SandboxCapacityError) as excinfo:
+        await lease_repo._reject_if_at_capacity(cast(Any, session), uuid.uuid4())  # noqa: SLF001
+
+    message = str(excinfo.value)
+    assert message == lease_repo.CAPACITY_DESTROY_RETRYING_MESSAGE
+    assert "资源已满" not in message
+    assert "重置" in message, "文案要给出用户真正能做的动作"
+    # 多出来的那一次查询就是为了区分——它只在已经判定超限之后才发。
+    assert "'destroy_failed'" in _sql(session.statements[1])
+
+
+async def test_capacity_message_stays_generic_when_nothing_is_stuck():
+    """容量真的被「另一台正常机器」占满时，仍然说原来那句：别把所有超限都归因成销毁失败。"""
+    session = _RecordingSession(counts=[settings.sandbox_max_per_user, 0])
+
+    with pytest.raises(SandboxCapacityError) as excinfo:
+        await lease_repo._reject_if_at_capacity(cast(Any, session), uuid.uuid4())  # noqa: SLF001
+
+    assert "每个用户最多同时保留" in str(excinfo.value)
+    assert "资源已满" not in str(excinfo.value)
 
 
 # ---------------------------------------------------------------------

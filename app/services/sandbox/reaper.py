@@ -21,7 +21,9 @@ from app.services.sandbox.base import SandboxError, SandboxProvider, owner_tag
 from app.services.sandbox.lease import (
     DESTROY_ERROR,
     DESTROY_HARD_TTL,
+    DESTROY_IDLE,
     DESTROY_USER_BANNED,
+    STATE_DESTROY_FAILED,
     LeaseView,
     find_destroyable,
     find_stale_provisioning,
@@ -50,6 +52,8 @@ class ReapSummary:
 
     candidates: int = 0
     skipped_heartbeat: int = 0
+    #: 抢占时发现「扫描之后又被 touch 过」而放弃的数量（陈旧快照，见 `mark_destroying(idle_before=…)`）。
+    skipped_stale_snapshot: int = 0
     destroyed: int = 0
     failed: int = 0
     stale_provisioning: int = 0
@@ -71,6 +75,10 @@ async def reap_once(*, now: datetime | None = None, provider: SandboxProvider | 
 
     summary.candidates = len(candidates)
 
+    # 本轮扫描用的空闲阈值：扫描之后用户完全可能重新开始用（touch + 一条长命令），所以
+    # 「活动时间早于这一刻」必须和状态检查进同一条条件 UPDATE（见 `mark_destroying(idle_before=…)`）。
+    idle_before = moment - timedelta(seconds=settings.sandbox_idle_seconds)
+
     redis = get_redis()
     for candidate in candidates:
         lease = candidate.lease
@@ -79,7 +87,12 @@ async def reap_once(*, now: datetime | None = None, provider: SandboxProvider | 
             # 证明「客户端还在看」。用心跳否决它，租约就会停在 `ready` 且 `provider_ref` 指向一台
             # 不存在的机器——之后每次 exec 都 `SandboxNotFound`，工具回「请重试」却永远重建不出新
             # 机器，用户只能等心跳过期。软时钟只能给软上限续命。
-            if candidate.reason != DESTROY_HARD_TTL and await heartbeat_alive(redis, lease.id):
+            #
+            # `destroy_failed` 同样不看心跳：它的定义是「provider 说没销毁成功」，机器一定还在跑，
+            # 而 `get_active_lease` 不认它（用户开不出新环境）、reset 以前也抢不到它。用心跳拖住重试
+            # 等于让一台拆不掉的机器一直占着该用户唯一的容量位，直到用户关掉页面为止。
+            heartbeat_can_veto = candidate.reason != DESTROY_HARD_TTL and lease.state != STATE_DESTROY_FAILED
+            if heartbeat_can_veto and await heartbeat_alive(redis, lease.id):
                 summary.skipped_heartbeat += 1
                 continue
         except Exception:  # noqa: BLE001 - Redis 抖动时保守处理：这一轮先不动它
@@ -88,10 +101,16 @@ async def reap_once(*, now: datetime | None = None, provider: SandboxProvider | 
             continue
 
         reason = candidate.reason or DESTROY_ERROR
+        # 只有「空闲回收」把活动时间当作判据，才需要复查它：硬上限到期由硬时钟兜底（对活动时间
+        # 网开一面就等于硬上限可以被一次 touch 无限续命），`destroy_failed` 则是「机器已经坏了，
+        # 越早重试越好」，用空闲阈值拖住它只会把这台机器留得更久。
+        claim_idle_before = idle_before if reason == DESTROY_IDLE else None
         try:
             async with async_session_maker() as session:
-                if not await mark_destroying(session, lease.id):
-                    # 别人抢先了（另一个 worker，或者用户主动 reset）。不是错误。
+                if not await mark_destroying(session, lease.id, idle_before=claim_idle_before):
+                    # 抢占失败可能是「别人抢先了」（另一个 worker，或用户主动 reset），也可能是
+                    # 「扫描之后它又被用起来了」——后者正是这条复查要挡的情形，不算错误。
+                    summary.skipped_stale_snapshot += 1
                     continue
             if await _destroy_lease(lease, reason=reason, provider=provider):
                 summary.destroyed += 1
@@ -117,9 +136,10 @@ async def reap_once(*, now: datetime | None = None, provider: SandboxProvider | 
 
     if summary:
         logger.info(
-            "沙箱回收一轮：候选=%d 心跳存活=%d 已销毁=%d 失败=%d 残留=%d",
+            "沙箱回收一轮：候选=%d 心跳存活=%d 抢先失败或已过期=%d 已销毁=%d 失败=%d 残留=%d",
             summary.candidates,
             summary.skipped_heartbeat,
+            summary.skipped_stale_snapshot,
             summary.destroyed,
             summary.failed,
             summary.stale_provisioning,

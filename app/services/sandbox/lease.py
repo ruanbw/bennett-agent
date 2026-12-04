@@ -11,7 +11,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 
 from redis.asyncio import Redis
-from sqlalchemy import and_, func, or_, select, update
+from sqlalchemy import and_, case, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -71,6 +71,12 @@ DESTROYING_STALE_SECONDS = 15 * 60
 #: 心跳键前缀。不带 `settings.redis_key_prefix`：它是跨部署共享的约定（运维脚本按它捞键），
 #: 而 Redis 库本身已按环境分开。
 HEARTBEAT_KEY_PREFIX = "sbx:hb:"
+
+#: 容量被「上一次销毁失败」占满时的文案（见 `_reject_if_at_capacity`）。
+#: 不能复用手边唯一那句「资源已满」：它暗示「等别人用完就好」，而这里的占用者永远不会自己消失
+#: （`get_active_lease` 不认 `destroy_failed`，回收循环又要等心跳过期才重试）。用户照着「资源已满」
+#: 能做的只有反复重试；真正有效的是「等销毁重试」或主动 reset（reset 会把这条租约重新抢进销毁流程）。
+CAPACITY_DESTROY_RETRYING_MESSAGE = "上一次执行环境销毁失败，正在重试；请稍后再试，或调用重置丢弃该环境后重建。"
 
 
 @dataclass(frozen=True, slots=True)
@@ -139,6 +145,48 @@ async def get_active_lease(session: AsyncSession, *, user_id: uuid.UUID) -> Leas
         select(SandboxLease)
         .where(SandboxLease.user_id == user_id, SandboxLease.state.in_(LIVE_STATES))
         .order_by(SandboxLease.created_at.desc())
+        .limit(1)
+    )
+    return None if row is None else _view(row)
+
+
+async def get_resettable_lease(
+    session: AsyncSession,
+    *,
+    user_id: uuid.UUID,
+    now: datetime | None = None,
+) -> LeaseView | None:
+    """该用户「还能被销毁一次」的租约：活动状态 + `destroy_failed` + 卡住的 `destroying`。
+
+    为什么不能只用 `get_active_lease`：那个口径是「能不能复用」，只认 `LIVE_STATES`。而重置要回答的是
+    「有没有机器还在跑」。`destroy_failed` 的定义就是「provider 说没销毁成功」——机器一定还在跑，却既
+    不在 `LIVE_STATES`（reset 会说「无需重置」）也不被回收循环重试（心跳活着就跳过），于是用户既用不了
+    （`ensure_lease` 撞容量）也删不掉。卡住的 `destroying` 同理：它的 TTL 判据已经过期，说明那次销毁
+    半路失联，机器同样可能还在。
+
+    排序优先 `LIVE_STATES`：同一用户可能同时有「上一台没拆掉的 destroy_failed」和「刚建好的活动租约」，
+    要重置的显然是正在用的那台。
+    """
+    moment = now or datetime.now(timezone.utc)
+    stalled_before = moment - timedelta(seconds=DESTROYING_STALE_SECONDS)
+    row = await session.scalar(
+        select(SandboxLease)
+        .where(
+            SandboxLease.user_id == user_id,
+            or_(
+                SandboxLease.state.in_(LIVE_STATES),
+                SandboxLease.state == STATE_DESTROY_FAILED,
+                # 卡住的 `destroying` 才允许重抢：无条件认它会与「另一个正在销毁的进程」各拆一次。
+                and_(
+                    SandboxLease.state == STATE_DESTROYING,
+                    func.coalesce(SandboxLease.destroying_since, SandboxLease.created_at) < stalled_before,
+                ),
+            ),
+        )
+        .order_by(
+            case((SandboxLease.state.in_(LIVE_STATES), 0), else_=1),
+            SandboxLease.created_at.desc(),
+        )
         .limit(1)
     )
     return None if row is None else _view(row)
@@ -235,9 +283,22 @@ async def find_stale_provisioning(session: AsyncSession, *, older_than: datetime
     return [_view(row) for row in rows]
 
 
+async def _has_destroy_failed(session: AsyncSession, *, user_id: uuid.UUID | None = None) -> bool:
+    """是否有一条 `destroy_failed` 租约占着容量（`user_id=None` 表示看全站）。
+    只在「已经判定超限」之后才查：正常路径一次都不发这条 SQL，不为一句更准的文案让每次 exec 多一次查询。
+    """
+    conditions = [SandboxLease.state == STATE_DESTROY_FAILED]
+    if user_id is not None:
+        conditions.append(SandboxLease.user_id == user_id)
+    return bool(await session.scalar(select(SandboxLease.id).where(*conditions).limit(1)))
+
+
 async def _reject_if_at_capacity(session: AsyncSession, user_id: uuid.UUID) -> None:
     """容量保护（不是付费分级）：超限直接抛错，不静默排队。
     不加全局锁，并发可能少量超发；在建机路径上加跨用户锁会把「节点池慢」升级成所有人排队。
+
+    文案要区分「别人在用」与「你自己上一次没拆掉」：后者的占用者不会自己消失，笼统说「资源已满」
+    只会让用户反复重试一个永远不会成功的请求（见 `CAPACITY_DESTROY_RETRYING_MESSAGE`）。
     """
     per_user_limit = settings.sandbox_max_per_user
     mine = await session.scalar(
@@ -246,6 +307,8 @@ async def _reject_if_at_capacity(session: AsyncSession, user_id: uuid.UUID) -> N
         .where(SandboxLease.user_id == user_id, SandboxLease.state.in_(OPEN_STATES))
     )
     if (mine or 0) >= per_user_limit:
+        if await _has_destroy_failed(session, user_id=user_id):
+            raise SandboxCapacityError(CAPACITY_DESTROY_RETRYING_MESSAGE)
         raise SandboxCapacityError(
             f"每个用户最多同时保留 {per_user_limit} 个执行环境：请先结束其他会话的环境，或在当前会话里继续用。"
         )
@@ -255,6 +318,8 @@ async def _reject_if_at_capacity(session: AsyncSession, user_id: uuid.UUID) -> N
         select(func.count()).select_from(SandboxLease).where(SandboxLease.state.in_(OPEN_STATES))
     )
     if (total or 0) >= global_limit:
+        if await _has_destroy_failed(session):
+            raise SandboxCapacityError(CAPACITY_DESTROY_RETRYING_MESSAGE)
         raise SandboxCapacityError("执行环境资源已满，请稍后再试。")
 
 
@@ -391,28 +456,45 @@ async def touch_activity(session: AsyncSession, lease_id: str, *, now: datetime 
     await session.commit()
 
 
-async def mark_destroying(session: AsyncSession, lease_id: str, *, now: datetime | None = None) -> bool:
+async def mark_destroying(
+    session: AsyncSession,
+    lease_id: str,
+    *,
+    now: datetime | None = None,
+    idle_before: datetime | None = None,
+) -> bool:
     """抢占销毁权。返回是否抢到（`False` = 别人已在销毁，或它不是活动状态）。
     检查与改必须在同一条 UPDATE 里；`destroying` 只在超过 `DESTROYING_STALE_SECONDS` 后允许重抢。
+
+    `idle_before`（可选）：再叠一条「活动时间必须早于这一刻」。回收循环必须传——它手里的候选是几轮
+    SQL 之前的快照，而排在前面的候选可能要拆几分钟（导出产物 + provider 销毁），期间用户完全可能
+    touch 过租约、并在上面开始一条长命令。不复查活动时间，条件 UPDATE 就会照着陈旧快照把正在跑的
+    机器抽走。用户主动重置等其它调用方不传：它们是「用户当场要求销毁」，活动时间是新的才正常。
     """
     moment = now or datetime.now(timezone.utc)
     stalled_before = moment - timedelta(seconds=DESTROYING_STALE_SECONDS)
 
+    conditions = [
+        SandboxLease.id == lease_id,
+        or_(
+            # 正常入口：三种「可以开始销毁」的状态
+            SandboxLease.state.in_((STATE_READY, STATE_PAUSED, STATE_DESTROY_FAILED)),
+            # 重入入口：`destroying` 只在那次销毁真的卡住后才允许重抢——无条件的
+            # `state='destroying'` 会让两个并发回收者都满足条件各自提交。
+            and_(
+                SandboxLease.state == STATE_DESTROYING,
+                func.coalesce(SandboxLease.destroying_since, SandboxLease.created_at) < stalled_before,
+            ),
+        ),
+    ]
+    if idle_before is not None:
+        # coalesce：`last_activity` 为空表示还没跑过命令，从创建起算（与 `find_destroyable` 同口径，
+        # 否则空活动的租约永远小于阈值、永远抢不到）。
+        conditions.append(func.coalesce(SandboxLease.last_activity, SandboxLease.created_at) < idle_before)
+
     claimed = await session.scalar(
         update(SandboxLease)
-        .where(
-            SandboxLease.id == lease_id,
-            or_(
-                # 正常入口：三种「可以开始销毁」的状态
-                SandboxLease.state.in_((STATE_READY, STATE_PAUSED, STATE_DESTROY_FAILED)),
-                # 重入入口：`destroying` 只在那次销毁真的卡住后才允许重抢——无条件的
-                # `state='destroying'` 会让两个并发回收者都满足条件各自提交。
-                and_(
-                    SandboxLease.state == STATE_DESTROYING,
-                    func.coalesce(SandboxLease.destroying_since, SandboxLease.created_at) < stalled_before,
-                ),
-            ),
-        )
+        .where(*conditions)
         .values(state=STATE_DESTROYING, destroying_since=moment)
         .returning(SandboxLease.id)
     )
@@ -567,6 +649,7 @@ async def heartbeat_alive(redis: Redis, lease_id: str) -> bool:
 
 
 __all__ = [
+    "CAPACITY_DESTROY_RETRYING_MESSAGE",
     "DESTROY_ERROR",
     "DESTROY_HARD_TTL",
     "DESTROY_IDLE",
@@ -591,6 +674,7 @@ __all__ = [
     "find_stale_provisioning",
     "get_active_lease",
     "get_latest_lease",
+    "get_resettable_lease",
     "heartbeat_alive",
     "heartbeat_key",
     "list_active_for_user",
