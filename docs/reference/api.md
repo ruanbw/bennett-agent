@@ -351,6 +351,8 @@ X-RateLimit-Reset: 12
 
 首次同步（不带游标）与分页未拉完时都不挂起，直接返回。
 
+`410` 有两种来源，客户端的动作相同（丢游标、全量重拉）：游标超出服务端当前版本（回滚/换库），或游标早于已被回收的墓碑版本（`sync_counter.purged_before`，见 `SYNC_TOMBSTONE_RETENTION_DAYS`）。不带游标（`since=0`）时永远不报 410。
+
 ## admin（`app/api/admin.py`，prefix `/api/admin`）
 
 整个 router 挂在 `current_admin` 上：未登录 401，`role < admin` 403。只有改角色要求 `superadmin`。

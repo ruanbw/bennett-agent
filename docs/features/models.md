@@ -60,10 +60,11 @@ description: 提供商与模型的两层数据模型、OpenAI 兼容端点接入
 - 环回 / 私有 / 保留段默认放行（本机 LiteLLM 网关与自建 vLLM 常在内网）。`PROVIDER_BLOCK_PRIVATE_TARGETS=true` 时才拒绝。
 - IPv6 会拆出内嵌 IPv4（v4-mapped、6to4、teredo、NAT64、v4-compatible）一起判定，否则 `64:ff9b::a9fe:a9fe` 这种 `is_global` 为真的地址等于放行了 `169.254.169.254`。
 - 主机名先解析再判定，十进制写法（`http://2130706433/`）同样会被拦。
+- **解析失败一律失败关闭**：超时 / SERVFAIL / 空答案抛 `OutboundResolutionError`（`UnsafeOutboundTargetError` 的子类）。放行「无法判定」等于让攻击者控制的域名靠一次可控的解析失败绕过地址校验——判定与连接各解析一次，连接那次仍可能解析到内网或元数据地址。字面量 IP 不经解析，不受影响。
 - 判定结果**不缓存**，每次出站重新解析，否则 DNS rebinding 的窗口会从单次请求拉长到整个进程生命周期。
 - 对话链路的 httpx 客户端 `follow_redirects=False`：守卫只校验管理员填的首跳，307 会把请求送到 `Location` 指向的内网地址。
 
-`http://` 且主机解析为公网地址、且已配 API Key 时会打一条告警（API Key 将以明文经过公网），只告警不拒绝；只要有一个解析结果是内网就不下结论——管理员可能在 VPN 后面。
+`http://` 且主机解析为公网地址、且已配 API Key 时会打一条告警（API Key 将以明文经过公网），只告警不拒绝；只要有一个解析结果是内网就不下结论——管理员可能在 VPN 后面。解析失败时同样跳过告警而不是报错：这里只产出一条日志，「判断不了是不是公网」不该把建提供商拦掉（真正的拒绝在 `reject_private_target` 那条路径上）。
 
 ## 模型快照
 

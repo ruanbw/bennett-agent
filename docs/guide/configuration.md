@@ -5,7 +5,7 @@ description: 按配置组说明每个变量的作用、默认值与启动期守�
 
 # 配置手册
 
-配置全部来自环境变量与 dotenv 文件，由 `app/config/settings.py` 的 `Settings` 统一加载与校验（93 个字段）。本页按组讲「这个变量管什么、默认值是多少、改错了会怎样」，不逐条抄 `.env.example`——那份文件自带逐项中文注释，是同一份配置的另一个副本，两处对不上时以本页为准（本页对齐的是代码）。
+配置全部来自环境变量与 dotenv 文件，由 `app/config/settings.py` 的 `Settings` 统一加载与校验（98 个字段）。本页按组讲「这个变量管什么、默认值是多少、改错了会怎样」，不逐条抄 `.env.example`——那份文件自带逐项中文注释，是同一份配置的另一个副本，两处对不上时以本页为准（本页对齐的是代码）。
 
 三条贯穿全篇的规则：
 
@@ -31,11 +31,17 @@ description: 按配置组说明每个变量的作用、默认值与启动期守�
 
 | 优先级 | 来源 |
 | --- | --- |
-| 1 | 系统环境变量（`export AUTH_SECRET=...`） |
-| 2 | `.env.{APP_ENV}.local` |
-| 3 | `.env.{APP_ENV}` |
-| 4 | `.env.local` |
-| 5 | `.env` |
+| 0 | 构造参数（`Settings(auth_secret=...)`，测试与脚本用） |
+| 1 | 密钥目录文件（`SETTINGS_SECRETS_DIR`，如 `/run/secrets/auth_secret`） |
+| 2 | 系统环境变量（`export AUTH_SECRET=...`） |
+| 3 | `.env.{APP_ENV}.local` |
+| 4 | `.env.{APP_ENV}` |
+| 5 | `.env.local` |
+| 6 | `.env` |
+
+**密钥文件排在系统环境变量之上，这条是刻意的**。pydantic-settings 的默认顺序把 `secrets_dir` 放在最后，于是「运维把密钥挪进 secret 之后，`.env` 里残留的一行旧密钥仍然生效」——两者都能用、都读得到值，日志干净，没有任何信号。改成文件优先，等于「挂载了就以文件为准」，密钥的来源只有一处、可审计。顺序本身钉在 `app/config/settings.py:Settings.settings_customise_sources`。
+
+注意这条只决定**取值**：环境里仍可能留着同名的明文（`env_file:` 照样会把 `.env` 灌进容器）。要连明文也不再进进程环境，生产用 `docker-compose.secrets.yml` 叠加部署——它把这些键置空，值只从 `/run/secrets` 来，见 `docs/guide/deployment.md` 与 `secrets/README.md`。
 
 只存在的文件参与加载，缺失的文件跳过。仓库根的 `.gitignore` 用 `.env*` 忽略全部环境文件，只放行 `.env.example` 与 `frontend/.env` 两个不含密钥的模板——所以 `.env.local`、`.env.staging` 都可以安全地放本地覆盖。
 
@@ -177,6 +183,7 @@ local=stdio:/usr/local/bin/my-mcp-server --port 8080
 | `AUTH_COOKIE_SECURE` | `false` | cookie 是否只走 HTTPS |
 | `AUTH_COOKIE_SAMESITE` | 空 | `lax` / `strict` / `none`，留空 = 自动 |
 | `SESSION_LIFETIME_SECONDS` | `2592000` | 登录态有效期（秒，默认 30 天），下限 60 |
+| `APPROVAL_TOKEN_TTL_SECONDS` | `900` | 审批回执有效期（秒，默认 15 分钟），下限 60；回执另有一次性消费语义，调大只是拉长「挂了审批卡多久还能回来点批准」 |
 | `REGISTRATION_ENABLED` | `true` | 是否允许公开注册 |
 
 会话走 HttpOnly cookie + 服务端会话表（不用 JWT）。`AUTH_COOKIE_NAME` 改名等于让所有已登录用户掉线，多实例部署必须保持一致。
@@ -271,6 +278,8 @@ python3 -c 'import secrets; print(secrets.token_urlsafe(48))'
 | `SYNC_MAX_CONVERSATIONS_PER_USER` | `2000` | 单用户最多保留的未删除会话行数 |
 | `SYNC_MAX_MESSAGES_PER_CONVERSATION` | `5000` | 单个会话最多保留的消息行数 |
 | `SYNC_LONG_POLL_SECONDS` | `25` | pull 无变更时的挂起上限，0 = 立即返回，上限 120 |
+| `SYNC_TOMBSTONE_RETENTION_DAYS` | `30` | 同步墓碑的保留天数，**0 = 永不回收**（见[跨设备同步](../features/sync.md)） |
+| `SYNC_TOMBSTONE_SWEEP_INTERVAL_SECONDS` | `21600` | 墓碑回收循环的间隔（默认 6 小时），0 = 只在启动时回收一次 |
 
 只卡行数挡不住大响应（500 行 × 256 KB 最坏是 128 MB），所以字节上限与行数上限必须同时存在。超限的行按行拒绝，不影响同批其余行；配额类拒绝的语义见[跨设备同步](../features/sync.md)。
 
@@ -282,6 +291,7 @@ python3 -c 'import secrets; print(secrets.token_urlsafe(48))'
 - 设为 `true` 后，环回/私有/保留段一律拒绝。
 - **无论开关如何，链路本地、未指定、组播地址永远被拒绝**——云厂商元数据服务 `169.254.169.254` 就在这一段里。检查还会拆开 IPv6 里内嵌的 IPv4（NAT64、6to4、teredo、IPv4-mapped），否则 `64:ff9b::a9fe:a9fe` 这种写法能绕过。
 - 主机名会先解析成地址再判定，所以 `http://2130706433/` 这类十进制写法会先被解析成 `127.0.0.1`，再走同一套判定（严格模式下同样拒绝）。
+- **解析失败 / 超时 / 空答案一律拒绝**（失败关闭）：判定与连接各解析一次，放行「无法判定」等于让攻击者控制的域名靠一次可控的 DNS 失败把连接导向内网或云元数据地址。症状是「某个域名突然连不上」，错误文案会写「无法解析」而不是「内网」，方便定位。字面量 IP 不经解析，不受影响。
 
 只在服务对外暴露、需要把「管理员填错地址」的风险压到最低时开启。
 

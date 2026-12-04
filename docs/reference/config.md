@@ -1,11 +1,11 @@
 ---
 title: 配置项参考
-description: Settings 里 93 个字段的变量名、类型、默认值与作用，附启动期校验与最小可运行配置。
+description: Settings 里 98 个字段的变量名、类型、默认值与作用，附启动期校验与最小可运行配置。
 ---
 
 # 配置项参考
 
-这一页是查表用的。`app/config/settings.py` 的 `Settings` 共 93 个字段，一个字段对应一个环境变量；表里给出变量名、声明类型、代码里的默认值与它控制什么。讲原理与加载顺序的是 [配置手册](../guide/configuration.md)。
+这一页是查表用的。`app/config/settings.py` 的 `Settings` 共 98 个字段，一个字段对应一个环境变量；表里给出变量名、声明类型、代码里的默认值与它控制什么。讲原理与加载顺序的是 [配置手册](../guide/configuration.md)。
 
 ## 变量名怎么来的
 
@@ -42,7 +42,7 @@ description: Settings 里 93 个字段的变量名、类型、默认值与作用
 | `FALLBACK_MODEL_NAME` | str（可空） | `None` | 备用模型。主模型 5xx / 429 / 超时 / 连接失败时切换一次；401、403、400、404 不切换。留空 = 不启用。 |
 | `MODEL_DESCRIPTION_FIELD` | str | `magpie_label` | 上游模型条目里用作展示描述的字段名，缺失时回退为 `provider name`（`app/services/model_service/gateway.py:215`）。 |
 | `MODEL_UPSTREAM_TIMEOUT` | float | `120.0` | 上游调用的**空闲**超时（秒，≥0）：多久没收到数据就放弃。0 = 不限制。不是总时长，所以不会提前掐断长流式输出。 |
-| `PERMISSION_CEILING` | str | `""` | 本部署允许授予的权限上限，逗号分隔；留空 = 全部允许。客户端在请求体里声明的 `permissions` 与它求交集，超出的部分当作未授予（工具改为逐次询问）。面向公网/共享部署时建议去掉 `manage` 与 `dangerous`（`app/runtime/permissions.py`）。 |
+| `PERMISSION_CEILING` | str | `read,write,network,external` | 本部署允许授予的权限上限，逗号分隔。客户端在请求体里声明的 `permissions` 与它求交集，超出的部分当作未授予（工具改为逐次询问）。默认不含 `execute` / `manage` / `dangerous`：这三分项会让 `sandbox_exec` / `sandbox_reset` 零审批执行，必须由 operator 逐项写出来。**留空 / 全空白不是「全部允许」**，而是退到最小集合 `read + network`——想放开全部必须显式列出七个键（`app/runtime/permissions.py:configured_ceiling`）。 |
 | `PROVIDER_BLOCK_PRIVATE_TARGETS` | bool | `False` | 提供商出站目标是否必须是公网地址。无论开关如何，链路本地、未指定、组播地址（含云元数据服务）永远拒绝（`app/services/model_service/outbound_guard.py:131`）。 |
 | `BOOTSTRAP_PROVIDER_FROM_ENV` | bool | `True` | 全新库首次启动时是否用上面三项引导一条提供商。初始化标记写入后永不清除，删光提供商重启也不会再次引导（`app/services/model_service/provider_sync.py:509`）。 |
 
@@ -127,6 +127,7 @@ Redis 故障时的行为由限流那两个字段决定（见下一节），缓�
 | `AUTH_COOKIE_SECURE` | bool | `False` | cookie 是否只走 HTTPS。本地 http 调试必须保持 false，否则浏览器不回传 cookie，表现为「登录成功但下一个请求未登录」。 |
 | `AUTH_COOKIE_SAMESITE` | `Literal["lax","strict","none"]`（可空） | `None` | `None` = 自动：`CORS_ALLOW_CREDENTIALS=true` 时取 `none`，否则取 `lax`（`app/config/settings.py:821`）。生效值为 `none` 时必须 `AUTH_COOKIE_SECURE=true`。 |
 | `SESSION_LIFETIME_SECONDS` | int | `2592000` | 登录态有效期（秒，≥60，默认 30 天），同时决定 cookie 的 Max-Age（`app/services/auth.py:71`）。 |
+| `APPROVAL_TOKEN_TTL_SECONDS` | int | `900` | 审批回执（`approval_token`）的有效期（秒，≥60，默认 15 分钟）。回执是**一次性**凭据（每次续跑消费一个 `jti`），所以这个值只决定「挂了审批卡多久之内回来还有效」，不是「多久内可以重复执行」。校验侧另有 60 秒时钟偏移容忍（`app/services/approval_token.py:CLOCK_SKEW_SECONDS`）。调大 = 可重放窗口同步变长。 |
 | `REGISTRATION_ENABLED` | bool | `True` | 是否允许公开注册。关闭后注册端点返回 403（`app/api/auth.py:77`），需要用 `scripts/seed_admin.py` 或后台建号。 |
 | `PROVIDER_KEY_SECRET` | str（可空） | `None` | 加密库里提供商 API Key 的密钥；不设则回退 `AUTH_SECRET`。**建议独立设置**：签名密钥泄露要立刻换，而换 `AUTH_SECRET` 会让全部已加密的 Key 解不开；反过来为了保住密文而拖着不换签名密钥，重置密码令牌就能被伪造。生产环境要求 ≥32 字符（`app/config/settings.py`）。 |
 | `PROVIDER_KEY_SECRET_PREVIOUS` | str（可空） | `None` | 只在轮换期间设置。`secret_box` 是 `MultiFernet`，新→旧依次尝试解密，所以旧密文（`enc:v1:` 与旧 kid 的 `enc:v2:`）仍可读。重加密完成后（`scripts/rotate_provider_keys.py --apply`）**必须删掉**，否则泄露的旧密钥一直能解开库里的密文。 |
@@ -181,6 +182,8 @@ Redis 故障时的行为由限流那两个字段决定（见下一节），缓�
 | `SYNC_MAX_CONVERSATIONS_PER_USER` | int | `2000` | 单用户最多保留的未删除会话行数（≥1）。 |
 | `SYNC_MAX_MESSAGES_PER_CONVERSATION` | int | `5000` | 单个会话最多保留的消息行数（≥1），超出的新行按 `quota_exceeded` 拒绝。 |
 | `SYNC_LONG_POLL_SECONDS` | float | `25.0` | pull 无变更时的挂起上限（0–120，0 = 立即返回）（`app/api/sync.py:97`）。 |
+| `SYNC_TOMBSTONE_RETENTION_DAYS` | int | `30` | 同步墓碑的保留天数（≥0，**0 = 永不回收**）。超过保留期仍没被设备取走的墓碑会被物理删除，同时推进 `sync_counter.purged_before`，让落后于它的游标收到 410 全量重拉（`app/db/maintenance.py:cleanup_sync_tombstones`）。 |
+| `SYNC_TOMBSTONE_SWEEP_INTERVAL_SECONDS` | float | `21600` | 墓碑回收后台循环的间隔（≥0，默认 6 小时；0 = 只在启动时回收一次）。单轮失败只记日志，循环不退出（`app/db/maintenance.py:run_tombstone_sweeper`）。 |
 
 长轮询的唤醒是进程内的：多 worker 部署下跨进程唤醒不成立，见 [运维总览](../ops/index.md)；同步协议本身见 [跨设备同步](../features/sync.md)。
 
@@ -225,7 +228,7 @@ Redis 故障时的行为由限流那两个字段决定（见下一节），缓�
 
 ## 最小可运行配置
 
-严格来说没有必填项：93 个字段全有默认值，其中 `DATABASE_URL` 与 `REDIS_URL` 的默认值正好对上 `docker-compose.yml` 起的 postgres（`bennett:bennett@127.0.0.1:5432`）与 redis（`6379`）。真正的门槛是**依赖服务可连**——Postgres 必须有（启动即建表并校验漂移），Redis 可缺（降级），对象存储只在 `SANDBOX_ENABLED=true` 时需要。`LITELLM_API_BASE` 默认指向本机 4000 端口的 LiteLLM 代理，那个代理不在 compose 里，需要自备；网关不可达不影响启动（引导只写库、不联网），但对话时会失败。
+严格来说没有必填项：98 个字段全有默认值，其中 `DATABASE_URL` 与 `REDIS_URL` 的默认值正好对上 `docker-compose.yml` 起的 postgres（`bennett:bennett@127.0.0.1:5432`）与 redis（`6379`）。真正的门槛是**依赖服务可连**——Postgres 必须有（启动即建表并校验漂移），Redis 可缺（降级），对象存储只在 `SANDBOX_ENABLED=true` 时需要。`LITELLM_API_BASE` 默认指向本机 4000 端口的 LiteLLM 代理，那个代理不在 compose 里，需要自备；网关不可达不影响启动（引导只写库、不联网），但对话时会失败。
 
 所以最小 `.env` 要写的是两项依赖地址、一组网关凭据和一个签名密钥：
 

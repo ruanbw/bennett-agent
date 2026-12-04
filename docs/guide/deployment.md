@@ -57,7 +57,16 @@ python3 -c 'import secrets; print(secrets.token_urlsafe(48))'
 - **compose 会用 `.env` 做插值，`environment:` 又覆盖 `env_file:`**。所以生产容器里的 `APP_ENV` 被硬编码为 `production`，不依赖 `.env` 的值——否则从 `.env.example` 复制出来的 `development` 会让全部生产守卫（拒绝占位密钥、强制 Secure cookie、关 `/docs`、收紧 CORS）一条都不生效。
 - **`environment:` 里的服务地址必须覆盖 `env_file:` 里的宿主机地址**：数据库走 `postgres:5432`，Redis 走 `redis:6379`，对象存储走 `rustfs:9000`。
 - **`NO_PROXY` / `no_proxy` 已自动追加 `postgres,redis,rustfs`**。不配的话容器内的 `http://rustfs:9000` 会被宿主代理拦掉，报错看起来像「对象存储没起来」。
-- **密钥不要写进 compose 文件**。compose 用 `env_file:` 而不是逐条 `environment:`，正是为了不让 `AUTH_SECRET` 出现在 `docker inspect` 的容器元数据里。
+- **密钥不要写进 `.env`，改用 `docker-compose.secrets.yml` 叠加**。`.env` 是 `env_file:` 的来源，写在那里的每一项都会变成**容器进程环境变量**：`docker inspect`、`/proc/1/environ`、崩溃转储、以及容器内任意子进程（沙箱执行、curl、被注入的脚本）都能读到明文。`env_file:` 的用处是「不用逐条写 `environment:`」，它**不**提供任何保密性。生产走文件挂载：
+
+  ```bash
+  bash scripts/setup_secrets.sh
+  docker compose -f docker-compose.yml -f docker-compose.secrets.yml --profile app up -d --build
+  ```
+
+  叠加文件给 `app` 与 `postgres` 挂 `/run/secrets/*`，并把这些同名环境变量置空——所以 `docker inspect` 里看到的是一行空值。哪些文件对应哪个配置项、权限怎么设，见 `secrets/README.md`。
+- **不改 `.env` 里的 `POSTGRES_PASSWORD` 也仍然要保留它（非空）**。原因不是它还会被读取，而是 compose 会对每个文件单独插值：`docker-compose.yml` 里那行 `${POSTGRES_PASSWORD:?...}` 无论后面是否被置空都会先求值。生产时的权威值是 `secrets/postgres_*`（Postgres 初始化）与 `secrets/database_url`（应用连接串），两者必须一致，由 `scripts/setup_secrets.sh` 保证。
+- **不加叠加文件仍然能起**（`docker compose --profile app up -d --build`），此时密钥只能放 `.env`，也就等于放进了进程环境。那条路径保留是为了不破坏本地全栈调试，不要用在对外服务上。
 - **容器加了 `cap_drop: [ALL]` 与 `no-new-privileges:true`**（`docker-compose.yml`）。应用进程不需要任何 Linux capability（不绑低端口、不建网、不调 raw socket），先全部丢掉再按需加回，比逐条列黑名单可靠：`CAP_NET_RAW` 这类能绕开网络策略的能力很难穷举。`no-new-privileges` 挡住 `setuid` 提权，让「应用进程被拿下」不等于「容器 root」。
 - **`AUTH_SECRET` 同时是库里 API Key 的加密密钥**（`app/config/secret_box.py`）。轮换它等于让所有已加密的 Key 解不开，需要在管理后台逐个重填；`/health/ready` 的 `provider_keys` 项会点名。
 - **连接池总量 = (`DATABASE_POOL_SIZE` + `DATABASE_MAX_OVERFLOW`) × 进程数**，默认 10 + 10 = 20。`main.py` 不起多 worker，所以单容器就是一个进程；多实例部署时乘以实例数，并确保明显小于 compose 里设的 Postgres `max_connections=200`。

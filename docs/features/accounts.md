@@ -34,6 +34,8 @@ description: fastapi-users 的 HttpOnly Cookie 会话、三档 RBAC 边界、限
 
 会话 token 入库前先摘要，读取时 Redis 做 cache-aside 热缓存：库是权威，撤销先删库再删缓存，缓存残留由短 TTL（`REDIS_SESSION_CACHE_TTL_SECONDS`，默认 60 秒，且不超过会话剩余寿命）兜住，所以撤销的传播延迟有界。缓存键是摘要而不是原文，Redis 被读也拿不到可回放的令牌。
 
+读取只按摘要查一次，不保留「查不到摘要把原文再查一次」的回退：库里的摘要本身是 43 字符 base64url，形状与 cookie 原文一致，留着回退等于读过库的人把摘要当 cookie 发来就能接管会话。因此升级后**升级前写入的明文会话行失效，那批用户需要重新登录一次**——这是有意取舍，一次性重新登录优于「读库即接管在线会话」。
+
 ## 三档角色
 
 `app/roles.py` 是 RBAC 的唯一事实来源，`Role` 是 IntEnum，值的顺序就是权限顺序。

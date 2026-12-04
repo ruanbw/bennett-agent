@@ -20,7 +20,7 @@ docker compose down -v && docker compose up -d postgres
 生产库不能 `down -v` 重建，升级走 Alembic（`migrations/` + `alembic.ini`，`script_location` 指向前者）。它与 `init.sql` **共存而非替换**：表结构的事实来源仍是脚本，Alembic 只负责「已有库怎么从 A 挪到 B」。
 
 - 新库 / 开发库不变：启动时执行 `init.sql`，baseline（`migrations/versions/0001_baseline.py`）自动 stamp，不需要手动 `upgrade`。
-- 生产改表 = 改 `sql/init.sql` + `uv run alembic revision -m "..."` 手写一个增量脚本，两者一起提交，然后在生产跑 `uv run alembic upgrade head`。
+- 生产改表 = 改 `sql/init.sql` + `uv run alembic revision -m "..."` 手写一个增量脚本，两者一起提交，然后在生产跑 `uv run alembic upgrade head`。第一个可参照的实例是 `migrations/versions/0002_sync_tombstone_gc.py`（`ADD COLUMN IF NOT EXISTS` + 存量数据回填 + 部分索引）。
 - 禁用 `--autogenerate` 直出：它会把「模型与库的差」全写进脚本，包括你不打算动的历史遗留。
 - baseline 幂等：业务表已经在就只建/更新 `alembic_version`，不在则报错引导先跑 `init.sql`——首建永远归启动守卫，Alembic 只管增量。`tests/test_migrations.py` 离线锁住了这四件事（单链、stamp 分支、downgrade 只删版本行、env.py 的两个绑定）。
 
@@ -81,6 +81,8 @@ app_setting      独立键值表（模型注册表初始化标记）
 - `version` 是拉取游标的来源。任何一行变化都取新号；`(user_id, version)` 索引让增量拉取直接命中。
 - `client_rev` 是客户端修订号，服务端据此拒绝「旧内容覆盖新内容」的重放。
 - `deleted` 是墓碑，不是硬删除：删会话只改这一位（硬删会话行会让另一台设备把它推回来），该会话的 `message` 行则直接清掉——墓碑是删除信号，消息没有保留价值。
+- `tombstoned_at` 是墓碑的**服务端**时刻（`TIMESTAMPTZ`），只在 `deleted` false→true（或插入即墓碑）时由 `now()` 写一次。它是过期回收的唯一判据；客户端可填的时间戳绝不能进这个位置（填 1970 就能让刚写下的墓碑立刻被清掉）。
+- `sync_counter.purged_before` 记「已被回收的墓碑里最大的 `version`」。`pull` 拿游标与它比，落后就返回 410 让客户端整库重拉——回收之后那条删除信号再也不会出现在任何增量结果里。
 - `created_at` / `updated_at` 是客户端毫秒时间戳，只用于展示排序，不能当同步判据。
 
 ## 沙箱租约与命令审计
@@ -120,7 +122,8 @@ CREATE UNIQUE INDEX ux_sandbox_lease_one_per_user
 | --- | --- |
 | 删用户 | `accesstoken` / `sync_counter` / `conversation` / `message` / `sandbox_lease` 级联删除；沙箱命令随租约级联 |
 | 删提供商 | `provider_model` 级联删除 |
-| 删会话 | 会话行写 `deleted=true` 墓碑，不物理删；该会话的 `message` 行直接删掉。服务端没有过的会话 id 推墓碑不落库（只回 accepted），否则谁都能预占 id |
+| 删会话 | 会话行写 `deleted=true` 墓碑并记 `tombstoned_at=now()`，不立即物理删；该会话的 `message` 行直接删掉。服务端没有过的会话 id 推墓碑**也**落库（离线期间「新建又删除」的删除行可能先到，不落墓碑则后到的创建会把它复活） |
+| 墓碑过期 | 后台循环（默认每 6 小时）按 `SYNC_TOMBSTONE_RETENTION_DAYS`（默认 30 天，0 = 永不回收）删掉 `deleted AND tombstoned_at < cutoff` 的会话，同时把最大的被删 `version` 推进到 `sync_counter.purged_before`（见 `app/db/maintenance.py:cleanup_sync_tombstones`） |
 | 登出 / 踢人 | 删 `accesstoken` 行，会话立即失效 |
 | 会话过期 | 启动时与每次登录成功后删掉 `created_at` 早于 `SESSION_LIFETIME_SECONDS` 的行（表上没有过期列，见上） |
 | 封禁 | `user.is_active=false`，并拆掉该用户名下所有沙箱 |

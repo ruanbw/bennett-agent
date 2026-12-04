@@ -190,7 +190,9 @@ with (
 - `build_resume_results_for` 按历史里「有调用但没有结果」的 id 逐条取决定，
   **缺失即拒绝**（`ToolDenied`）。
 - 服务端不看客户端声明，只看历史形状（`all_deferred_ids`）；同时校验 `approval_token`
-  ——它把「这一组 id」绑定到「这个用户」，伪造的历史算不出签名（`verify_approvals`）。
+  ——它把「这一组 id」绑定到「这个用户 + 这一轮会话」，伪造的历史算不出签名（`verify_approvals`）。
+  回执还有 TTL（`APPROVAL_TOKEN_TTL_SECONDS`）与一次性消费（Redis `SET NX` 记 `jti`），
+  所以同一份回执不能在稍后被原样重放；过期、换会话、重放、Redis 不可用时都按「重新审批」处理。
 - 「本次会话允许」先把权限写回会话（`frontend/src/lib/permissions.ts`），
   续跑请求里的 `permissions` 就是这一轮的完整授权快照。
 - 续跑时 `current_prompt` 是 `None` 而不是空串：空串会产出一条 content 为空的 user 消息，

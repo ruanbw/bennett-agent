@@ -104,6 +104,7 @@ description: 按来源分组的错误目录：触发条件、状态码、错误�
 | 提供商 id 不存在 | 404 | `提供商不存在` | 刷新列表 | `app/api/admin.py:87-91`、`app/api/admin.py:167-168`、`app/api/admin.py:178-179` |
 | Base URL 指向云元数据 / 链路本地地址 | 400 | `出站地址不允许指向链路本地或未指定地址（<ip>）` | 换地址；这是 SSRF 防护，没有开关 | `app/services/network_guard.py:167` |
 | `PROVIDER_BLOCK_PRIVATE_TARGETS` 开启且指向内网 | 400 | `出站地址不允许指向内网地址（<ip>）` | 换地址，或关掉该严格模式（本机网关场景） | `app/services/network_guard.py:169` |
+| 主机名解析不出来（超时 / SERVFAIL / 空答案） | 400 | `无法解析出站目标的主机名（...，host=<host>）` / `出站目标的主机名没有解析出任何地址（host=<host>）` | 查 DNS 与域名拼写。这是失败关闭，不是「内网」——文案刻意分开，避免去查私网配置这个错误的方向 | `app/services/network_guard.py`（`OutboundResolutionError`） |
 | 没填 Base URL 也没选预设 | 400 | `必须填写 Base URL，或选择一个厂商预设` | 补字段 | `app/services/model_service/provider_sync.py:162` |
 | 改了 Base URL 但没重填 API Key | 400 | `更换 Base URL 时必须重新填写 API Key` | 重填密钥：旧 key 不能被送到新地址 | `app/api/admin.py:161-163`、`app/services/model_service/provider_sync.py:262` |
 | 同一提供商下已有同名模型 | 409 | `该模型已存在` | 改 `model_id` 或改已有那条 | `app/api/admin.py:297-298` |
