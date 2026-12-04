@@ -71,6 +71,7 @@ export default defineConfig({
             { text: '配置手册', link: '/guide/configuration' },
             { text: '前端开发与构建', link: '/guide/frontend' },
             { text: '生产部署', link: '/guide/deployment' },
+            { text: '常见问题', link: '/guide/faq' },
           ],
         },
       ],

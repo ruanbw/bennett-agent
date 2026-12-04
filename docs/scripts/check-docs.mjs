@@ -1,5 +1,6 @@
 #!/usr/bin/env node
-// 文档质量检查：frontmatter、相对链接、标题层级、占位符、代码围栏。
+// 文档质量检查：frontmatter、相对链接、标题层级、单 H1、表格对齐、代码围栏（含语言标记）、
+// 列表标记、行尾空格、占位符。
 // 只用 node: 内置模块，零依赖：npm ci 之前也能跑，也不依赖 vitepress 构建。
 // 文件清单从 docs/ 实际内容遍历得出，新页面（如 docs/reference/）没落盘时不参与检查，不需要改脚本。
 // 每条问题输出为「文件:行号  说明」，有问题时退出码为 1。
@@ -131,6 +132,60 @@ function checkLinks(lines, inFence, bodyStart, file) {
   }
 }
 
+// 表格分隔行必须是带空格的紧凑式（`| --- | --- |`）：`|---|---|` 在不同渲染器下
+// 列宽算法不一致，而两侧留空格是 VitePress/GitHub 都按字面等宽渲染的唯一写法。
+function checkTables(lines, inFence, bodyStart, file) {
+  const separator = /^\s*\|?(\s*:?-{3,}:?\s*\|)+\s*:?-{3,}:?\s*\|?\s*$/;
+  for (let i = bodyStart; i < lines.length; i += 1) {
+    if (inFence[i] || !separator.test(lines[i])) continue;
+    const cells = lines[i].trim().replace(/^\||\|$/g, '').split('|');
+    const bad = cells.filter((cell) => !/^\s+:?-{3,}:?\s+$/.test(cell));
+    if (bad.length > 0 || !lines[i].includes(' | ')) {
+      report(file, i + 1, '表格分隔行格式：应写成 `| --- | --- |`（每条竖线两侧留空格）');
+    }
+  }
+}
+
+// 开围栏必须带语言标记：没有标记的代码块在站点里是灰底等宽，复制按钮与高亮都没有。
+function checkFenceLanguage(lines, bodyStart, file) {
+  let open = null;
+  for (let i = bodyStart; i < lines.length; i += 1) {
+    const fence = /^\s{0,3}(`{3,}|~{3,})(.*)$/.exec(lines[i]);
+    if (!fence) continue;
+    if (!open) {
+      open = { line: i + 1, info: fence[2].trim() };
+      if (!open.info) report(file, i + 1, '代码块缺少语言标记（bash / python / yaml / json / dotenv / sql / text）');
+    } else {
+      open = null;
+    }
+  }
+}
+
+// 每个文件只能有一个 H1：站点里 H1 由 frontmatter 的 title 渲染，正文再出现一个就是两个标题。
+function checkSingleH1(lines, inFence, bodyStart, file) {
+  const h1 = [];
+  for (let i = bodyStart; i < lines.length; i += 1) {
+    if (!inFence[i] && /^#\s+\S/.test(lines[i])) h1.push(i + 1);
+  }
+  if (h1.length > 1) report(file, h1[1], `出现第 ${h1.length} 个 H1（只能有一个）`);
+}
+
+// 无序列表统一 `-`：混用 `*` / `+` 会让缩进与后续嵌套层级对不齐。
+function checkListMarkers(lines, inFence, bodyStart, file) {
+  for (let i = bodyStart; i < lines.length; i += 1) {
+    if (inFence[i]) continue;
+    if (/^\s*[*+]\s+\S/.test(lines[i])) report(file, i + 1, '无序列表请用 `- `（不要 `*` 或 `+`）');
+  }
+}
+
+// 行尾空格：Markdown 里两个空格是硬换行，容易在本不需要换行的地方造出断行。
+function checkTrailingWhitespace(lines, inFence, bodyStart, file) {
+  for (let i = bodyStart; i < lines.length; i += 1) {
+    if (inFence[i]) continue;
+    if (/[ \t]+$/.test(lines[i])) report(file, i + 1, '行尾有空白字符');
+  }
+}
+
 function checkPlaceholders(lines, inFence, bodyStart, file) {
   for (let i = bodyStart; i < lines.length; i += 1) {
     if (inFence[i]) continue;
@@ -169,6 +224,11 @@ function checkFile(file) {
   const bodyStart = checkFrontmatter(frontmatter, file);
   const inFence = scanCodeFences(lines, bodyStart, file);
   checkHeadings(lines, inFence, bodyStart, file);
+  checkSingleH1(lines, inFence, bodyStart, file);
+  checkTables(lines, inFence, bodyStart, file);
+  checkFenceLanguage(lines, bodyStart, file);
+  checkListMarkers(lines, inFence, bodyStart, file);
+  checkTrailingWhitespace(lines, inFence, bodyStart, file);
   checkLinks(lines, inFence, bodyStart, file);
   checkPlaceholders(lines, inFence, bodyStart, file);
 }

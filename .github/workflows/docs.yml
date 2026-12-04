@@ -49,7 +49,8 @@ jobs:
         run: npm ci
 
       - name: 校验文档
-        # frontmatter、相对链接、标题层级、占位符与代码围栏，零依赖脚本，见 docs/scripts/check-docs.mjs。
+        # frontmatter、相对链接、标题层级、单 H1、表格分隔行、代码围栏语言、
+        # 列表标记、行尾空格与占位符；零依赖脚本，见 docs/scripts/check-docs.mjs。
         run: npm run check
 
       - name: 构建
