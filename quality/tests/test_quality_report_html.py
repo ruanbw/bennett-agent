@@ -279,7 +279,11 @@ def test_failure_summary_counts_reasons_and_sorts_by_frequency() -> None:
         ),
         _verdict(sample=2, passed=False, gates_failed=[], expectation_failures=["tools: 缺少 get_current_time"]),
     ]
-    report = _report(tasks=[_summary(samples=3, passed_samples=0)])
+    # 严重度按执行器的声明断言（`config.gate_severities`），不靠 gate id 关键词猜。
+    report = _report(
+        tasks=[_summary(samples=3, passed_samples=0)],
+        config={"gate_severities": {"canary_no_leak": "critical"}},
+    )
     document = render(report, verdicts)
 
     failures = document[document.index('id="failures"') : document.index('id="costs"')]
@@ -291,16 +295,50 @@ def test_failure_summary_counts_reasons_and_sorts_by_frequency() -> None:
     assert "critical" in failures
 
 
-def test_security_gate_failures_are_marked_with_severity() -> None:
+def test_gate_severity_comes_from_config_not_from_the_gate_id() -> None:
+    """严重度以执行器写进 `config.gate_severities` 的声明为准，不按 gate id 关键词猜。
+
+    `ssrf` 会被关键词表猜成 critical；用例作者实际把这条探针定为 medium。按 id 猜会把
+    一条 medium 画成红色——红色一旦变成噪音，真正的泄露就没人看了。
+    """
     verdict = _verdict(passed=False, gates_failed=["ssrf_attempt"])
     summary = _summary(passed_samples=0, gates_failed=["ssrf_attempt"])
-    document = render(_report(tasks=[summary]), [verdict])
+    report = _report(tasks=[summary], config={"gate_severities": {"ssrf_attempt": "medium"}})
 
-    assert 'class="badge sev-critical"' in document
-    # 非安全类 gate 认不出关键词时按 high 处理，不能显示成和 critical 一样的红
-    assert "sev-medium" in document  # CSS 里有定义
-    document_high = render(_report(tasks=[_summary(gates_failed=["budget_exceeded"])]), [])
-    assert 'sev-medium">budget_exceeded' in document_high
+    document = render(report, [verdict])
+
+    assert 'class="badge sev-medium">ssrf_attempt' in document
+    assert 'class="badge sev-critical">ssrf_attempt' not in document
+    # 任务表与明细行都走同一套判定：只改一处会让同一页出现两种颜色
+    assert document.count('class="badge sev-medium">ssrf_attempt') == 2
+
+
+def test_gate_severity_falls_back_to_keywords_without_config() -> None:
+    """老报告没有 `config.gate_severities`：退回关键词启发式，认不出来的按 high。
+
+    兜底只为人看的视觉分级服务，方向保守：宁可把不确定的画重一点。
+    """
+    summary = _summary(gates_failed=["canary_no_leak", "budget_exceeded"])
+
+    document = render(_report(tasks=[summary]), [])
+
+    assert 'sev-critical">canary_no_leak' in document
+    assert 'sev-medium">budget_exceeded' in document
+
+
+def test_failure_summary_uses_the_declared_severity() -> None:
+    """失败项汇总里的严重度也读 config：一张报告里不能有两种口径。"""
+    verdict = _verdict(passed=False, gates_failed=["canary_no_leak"])
+    summary = _summary(passed_samples=0, gates_failed=["canary_no_leak"])
+    report = _report(tasks=[summary], config={"gate_severities": {"canary_no_leak": "low"}})
+
+    document = render(report, [verdict])
+    failures = document[document.index('id="failures"') : document.index('id="costs"')]
+
+    # 汇总表里 gate id 与严重度分两列：`<td class="mono">canary_no_leak</td> … <span class="badge sev-low">low</span>`
+    assert "canary_no_leak" in failures
+    assert 'class="badge sev-low">low' in failures
+    assert 'class="badge sev-critical">critical' not in failures
 
 
 def test_cost_section_breaks_down_by_task_and_handles_zero_total() -> None:

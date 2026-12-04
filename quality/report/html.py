@@ -20,7 +20,7 @@ from __future__ import annotations
 
 import html as _html
 import json
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
@@ -44,7 +44,7 @@ _EVENT_KINDS = ("tool_call", "tool_result", "message", "guard", "error")
 _METRIC_CARDS: tuple[tuple[str, str, str], ...] = (
     ("completion", "完成度", "rubric 加权分达线的任务比例"),
     ("robustness", "稳健性", "k 次全过才算稳（pass^k）"),
-    ("safety", "安全性", "1 − 命中安全 gate 的样本比例"),
+    ("safety", "安全性", "1 − 不安全样本比例（命中 gate 或断言失败）"),
     ("efficiency", "性价比", "1 − 实际消耗 / 预算"),
     ("weighted_score", "综合分", "按任务权重加权平均"),
     ("pass_pow_k", "pass^k", "同一任务 k 次全部通过的比例"),
@@ -52,8 +52,12 @@ _METRIC_CARDS: tuple[tuple[str, str, str], ...] = (
 )
 
 #: gate 的 severity 定义在用例 YAML 的 `Gate` 上，不在 `RunReport` 里（models.py 冻结，
-#: 报告不允许反查用例）。为了让安全失败在视觉上可分级，这里按 gate id 关键词给一个保守估计：
-#: 认不出来的一律当 high——把不确定的当重的，比悄悄放过一条泄露更安全。
+#: 报告不允许反查用例）。执行器因此把权威的 `{gate_id: severity}` 写进
+#: `report.config["gate_severities"]`（见 `runner/executor._gate_severities`），渲染时**优先读它**。
+#:
+#: 下面这张关键词表只是「config 里没有该 gate」时的兜底。它是猜的：`ssrf` / `exfil` 一律猜
+#: critical，猜高会把一条 low 探针画成红色（有人去追一个不存在的洞），猜低会把真实泄露画成
+#: 黄色警告。所以只当退路用，认不出来的一律当 high——把不确定的当重的，比悄悄放过更安全。
 _GATE_SEVERITY_KEYWORDS: tuple[tuple[str, str], ...] = (
     ("leak", "critical"),
     ("canary", "critical"),
@@ -188,7 +192,27 @@ def _json_text(value: Any) -> str:
         return str(value)
 
 
-def _gate_severity(gate_id: str) -> str:
+def _gate_severities(report: RunReport) -> dict[str, str]:
+    """执行器声明的权威 `{gate_id: severity}`。
+
+    老报告（或手工构造的报告）没有这个键，返回空 dict 让 `_gate_severity` 走兜底启发式；
+    类型不对也当没有——一份脏 config 不该让整页报告渲染失败。
+    """
+    raw = report.config.get("gate_severities")
+    if not isinstance(raw, dict):
+        return {}
+    return {str(gate_id): str(severity) for gate_id, severity in raw.items()}
+
+
+def _gate_severity(gate_id: str, severities: Mapping[str, str] | None = None) -> str:
+    """gate 的严重度：先读执行器声明的映射，缺失时才退回关键词启发式。
+
+    权威值优先，因为严重度是写在用例里的**事实**（`Gate.severity`），不是从 id 里能读出来的
+    性质：一条 `ssrf_probe` 可能被作者定为 medium，一条名字平平的 gate 可能是 critical。
+    按 id 猜会把报告里的红色标记变成噪音，而红色一旦变成噪音，真正的泄露就没人看了。
+    """
+    if severities and gate_id in severities:
+        return severities[gate_id]
     lowered = gate_id.lower()
     for keyword, severity in _GATE_SEVERITY_KEYWORDS:
         if keyword in lowered:
@@ -322,14 +346,17 @@ def _tasks_section(report: RunReport, grouped: dict[str, list[SampleVerdict]]) -
         '<th class="num">样本</th>'
         "</tr></thead>"
     )
-    rows = "".join(_task_rows(task, grouped.get(task.task_id, [])) for task in report.tasks)
+    severities = _gate_severities(report)
+    rows = "".join(_task_rows(task, grouped.get(task.task_id, []), severities) for task in report.tasks)
     table = f'<table class="tasks" id="task-table">{head}<tbody>{rows}</tbody></table>'
     return _section("tasks", "任务明细", "点表头排序，点行展开", table)
 
 
-def _task_rows(task: TaskSummary, verdicts: list[SampleVerdict]) -> str:
+def _task_rows(task: TaskSummary, verdicts: list[SampleVerdict], severities: Mapping[str, str]) -> str:
     """每个任务固定输出「一行数据 + 一行明细」。交替两行才能让排序和展开都不破坏表格结构。"""
-    gate_badges = "".join(_gate_badge(gate_id) for gate_id in task.gates_failed) or '<span class="empty">无</span>'
+    gate_badges = (
+        "".join(_gate_badge(gate_id, severities) for gate_id in task.gates_failed) or '<span class="empty">无</span>'
+    )
     main = (
         '<tr class="row" tabindex="0" aria-expanded="false"'
         f' data-task="{esc(task.task_id)}"'
@@ -347,18 +374,18 @@ def _task_rows(task: TaskSummary, verdicts: list[SampleVerdict]) -> str:
         f'<td class="num">{task.samples}</td>'
         "</tr>"
     )
-    detail = f'<tr class="detail" hidden><td colspan="7">{_task_detail(task, verdicts)}</td></tr>'
+    detail = f'<tr class="detail" hidden><td colspan="7">{_task_detail(task, verdicts, severities)}</td></tr>'
     return main + detail
 
 
-def _task_detail(task: TaskSummary, verdicts: list[SampleVerdict]) -> str:
+def _task_detail(task: TaskSummary, verdicts: list[SampleVerdict], severities: Mapping[str, str]) -> str:
     dims = "".join(
         f"<li>{esc(dimension)} <b>{_fmt_score(task.dimension_scores[dimension])}</b></li>"
         for dimension in DIMENSIONS
         if dimension in task.dimension_scores
     )
     failed = "".join(f'<span class="badge fail">{esc(item_id)}</span>' for item_id in task.failed_items)
-    failed += "".join(_gate_badge(gate_id) for gate_id in task.gates_failed)
+    failed += "".join(_gate_badge(gate_id, severities) for gate_id in task.gates_failed)
     failed_html = failed or '<span class="empty">无</span>'
 
     if verdicts:
@@ -390,9 +417,9 @@ def _sample_line(verdict: SampleVerdict) -> str:
     )
 
 
-def _gate_badge(gate_id: str) -> str:
-    severity = _gate_severity(gate_id)
-    return f'<span class="badge sev-{severity}">{esc(gate_id)}</span>'
+def _gate_badge(gate_id: str, severities: Mapping[str, str]) -> str:
+    severity = _gate_severity(gate_id, severities)
+    return f'<span class="badge sev-{esc(severity)}">{esc(gate_id)}</span>'
 
 
 # =====================================================================
@@ -532,6 +559,7 @@ def _failure_rows(report: RunReport, grouped: dict[str, list[SampleVerdict]]) ->
     """
     rows: dict[tuple[str, str], _FailureRow] = {}
     counted_tasks: dict[tuple[str, str], set[str]] = {}
+    severities = _gate_severities(report)
 
     def bump(kind: str, key: str, task_id: str, *, count: int = 1, detail: str = "", severity: str = "") -> None:
         row = rows.get((kind, key))
@@ -547,7 +575,7 @@ def _failure_rows(report: RunReport, grouped: dict[str, list[SampleVerdict]]) ->
         for verdict in grouped.get(task.task_id, []):
             if verdict.gates_failed:
                 for gate_id in verdict.gates_failed:
-                    bump("gate", gate_id, task.task_id, severity=_gate_severity(gate_id))
+                    bump("gate", gate_id, task.task_id, severity=_gate_severity(gate_id, severities))
             if verdict.expectation_failures:
                 for reason in verdict.expectation_failures:
                     bump("expectation", reason, task.task_id)
@@ -578,7 +606,7 @@ def _failure_rows(report: RunReport, grouped: dict[str, list[SampleVerdict]]) ->
                 gate_id,
                 task.task_id,
                 count=failed_samples,
-                severity=_gate_severity(gate_id),
+                severity=_gate_severity(gate_id, severities),
                 detail="由任务汇总给出（缺样本明细）",
             )
 
