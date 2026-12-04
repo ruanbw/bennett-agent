@@ -86,7 +86,18 @@ pydantic-ai 的 `anyio.fail_after` 先触发时抛 `ModelRetry`，工具内部�
 
 审批分两段的完整流程见 [对话与流式事件](./chat.md) 的「审批：只能分两段」一节。缺失的决定一律按拒绝处理。
 
-MCP 工具统一标为 `safe_write`（`MCP_TOOL_RISK_LEVEL`）并声明 `external` 权限：第三方实现，无法确认有无副作用。用户没有授予「外部工具」时，每个 MCP 调用都要先拿到批准；授予后才会跳过审批。这条元数据由 `RiskAnnotatingToolset` 在包装层补上——远端 `ToolDefinition` 没有 metadata，而闸门取到 `None` 现在会**拒绝并要求审批**（`app/runtime/approval.py:requires_approval`），所以包装层漏补的后果是「多问一次」而不是「静默放行」。
+MCP 工具默认标为 `safe_write` 并声明 `external` 权限：第三方实现，无法确认有无副作用。用户没有授予「外部工具」时，每个 MCP 调用都要先拿到批准；授予后才会跳过审批。
+
+**按 server 覆盖风险等级**（`MCP_TOOL_RISK_LEVELS`，分号分隔的 `名称=等级`）：
+
+```dotenv
+MCP_SERVERS=demo=url:https://demo.example.com/mcp
+MCP_TOOL_RISK_LEVELS=demo=dangerous
+```
+
+这条配置补的是一个具体的窟窿：审批闸门只在 `safe_write` / `dangerous` 上生效，而「自动执行」预设自带 `external`——只按 `external` 判的话，用户选了自动执行就等于对第三方 server 的**所有**工具免审，包括一个会删数据的。标成 `dangerous` 的 server，其工具改为声明 `(external, dangerous)`，于是自动执行预设下仍会弹审批，只有自定义里显式勾了「高风险操作」才放行。
+
+名字写错只告警（不影响启动）；等级写错按 `dangerous` 处理（未知即从严）。这条元数据由 `RiskAnnotatingToolset` 在包装层补上——远端 `ToolDefinition` 没有 metadata，而闸门取到 `None` 现在会**拒绝并要求审批**（`app/runtime/approval.py:requires_approval`），所以包装层漏补的后果是「多问一次」而不是「静默放行」。
 
 ## 异常隔离
 

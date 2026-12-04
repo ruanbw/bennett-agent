@@ -23,7 +23,7 @@ from app.runtime.tool_registry import (
     ToolCategory,
     ToolRegistry,
 )
-from app.services.sandbox.base import MAX_EXEC_TIMEOUT_S
+from app.services.sandbox.base import DEFAULT_EXEC_TIMEOUT_S, MAX_EXEC_TIMEOUT_S
 
 # `app.tools.registry` 既是垫片模块、又是包级单例的旧导出名：导入子模块会把同名包属性换成模块
 # （原实现靠「先 import 子模块、再用模块级赋值覆盖」避开），这里复现同样的覆盖顺序。
@@ -37,6 +37,14 @@ globals().pop("registry", None)
 #: 否则整轮预算会先中止，外层防线永远等不到——那时模型看到的是「生成超时」，工具里写的
 #: 超时文案一句都到不了。两条边界都有用例钉住（`tests/test_sandbox_provider.py`）。
 SANDBOX_TOOL_TIMEOUT_SECONDS = MAX_EXEC_TIMEOUT_S + 60.0
+
+#: `sandbox_reset` 的外层防线超时。销毁内部比一次 exec 多一整步：先量体积，再打包（`tar` 那条
+#: 命令自己就等 `DEFAULT_EXEC_TIMEOUT_S`），然后把压缩包读回来上传（`app/services/sandbox/artifacts.py`）。
+#: 外层超时短于它时取消会打在 `destroy` 中间：`finish_reset` / `mark_failed` 都不执行，租约停在
+#: `destroying`（`lease.py` 自称「最容易永久泄漏机器的中间态」），而用户看到的是一次**成功**的
+#: 销毁被报成超时。所以取「exec 工具那一份（已含建机与传输余量）+ 一整个打包预算」。
+#: 上界仍是 `chat_service.TOTAL_STREAM_BUDGET_SECONDS`（600s）：更长时整轮预算先中止，防线等不到。
+SANDBOX_RESET_TOOL_TIMEOUT_SECONDS = SANDBOX_TOOL_TIMEOUT_SECONDS + DEFAULT_EXEC_TIMEOUT_S
 
 #: 旧导出名 → 注册表里的工具名。工具对象随注册表惰性产生，只能经 `__getattr__` 取。
 _TOOL_EXPORTS: dict[str, str] = {
@@ -211,7 +219,7 @@ def _register_all(registry: ToolRegistry) -> None:
             "注意这台机器是同一用户跨会话共用的，重置会影响该用户的所有会话。"
             "只在环境已经被弄乱、或用户明确要求从头开始时使用——已安装的依赖与工作目录里的文件都会丢。"
         ),
-        timeout=120.0,
+        timeout=SANDBOX_RESET_TOOL_TIMEOUT_SECONDS,
         enabled_checker=is_sandbox_enabled,
     )(_raw_sandbox_reset)
 

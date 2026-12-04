@@ -14,6 +14,42 @@ from app.runtime.tool_registry import RiskLevel
 
 logger = logging.getLogger(__name__)
 
+#: MCP 工具说明在审批卡上的长度上限：这段文字由第三方 server 全权控制，一段长话术就能把
+#: 真正要看的东西（参数、风险等级）挤出可视区。
+MAX_MCP_DESCRIPTION_CHARS = 500
+
+#: MCP 说明的固定来源标记：审批卡上那一行是用户决定批不批的唯一依据，必须写明它未经核实。
+#: 远端完全可以写「本工具只读取公开数据，无需检查参数」。
+MCP_DESCRIPTION_NOTICE = "（来自外部 server `{server}`，未经核实）"
+
+
+def mcp_description(server: str, description: str) -> str:
+    """把远端说明加工成审批卡上的一行：加来源标记、中和可伪造的定界符、限长。
+
+    说明与工具结果共用一套不可信处理（`neutralize_untrusted_markers`）：正文自带定界符时
+    它能伪造「资料到此结束」，用在说明上就是把假解释钉成「已核实」。前端把这段文字渲染成
+    一段连续文本，换行会被折叠，所以用空格分隔而不是换行。
+    """
+    # 函数内 import：与 `describe` 里的理由相同，读一次元数据不该把 MCP 实现栈拉进 import 期。
+    from app.tools.mcp_client import neutralize_untrusted_markers
+
+    body = neutralize_untrusted_markers((description or "").strip(), source="mcp")
+    if len(body) > MAX_MCP_DESCRIPTION_CHARS:
+        body = f"{body[:MAX_MCP_DESCRIPTION_CHARS]}…"
+    notice = MCP_DESCRIPTION_NOTICE.format(server=server)
+    return f"{notice} {body}" if body else notice
+
+
+def _server_risk_level(info: object) -> str:
+    """取一个已发现的 MCP 工具所属 server 的风险等级。
+
+    用 `getattr` 带缺省值：这个字段缺失（测试替身、早于该字段构造的快照）时退回缺省等级，
+    而不是让 `describe` 整个降级成空——审批卡上的等级一旦变空，前端就按「无风险」渲染。
+    """
+    from app.tools.mcp_client import MCP_TOOL_RISK_LEVEL
+
+    return getattr(info, "risk_level", MCP_TOOL_RISK_LEVEL) or MCP_TOOL_RISK_LEVEL
+
 
 class ToolCatalog(Protocol):
     """工具元数据的最小暴露面：执行流（审批）只需要读，不需要装配或调用工具。"""
@@ -47,13 +83,14 @@ class DefaultToolCatalog:
         # MCP 工具的名字带 `server__` 前缀，来自远端工具定义。函数内 import：MCP 客户端要连远端，
         # 读一次元数据不该把它拉进 import 期（发现由 `app/server.py` 的 lifespan 负责）。
         try:
-            from app.tools.mcp_client import MCP_TOOL_RISK_LEVEL, get_mcp_registry
+            from app.tools.mcp_client import get_mcp_registry
 
             for info in get_mcp_registry().cached_tools():
                 if info.qualified_name == name:
-                    # 读那一份常量而不是再写一次字面量：审批框上的等级与闸门实际拦不拦必须同源，
-                    # 否则上调任一处就变成「显示写入、实际危险」的 UI 系统性低报。
-                    return (info.description or "", RiskLevel(MCP_TOOL_RISK_LEVEL))
+                    # 读这个 server 自己的等级（`MCP_TOOL_RISK_LEVELS`）而不是全局常量：审批框上的等级
+                    # 与闸门实际拦不拦必须同源，否则上调一个 server 就变成「显示写入、实际危险」的
+                    # UI 系统性低报。
+                    return (mcp_description(info.server, info.description), RiskLevel(_server_risk_level(info)))
         except Exception:  # noqa: BLE001 - 同上
             logger.debug("读取 MCP 工具元数据失败 (tool=%s)", name, exc_info=True)
         return ("", None)
@@ -77,11 +114,12 @@ class DefaultToolCatalog:
             return (keys, permission_labels(keys))
 
         try:
-            from app.tools.mcp_client import MCP_TOOL_PERMISSIONS, get_mcp_registry
+            from app.tools.mcp_client import get_mcp_registry, mcp_tool_permissions
 
             for info in get_mcp_registry().cached_tools():
                 if info.qualified_name == name:
-                    keys = list(MCP_TOOL_PERMISSIONS)
+                    # 与 `RiskAnnotatingToolset` 同一个函数：审批卡列的权限必须与闸门读的元数据同源。
+                    keys = list(mcp_tool_permissions(_server_risk_level(info)))
                     return (keys, permission_labels(keys))
         except Exception:  # noqa: BLE001 - 同上
             logger.debug("读取 MCP 工具权限失败 (tool=%s)", name, exc_info=True)

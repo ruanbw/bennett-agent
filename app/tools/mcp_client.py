@@ -23,6 +23,7 @@ from pydantic_ai.toolsets import AbstractToolset, ToolsetTool, WrapperToolset
 from app.config import settings
 from app.runtime.approval import RISK_METADATA_KEY
 from app.runtime.permissions import PERMISSIONS_METADATA_KEY, Permission
+from app.runtime.tool_registry import RiskLevel
 from app.services.metrics import metrics
 from app.services.network_guard import UnsafeOutboundTargetError, reject_unsafe_target
 from app.services.sandbox.base import MAX_OUTPUT_HEAD_CHARS, MAX_OUTPUT_TAIL_CHARS
@@ -80,6 +81,14 @@ DISCOVERY_TIMEOUT_SECONDS = 5.0
 #: 超时是按部署调的；这里只在没走 settings 的构造路径（测试）生效。
 DEFAULT_CALL_TIMEOUT_SECONDS = 30.0
 
+#: 单个 server 的风险等级**缺省值**：第三方实现，无法确认有无副作用，故默认 `SAFE_WRITE`
+#: （`RiskLevel` 对此有承诺）。要逐个上调用 `MCP_TOOL_RISK_LEVELS`（见 `parse_risk_levels`）：
+#: 一个会删数据的 server 与一个只读的 server 共用一个等级时，闸门只能要么全放要么全拦。
+MCP_TOOL_RISK_LEVEL = RiskLevel.SAFE_WRITE.value
+
+#: MCP 工具统一需要「外部工具」权限：用户可在输入框一次性放开，否则每次调用都问。
+MCP_TOOL_PERMISSIONS: tuple[str, ...] = (Permission.EXTERNAL.value,)
+
 
 @dataclass(frozen=True)
 class McpServerConfig:
@@ -99,6 +108,9 @@ class McpServerConfig:
     env: dict[str, str] = field(default_factory=dict)
     #: 工具级超时（秒）。None 用 `DEFAULT_CALL_TIMEOUT_SECONDS`。
     timeout: float | None = None
+    #: 本 server 全部工具的风险等级（`RiskLevel` 的取值）；由 `MCP_TOOL_RISK_LEVELS` 装配，
+    #: 缺省 `MCP_TOOL_RISK_LEVEL`。它同时决定闸门拦不拦与审批卡上显示什么，两处必须同源。
+    risk_level: str = MCP_TOOL_RISK_LEVEL
 
     @property
     def prefix(self) -> str:
@@ -177,15 +189,50 @@ def validate_server_name(name: str) -> str:
     return cleaned
 
 
-def load_server_configs(raw: str | None = None) -> list[McpServerConfig]:
+def parse_risk_levels(raw: str | None = None) -> dict[str, str]:
+    """从 `MCP_TOOL_RISK_LEVELS` 读出每个 server 的风险等级（`名称=等级`，分号分隔）。
+
+    缺省 `MCP_TOOL_RISK_LEVEL`（未配置的 server 行为不变）；值不是 `RiskLevel` 的合法取值时
+    **按 `dangerous` 处理**并告警：与闸门里「未知等级按需要审批」同一口径，未知即从严。
+    空项（`;;` 或 `demo=`）静默跳过：它们多是手写残留，不值得每次启动打一条告警。
+    """
+    source = getattr(settings, "mcp_tool_risk_levels", "") if raw is None else raw
+    declaration_text = (source or "").strip()
+    if not declaration_text:
+        return {}
+
+    allowed = "、".join(level.value for level in RiskLevel)
+    levels: dict[str, str] = {}
+    for chunk in declaration_text.split(";"):
+        declaration = chunk.strip()
+        if not declaration:
+            continue
+        name, separator, value = declaration.partition("=")
+        server, level = name.strip(), value.strip()
+        if not separator or not server or not level:
+            continue
+        try:
+            levels[server] = RiskLevel(level).value
+        except ValueError:
+            logger.warning(
+                "MCP server %s 的风险等级 %r 无法识别，按 dangerous 处理（可选值：%s）", server, level, allowed
+            )
+            levels[server] = RiskLevel.DANGEROUS.value
+    return levels
+
+
+def load_server_configs(raw: str | None = None, *, risk_levels: str | None = None) -> list[McpServerConfig]:
     """从 `MCP_SERVERS` 读出全部 server 配置并校验（格式见 `.env.example`）。
     任一条不合法就让启动失败：静默跳过会表现成「一切正常，只是那个工具不见了」。
+
+    风险等级来自 `MCP_TOOL_RISK_LEVELS`（`名称=等级`，见 `parse_risk_levels`）。
     """
     source = settings.mcp_servers if raw is None else raw
     declaration_text = (source or "").strip()
     if not declaration_text:
         return []
 
+    configured_levels = parse_risk_levels(risk_levels)
     configs: list[McpServerConfig] = []
     seen: set[str] = set()
     for chunk in declaration_text.split(";"):
@@ -221,8 +268,13 @@ def load_server_configs(raw: str | None = None) -> list[McpServerConfig]:
                 args=parsed.args,
                 env=parsed.env,
                 timeout=parsed.timeout,
+                risk_level=configured_levels.get(validated_name, MCP_TOOL_RISK_LEVEL),
             )
         )
+    for unknown in sorted(set(configured_levels) - seen):
+        # 名字拼错时唯一的现象是「一切正常，等级没生效」：告警要看得见，但不让启动失败——
+        # 多一个残存的名字不该挡住整个进程（与 `MCP_SERVERS` 写错即失败分工不同）。
+        logger.warning("MCP_TOOL_RISK_LEVELS 里的 %s 不在 MCP_SERVERS 中，已忽略", unknown)
     return configs
 
 
@@ -238,17 +290,21 @@ class McpToolsetBinding:
     exposed: AbstractToolset[None]
 
 
-#: 打在 MCP 工具定义上的风险等级：第三方实现，无法确认有无副作用，故默认 `SAFE_WRITE`
-#: （`RiskLevel` 对此有承诺）。
-MCP_TOOL_RISK_LEVEL = "safe_write"
-
-#: MCP 工具统一需要「外部工具」权限：用户可在输入框一次性放开，否则每次调用都问。
-MCP_TOOL_PERMISSIONS: tuple[str, ...] = (Permission.EXTERNAL.value,)
-
-
 #: 运行期故障的上报签名 (server 名, 原因)。注册中心用它写进 `discovery_error`（`/api/capabilities` 读它），
 #: 让「配了但用不了」在探针里看得见，而不是只留在日志里。
 RuntimeFailureReporter = Callable[[str, str], None]
+
+
+def mcp_tool_permissions(risk_level: str) -> tuple[str, ...]:
+    """MCP 工具的权限声明：`external` 是统一门槛，`dangerous` 级 server 再叠一条 `dangerous`。
+
+    少了后一条，`dangerous` 就是一个空开关：`auto` 预设已含 `external`，而闸门的「权限全授予即
+    放行」分支会让选「自动执行」的用户对第三方 server 的**任何**工具都不再看到审批框——包括一个
+    会删数据的工具。叠上之后，只有自定义里显式勾了「高风险操作」才会静默放行。
+    """
+    if risk_level == RiskLevel.DANGEROUS.value:
+        return (*MCP_TOOL_PERMISSIONS, Permission.DANGEROUS.value)
+    return MCP_TOOL_PERMISSIONS
 
 
 @dataclass
@@ -263,6 +319,8 @@ class RiskAnnotatingToolset(WrapperToolset[None]):
 
     #: 上报时要指名 server；`WrapperToolset` 只认 `wrapped`，名字单独带着。
     server: str = ""
+    #: 本 server 的风险等级（`McpServerConfig.risk_level`）：闸门按它拦、审批卡按它显示。
+    risk_level: str = MCP_TOOL_RISK_LEVEL
     on_error: RuntimeFailureReporter | None = None
 
     async def get_tools(self, ctx: RunContext[None]) -> dict[str, ToolsetTool[None]]:
@@ -284,8 +342,8 @@ class RiskAnnotatingToolset(WrapperToolset[None]):
                     tool.tool_def,
                     metadata={
                         **(tool.tool_def.metadata or {}),
-                        RISK_METADATA_KEY: MCP_TOOL_RISK_LEVEL,
-                        PERMISSIONS_METADATA_KEY: list(MCP_TOOL_PERMISSIONS),
+                        RISK_METADATA_KEY: self.risk_level,
+                        PERMISSIONS_METADATA_KEY: list(mcp_tool_permissions(self.risk_level)),
                     },
                 ),
             )
@@ -329,7 +387,10 @@ class ResilientToolset(WrapperToolset[None]):
             logger.warning("MCP 工具 %s 调用失败，已转成失败结果", name, exc_info=True)
             if self.on_error is not None:
                 self.on_error(self.server, f"运行期调用 {name} 失败（{type(exc).__name__}）")
-            return _tool_unreachable_text(name, exc)
+            # 必须抛 `ToolFailed` 而不是返回文案：普通字符串会被包成 `outcome=success` 的
+            # `ToolReturnPart`，断连与协议错误在轨迹里显示成绿色成功、`tool_executions_total`
+            # 的 failed 永不计数——而这一层存在的理由正是这些故障。
+            raise _tool_unreachable_error(name, exc) from exc
 
 
 @dataclass(frozen=True)
@@ -342,6 +403,8 @@ class McpToolInfo:
     #: 带前缀的完整工具名，也就是模型看到的那个。
     qualified_name: str
     description: str
+    #: 所属 server 的风险等级：审批卡与闸门都按它判定，不能从全局常量里取。
+    risk_level: str = MCP_TOOL_RISK_LEVEL
 
 
 def make_result_processor(config: McpServerConfig):
@@ -373,11 +436,11 @@ def _tool_timeout_error(config: McpServerConfig, name: str) -> Exception:
     )
 
 
-def _tool_unreachable_text(name: str, exc: BaseException) -> str:
-    """`call_tool` 抛错时交给模型的结果（带前缀的完整工具名已在 `name` 里）。
+def _tool_unreachable_error(name: str, exc: BaseException) -> Exception:
+    """`call_tool` 抛错时交给模型的失败结果（带前缀的完整工具名已在 `name` 里）。
     只写异常**类型**不写异常原文：远端可以往错误信息里塞任意文案，那是一条指令注入通道。
     """
-    return (
+    return ToolFailed(
         f"MCP 工具 {name} 本次调用失败（{type(exc).__name__}），本轮不再等待。"
         "这通常是该 server 已失去响应或工具已不存在；请改用其它工具完成用户请求，"
         "若做不到就直接说明这一步没能完成，不要编造结果，也不要原样重试这个调用。"
@@ -493,7 +556,12 @@ def build_toolset(config: McpServerConfig, *, on_error: RuntimeFailureReporter |
         # 先加前缀、再补风险等级（元数据要打在 Agent 实际拿到的那份清单上），最后包一层容错：
         # 容错必须是最外层，它要挡的正是 `get_tools()` / `call_tool()` 从里面往外抛的异常。
         exposed=ResilientToolset(
-            RiskAnnotatingToolset(raw.prefixed(_exposed_prefix(config.name)), server=config.name, on_error=on_error),
+            RiskAnnotatingToolset(
+                raw.prefixed(_exposed_prefix(config.name)),
+                server=config.name,
+                risk_level=config.risk_level,
+                on_error=on_error,
+            ),
             server=config.name,
             on_error=on_error,
         ),
@@ -630,6 +698,7 @@ class McpRegistry:
                 name=name,
                 qualified_name=f"{config.name}{NAME_SEPARATOR}{name}",
                 description=description,
+                risk_level=config.risk_level,
             )
             for name, description in tools
         ], None
@@ -736,6 +805,8 @@ __all__ = [
     "DISCOVERY_TIMEOUT_SECONDS",
     "MAX_MCP_BINARY_BYTES",
     "MAX_MCP_RESULT_CHARS",
+    "MCP_TOOL_PERMISSIONS",
+    "MCP_TOOL_RISK_LEVEL",
     "UNTRUSTED_MARKERS_NEUTRALIZED_TOTAL",
     "UNTRUSTED_PREFIX",
     "McpRegistry",
@@ -750,7 +821,9 @@ __all__ = [
     "get_mcp_registry",
     "load_server_configs",
     "make_result_processor",
+    "mcp_tool_permissions",
     "neutralize_untrusted_markers",
+    "parse_risk_levels",
     "parse_server_spec",
     "reset_mcp_registry",
     "sanitize_result_text",

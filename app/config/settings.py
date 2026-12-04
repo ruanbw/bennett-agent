@@ -175,6 +175,16 @@ class Settings(BaseSettings):
             "写错的声明会让**启动失败**而不是静默跳过：声明出来的能力不能悄悄消失。"
         ),
     )
+    mcp_tool_risk_levels: str = Field(
+        default="",
+        description=(
+            "按 server 覆盖 MCP 工具的风险等级，分号分隔的 '名称=等级'（如 "
+            "'demo=dangerous;files=safe_write'）。等级取值见 `app/runtime/tool_registry.py:RiskLevel`，"
+            "缺省 safe_write。存在的理由：第三方 server 的破坏性由它自己决定，而审批闸门只在 "
+            "SAFE_WRITE/DANGEROUS 上生效——把所有 MCP 工具一律当 safe_write 时，「自动执行」预设下"
+            "它们会全部免审。写错的名字只告警（不影响启动），写错的等级按 dangerous 处理（未知即从严）。"
+        ),
+    )
     # ------------------------------------------------------------------
     # 沙箱：默认全关，没有节点池的部署不该凭空多出四个工具。
     # ------------------------------------------------------------------
