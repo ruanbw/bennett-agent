@@ -209,6 +209,38 @@ describe('中止', () => {
       expect.objectContaining({ stopped: true, incomplete: false }),
     )
   })
+
+  it('中止时仍在跑的工具调用以 complete 落库（导出不会再写「进行中」）', async () => {
+    mocks.streamChat.mockImplementation(async function* (params: { signal: AbortSignal }) {
+      yield {
+        type: 'tool_call',
+        tool_call_id: 't1',
+        tool_name: 'get_current_time',
+        args: '{}',
+      } as const
+      await new Promise((_resolve, reject) => {
+        const fail = (): void =>
+          reject(Object.assign(new Error('已中止'), { name: 'AbortError' }))
+        if (params.signal.aborted) fail()
+        else params.signal.addEventListener('abort', fail, { once: true })
+      })
+    })
+
+    start()
+    await vi.waitFor(() => expect(getRun('a')?.toolCalls).toHaveLength(1))
+
+    abortRun('a')
+    await vi.waitFor(() => expect(getRun('a')?.finished).toBe(true))
+
+    // 终态落库写的是 run.toolCalls 原样：结算必须发生在 saveFinal 之前，否则库里
+    // 永久留着一条「进行中」，导出文件也跟着写错
+    const final = mocks.update.mock.calls.at(-1)?.[1] as {
+      stopped: boolean
+      toolCalls: Array<{ status: string }>
+    }
+    expect(final.stopped).toBe(true)
+    expect(final.toolCalls[0]?.status).toBe('complete')
+  })
 })
 
 /**
@@ -347,6 +379,44 @@ describe('跨标签失效后的消息重读', () => {
     expect(getRun('a')!.content).toBe('本页刚流出的')
     expect(getRun('a')!.finished).toBe(false)
   })
+
+  it('忽略审批后，已结束的 run 可以被丢弃，重读通道不再被永久短路', async () => {
+    const { dismissApproval } = await import('./chat-runs')
+    const approvalEvent: ChatEvent = {
+      type: 'approval_required',
+      tool_calls: [
+        {
+          tool_call_id: 't1',
+          tool_name: 'delete_file',
+          args: '{}',
+          description: '删除文件',
+          risk_level: 'dangerous',
+        },
+      ],
+    }
+    finishingStream(approvalEvent)
+    start()
+    await vi.waitFor(() => expect(getRun('a')?.finished).toBe(true))
+
+    // 回读已经完成，但审批还没处理：clearFinishedRun 按设计保留内存态
+    clearFinishedRun('a')
+    expect(getRun('a')).not.toBeNull()
+
+    // 另一个标签页写了新内容：本页此时还被这个 run 短路
+    mocks.records.push(record({ id: 'm_a', role: 'assistant', content: '别的标签页写的' }))
+    await requestSessionMessagesReload('a')
+    expect(getRun('a')!.content).toBe('')
+
+    // 用户点「忽略」：ChatProvider 的回读 effect 随后会再调一次 clearFinishedRun
+    dismissApproval('m_a')
+    clearFinishedRun('a')
+    expect(getRun('a')).toBeNull()
+
+    // 通道恢复：重读造出的终态 run 覆盖层是库里的新内容
+    await requestSessionMessagesReload('a')
+    expect(getRun('a')!.finished).toBe(true)
+    expect(getRun('a')!.content).toBe('别的标签页写的')
+  })
 })
 
 describe('429 的 Retry-After 落到错误上', () => {
@@ -390,6 +460,51 @@ describe('请求参数', () => {
     await vi.waitFor(() => expect(mocks.streamChat).toHaveBeenCalled())
 
     expect(mocks.streamChat).toHaveBeenCalledWith(expect.objectContaining({ sessionId: 'a' }))
+  })
+})
+
+describe('审批续跑的写入顺序', () => {
+  const resume = async () => {
+    const { resumeApprovalRun } = await import('./chat-runs')
+    return resumeApprovalRun({
+      sessionId: 'a',
+      assistantMsgId: 'm_a',
+      decisions: { t1: true },
+      toolCalls: [{ tool_call_id: 't1', tool_name: 'delete_file', args: '{}' }],
+      model: null,
+      reasoningEffort: null,
+      permissions: null,
+      approvalToken: 'tok',
+    })
+  }
+
+  it('先清库再起跑：清理不会排到新一轮的落库之后', async () => {
+    const order: string[] = []
+    mocks.update.mockImplementation(async () => {
+      order.push('update')
+      return 1
+    })
+    mocks.streamChat.mockImplementation(async function* () {
+      order.push('stream')
+      yield { type: 'done' } as const
+    })
+
+    await expect(resume()).resolves.toBe(true)
+    await vi.waitFor(() => expect(order).toContain('stream'))
+
+    // 先起跑再清的话，这条 update 会与本轮 saveProgress/saveFinal 争同一行，
+    // 存在「新内容先落库、随后被清空」的窗口
+    expect(order[0]).toBe('update')
+  })
+
+  it('槽位被占时一行都不动（清空不可逆，用户还要能再点一次）', async () => {
+    pendingStream({ type: 'content', delta: '本页正在生成' })
+    start()
+    await vi.waitFor(() => expect(getRun('a')?.content).toBe('本页正在生成'))
+
+    mocks.update.mockClear()
+    await expect(resume()).resolves.toBe(false)
+    expect(mocks.update).not.toHaveBeenCalled()
   })
 })
 

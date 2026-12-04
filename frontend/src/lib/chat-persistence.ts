@@ -113,6 +113,59 @@ export async function countSessionMessages(sessionId: string): Promise<number> {
   return db.messages.where('sessionId').equals(sessionId).count();
 }
 
+export interface PendingExchange {
+  sessionId: string;
+  userMsgId: string;
+  assistantMsgId: string;
+  userText: string;
+  userCreatedAt: number;
+  assistantCreatedAt: number;
+}
+
+/**
+ * 乐观写入一轮问答的两条记录（同一个事务），返回写入前该会话的消息数。
+ *
+ * 数完再写必须在同一个事务里：分开做会留下「数完还没写」的窗口，而首轮判定决定
+ * 要不要生成标题——另一条消息在这期间落库，首轮就会被当成非首轮。
+ * 发送失败时用 `deleteMessages([userMsgId, assistantMsgId])` 把两条一起删掉。
+ */
+export async function createPendingExchange({
+  sessionId,
+  userMsgId,
+  assistantMsgId,
+  userText,
+  userCreatedAt,
+  assistantCreatedAt,
+}: PendingExchange): Promise<number> {
+  return db.transaction('rw', db.messages, async () => {
+    const priorCount = await countSessionMessages(sessionId);
+
+    await db.messages.add({
+      id: userMsgId,
+      sessionId,
+      role: 'user',
+      content: userText,
+      thinking: null,
+      createdAt: userCreatedAt,
+    });
+
+    await db.messages.add({
+      id: assistantMsgId,
+      sessionId,
+      role: 'assistant',
+      content: '',
+      thinking: '',
+      thinkingMs: 0,
+      toolCalls: [],
+      stopped: false,
+      clarification: null,
+      createdAt: assistantCreatedAt,
+    });
+
+    return priorCount;
+  });
+}
+
 // ---------------------------------------------------------------------
 // 上下文回放
 // ---------------------------------------------------------------------

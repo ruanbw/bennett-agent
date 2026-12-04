@@ -37,14 +37,14 @@ import {
   toRuntimeMessage,
 } from '../lib/chat-runs';
 import { apiFetch } from '../lib/api';
-import { countSessionMessages, loadSessionMessages } from '../lib/chat-persistence';
+import { buildApprovalResumeParams, resumeApprovalWithPermissions } from '../lib/approval-resume';
+import { createPendingExchange, loadSessionMessages } from '../lib/chat-persistence';
 import { FALLBACK_TITLE_CHARS, newMessageId } from '../lib/constants';
 import { notify } from '../lib/toast';
 import {
   FALLBACK_DEFAULT_PERMISSIONS,
   FALLBACK_PERMISSION_CATALOG,
   FALLBACK_PERMISSION_PRESETS,
-  addSessionPermissions,
   sessionPermissionStorage,
   readSessionPermissions,
 } from '../lib/permissions';
@@ -54,7 +54,6 @@ import { ClarificationProvider } from '../context/clarification-context';
 import { ChatSessionContext, type ChatSessionContextValue } from '../context/chat-session';
 import { useMessageQueuePref } from '../context/message-queue-pref-context';
 import type {
-  ApprovedToolCallRecord,
   PermissionOption,
   PermissionPreset,
   RuntimeMessage,
@@ -330,6 +329,27 @@ export function ChatProvider({
     };
   }, [applyDbSnapshot]);
 
+  // 数据库列表 + 正在生成的消息覆盖层
+  let messages = dbMessages;
+  if (run) {
+    const live = buildLiveMessage(run);
+    const index = dbMessages.findIndex((m) => m.id === run.assistantMsgId);
+    messages =
+      index < 0
+        ? [...dbMessages, live]
+        : dbMessages.map((m) => (m.id === run.assistantMsgId ? live : m));
+  }
+
+  // 待答提问：从消息列表推导，不看任何可变标记
+  const activeClarification = pendingClarification(messages, isRunning);
+  // 待审批调用同样是推导出来的（见 lib/chat-message.ts:pendingApproval）
+  const activeApproval = pendingApproval(messages, isRunning);
+
+  // 只取「有没有」而不把对象本身放进依赖：这两个推导每次渲染都返回新对象，
+  // 拿它当依赖会让 effect 每帧重跑（回读 → setState → 再回读）。
+  const hasPendingClarification = activeClarification !== null;
+  const hasPendingApproval = activeApproval !== null;
+
   // 生成结束后：把最终内容从数据库读回来，再丢弃内存态
   // （若仍有待答提问或落库失败，clearFinishedRun 会保留内存态）
   const finishedRunId = run?.finished ? run.assistantMsgId : null;
@@ -347,23 +367,13 @@ export function ChatProvider({
     return () => {
       active = false;
     };
-  }, [finishedRunId, currentSessionId, applyDbSnapshot]);
-
-  // 数据库列表 + 正在生成的消息覆盖层
-  let messages = dbMessages;
-  if (run) {
-    const live = buildLiveMessage(run);
-    const index = dbMessages.findIndex((m) => m.id === run.assistantMsgId);
-    messages =
-      index < 0
-        ? [...dbMessages, live]
-        : dbMessages.map((m) => (m.id === run.assistantMsgId ? live : m));
-  }
-
-  // 待答提问：从消息列表推导，不看任何可变标记
-  const activeClarification = pendingClarification(messages, isRunning);
-  // 待审批调用同样是推导出来的（见 lib/chat-message.ts:pendingApproval）
-  const activeApproval = pendingApproval(messages, isRunning);
+    // 待答/待审批从「有」变「无」时必须再跑一次：clearFinishedRun 在它们存在时
+    // 会保留内存态（卡片要有依托），而用户点「忽略」只清字段，没有别的东西再叫它。
+    // 这个已结束的 run 留着，`requestSessionMessagesReload` 就会永久跳过本会话——
+    // 另一个标签页继续聊出来的消息，本页要切走再切回才看得到。
+    // 重读一次库是必要的：`dbMessages` 是快照，忽略只改了 IndexedDB，不重读的话
+    // 丢弃内存态后卡片会从旧快照里重新长出来。
+  }, [finishedRunId, currentSessionId, applyDbSnapshot, hasPendingApproval, hasPendingClarification]);
 
   // 上下文锁：同样是推导出来的。服务端每轮都会拒绝（它才是闸门），这里只是不让
   // 用户白点一次发送，并给出去处——见 lib/chat-message.ts:contextExhausted。
@@ -402,40 +412,27 @@ export function ChatProvider({
   const submitApproval = useCallback(
     async (decisions: Record<string, boolean>, grants: string[] = []): Promise<boolean> => {
       if (!activeApproval || !currentSessionId) return false;
-      // 「本次会话允许」先写回本机权限，再带着新集合续跑：否则这一个调用会执行，
-      // 但模型在同一轮里紧接着的同类调用又会弹一次审批框。
-      const storage = sessionPermissionStorage();
-      const selection =
-        grants.length > 0
-          ? addSessionPermissions(
-              storage,
-              currentSessionId,
-              grants,
-              permissionOptions,
-              permissionPresetOptions,
-              permissionDefaults,
-            )
-          : readSessionPermissions(
-              storage,
-              currentSessionId,
-              permissionOptions,
-              permissionPresetOptions,
-              permissionDefaults,
-            );
-      const ok = await resumeApprovalRun({
+      const ok = await resumeApprovalWithPermissions({
+        storage: sessionPermissionStorage(),
         sessionId: currentSessionId,
-        assistantMsgId: activeApproval.messageId,
-        decisions,
-        toolCalls: activeApproval.toolCalls.map((call: ApprovedToolCallRecord) => ({
-          tool_call_id: call.toolCallId,
-          tool_name: call.toolName,
-          args: call.argsText,
-        })),
-        model: currentModel,
-        reasoningEffort: currentReasoningEffort,
-        permissions: selection.permissions,
-        // 服务端凭它确认这些 tool_call_id 确实是它发出去的；老状态里没有就是 null
-        approvalToken: activeApproval.token ?? null,
+        grants,
+        catalog: permissionOptions,
+        presets: permissionPresetOptions,
+        defaults: permissionDefaults,
+        resume: (permissions) => {
+          const plan = buildApprovalResumeParams(activeApproval, decisions, permissions);
+          return resumeApprovalRun({
+            sessionId: currentSessionId,
+            assistantMsgId: activeApproval.messageId,
+            decisions: plan.decisions,
+            toolCalls: plan.toolCalls,
+            model: currentModel,
+            reasoningEffort: currentReasoningEffort,
+            permissions: plan.permissions,
+            // 服务端凭它确认这些 tool_call_id 确实是它发出去的；老状态里没有就是 null
+            approvalToken: plan.approvalToken,
+          });
+        },
       });
       if (ok) setNotice(null);
       return ok;
@@ -487,32 +484,14 @@ export function ChatProvider({
       };
 
       try {
-        // 首轮判定与写入放进同一个事务：不留「数完还没写」的窗口，也不多一次往返
-        let priorCount = 0;
-        await db.transaction('rw', db.messages, async () => {
-          priorCount = await countSessionMessages(sessionId);
-
-          await db.messages.add({
-            id: userMsgId,
-            sessionId,
-            role: 'user',
-            content: userText,
-            thinking: null,
-            createdAt: userCreatedAt,
-          });
-
-          await db.messages.add({
-            id: assistantMsgId,
-            sessionId,
-            role: 'assistant',
-            content: '',
-            thinking: '',
-            thinkingMs: 0,
-            toolCalls: [],
-            stopped: false,
-            clarification: null,
-            createdAt: assistantCreatedAt,
-          });
+        // 首轮判定与写入在同一个事务里：不留「数完还没写」的窗口，也不多一次往返
+        const priorCount = await createPendingExchange({
+          sessionId,
+          userMsgId,
+          assistantMsgId,
+          userText,
+          userCreatedAt,
+          assistantCreatedAt,
         });
 
         invalidateInFlightLoad();

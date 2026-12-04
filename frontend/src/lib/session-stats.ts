@@ -41,7 +41,7 @@
 
 import { readUsage } from './context-usage';
 import { decodeTokensPerSecond, readUsageTiming } from './usage-timing';
-import type { UsageTiming } from '../types';
+import type { UsageState, UsageTiming } from '../types';
 
 /**
  * 本文件接受的「消息」形状。
@@ -138,25 +138,96 @@ function readCustom(message: StatsMessageLike): Record<string, unknown> | null {
   return custom && typeof custom === 'object' ? custom : null;
 }
 
-/** 只收集助手消息的 usage：用户消息上没有用量。 */
-function readAssistantUsage(message: StatsMessageLike): ReturnType<typeof readUsage> {
-  if (message.role !== 'assistant') return null;
-  return readUsage(readCustom(message)?.usage);
-}
-
 const nonNegative = (value: number): number => (Number.isFinite(value) && value > 0 ? value : 0);
 
 /**
- * 聚合整段会话的计时。
+ * 单条消息对两项聚合的贡献。
+ *
+ * 为什么要缓存：流式期间消息数组每 16ms 重建一次，`ComposerStats` 的 `useMemo` 因此
+ * 必然失效，不缓存的话每条消息每帧都要重新读 usage、校验 timing、分配对象。按**消息
+ * 对象**记忆化是安全的——assistant-ui 的转换缓存对未变化的消息返回同一份 ThreadMessage，
+ * 只有正在生成的那一条是新对象（它本来也应该重算）。
+ *
+ * 代价与边界：这条缓存假定消息对象不可变。本仓库所有生产者都是新建对象（落库记录 →
+ * `toRuntimeMessage`、run → `buildLiveMessage`），原地改写元数据没有入口。
+ */
+interface MessageContribution {
+  /** 计时贡献；null = 这条消息不贡献计时（不是助手消息 / 没有 usage / 计时块无效）。 */
+  timing: {
+    steps: number;
+    llmMs: number;
+    toolMs: number;
+    decodeMs: number;
+    decodeTokens: number;
+    /** 该轮步均首字延迟；没有样本时为 null（不参与加权）。 */
+    ttftMs: number | null;
+  } | null;
+  /** 账单贡献；null = 没有 usage。 */
+  tokens: {
+    uncachedInputTokens: number;
+    cacheReadTokens: number;
+    outputTokens: number;
+  } | null;
+  /** 最近一轮用量的读取结果（上下文圆环用）；null = 没有 usage。 */
+  usage: UsageState | null;
+  usageModel: string | null;
+}
+
+const contributions = new WeakMap<StatsMessageLike, MessageContribution>();
+
+/** 只收集助手消息的 usage：用户消息上没有用量。 */
+function contributionOf(message: StatsMessageLike): MessageContribution {
+  const cached = contributions.get(message);
+  if (cached) return cached;
+
+  const custom = readCustom(message);
+  const usage = message.role === 'assistant' ? readUsage(custom?.usage) : null;
+  const timing = usage ? readUsageTiming(usage.timing) : null;
+
+  // 命中部分不会超过 prompt；上游回报写坏时夹住，避免算出负的「未缓存」
+  const prompt = usage ? Math.max(0, Math.round(usage.contextTokens)) : 0;
+  const cachedTokens = usage
+    ? Math.min(Math.max(0, Math.round(usage.cacheReadTokens)), prompt)
+    : 0;
+
+  const contribution: MessageContribution = {
+    timing: timing
+      ? {
+          steps: timing.steps,
+          llmMs: timing.llmMs,
+          toolMs: timing.toolMs,
+          decodeMs: nonNegative(timing.decodeMs ?? 0),
+          decodeTokens: nonNegative(timing.decodeTokens ?? 0),
+          // 没有步数就没有可加权的样本：留着 0 会让它参与平均，拉偏读数
+          ttftMs: timing.ttftMs !== null && timing.steps > 0 ? timing.ttftMs : null,
+        }
+      : null,
+    tokens: usage
+      ? {
+          uncachedInputTokens: prompt - cachedTokens,
+          cacheReadTokens: cachedTokens,
+          outputTokens: Math.max(0, Math.round(usage.outputTokens)),
+        }
+      : null,
+    usage,
+    usageModel: typeof custom?.model === 'string' ? custom.model : null,
+  };
+  contributions.set(message, contribution);
+  return contribution;
+}
+
+/**
+ * 聚合整段会话的计时与账单（一次遍历）。
  *
  * 每轮 `timing` 里：
  * - `steps` / `llmMs` / `toolMs` / `decodeMs` / `decodeTokens` 直接累加；
  * - `ttftMs` 是**该轮的步均首字延迟**，跨轮求平均必须按步数加权，否则一个 1 步的轮
  *   与一个 10 步的轮会等权，把平均值拉偏。
  */
-export function aggregateSessionStats(
-  messages: readonly StatsMessageLike[],
-): SessionStats {
+export function summarizeSession(messages: readonly StatsMessageLike[]): {
+  stats: SessionStats;
+  tokens: SessionTokenTotals;
+} {
   let turns = 0;
   let steps = 0;
   let llmMs = 0;
@@ -166,35 +237,65 @@ export function aggregateSessionStats(
   let decodeMs = 0;
   let decodeTokens = 0;
 
-  for (const message of messages) {
-    const usage = readAssistantUsage(message);
-    if (!usage) continue;
-    const timing = readUsageTiming(usage.timing);
-    if (!timing) continue;
+  let uncachedInputTokens = 0;
+  let cacheReadTokens = 0;
+  let outputTokens = 0;
+  let billedTurns = 0;
 
-    turns += 1;
-    steps += timing.steps;
-    llmMs += timing.llmMs;
-    toolMs += timing.toolMs;
-    decodeMs += nonNegative(timing.decodeMs ?? 0);
-    decodeTokens += nonNegative(timing.decodeTokens ?? 0);
-    if (timing.ttftMs !== null && timing.steps > 0) {
-      ttftWeightedSum += timing.ttftMs * timing.steps;
-      ttftSteps += timing.steps;
+  for (const message of messages) {
+    const contribution = contributionOf(message);
+
+    const timing = contribution.timing;
+    if (timing) {
+      turns += 1;
+      steps += timing.steps;
+      llmMs += timing.llmMs;
+      toolMs += timing.toolMs;
+      decodeMs += timing.decodeMs;
+      decodeTokens += timing.decodeTokens;
+      if (timing.ttftMs !== null) {
+        ttftWeightedSum += timing.ttftMs * timing.steps;
+        ttftSteps += timing.steps;
+      }
+    }
+
+    const tokens = contribution.tokens;
+    if (tokens) {
+      uncachedInputTokens += tokens.uncachedInputTokens;
+      cacheReadTokens += tokens.cacheReadTokens;
+      outputTokens += tokens.outputTokens;
+      billedTurns += 1;
     }
   }
 
+  const billedInputTokens = uncachedInputTokens + cacheReadTokens;
   return {
-    turns,
-    steps,
-    llmMs,
-    toolMs,
-    ttftMs: ttftSteps > 0 ? ttftWeightedSum / ttftSteps : null,
-    ttftSteps,
-    decodeMs,
-    decodeTokens,
-    hasTiming: turns > 0,
+    stats: {
+      turns,
+      steps,
+      llmMs,
+      toolMs,
+      ttftMs: ttftSteps > 0 ? ttftWeightedSum / ttftSteps : null,
+      ttftSteps,
+      decodeMs,
+      decodeTokens,
+      hasTiming: turns > 0,
+    },
+    tokens: {
+      uncachedInputTokens,
+      cacheReadTokens,
+      cacheWriteTokens: null,
+      outputTokens,
+      billedInputTokens,
+      totalTokens: billedInputTokens + outputTokens,
+      turns: billedTurns,
+    },
   };
+}
+
+/** 聚合整段会话的计时。 */
+export function aggregateSessionStats(messages: readonly StatsMessageLike[]): SessionStats {
+  return summarizeSession(messages).stats;
 }
 
 /**
@@ -207,41 +308,22 @@ export function aggregateSessionStats(
  * 口径写（「累计输入」），不假装是账单。
  */
 export function sumSessionTokens(messages: readonly StatsMessageLike[]): SessionTokenTotals {
-  let uncachedInputTokens = 0;
-  let cacheReadTokens = 0;
-  let outputTokens = 0;
-  let turns = 0;
-
-  for (const message of messages) {
-    const usage = readAssistantUsage(message);
-    if (!usage) continue;
-    const prompt = Math.max(0, Math.round(usage.contextTokens));
-    // 命中部分不会超过 prompt；上游回报写坏时夹住，避免算出负的「未缓存」
-    const cached = Math.min(Math.max(0, Math.round(usage.cacheReadTokens)), prompt);
-    uncachedInputTokens += prompt - cached;
-    cacheReadTokens += cached;
-    outputTokens += Math.max(0, Math.round(usage.outputTokens));
-    turns += 1;
-  }
-
-  const billedInputTokens = uncachedInputTokens + cacheReadTokens;
-  return {
-    uncachedInputTokens,
-    cacheReadTokens,
-    cacheWriteTokens: null,
-    outputTokens,
-    billedInputTokens,
-    totalTokens: billedInputTokens + outputTokens,
-    turns,
-  };
+  return summarizeSession(messages).tokens;
 }
 
-/** 一次遍历同时拿到计时与账单：组件里少一次全量扫描。 */
-export function summarizeSession(messages: readonly StatsMessageLike[]): {
-  stats: SessionStats;
-  tokens: SessionTokenTotals;
-} {
-  return { stats: aggregateSessionStats(messages), tokens: sumSessionTokens(messages) };
+/**
+ * 最近一轮的真实用量（上下文圆环只关心它）。
+ *
+ * 从尾部往回找：正常情况下第一条助手消息就命中，没有用量时最多扫完整段。
+ */
+export function latestSessionUsage(
+  messages: readonly StatsMessageLike[],
+): { usage: UsageState; model: string | null } | null {
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    const contribution = contributionOf(messages[index]);
+    if (contribution.usage) return { usage: contribution.usage, model: contribution.usageModel };
+  }
+  return null;
 }
 
 /**

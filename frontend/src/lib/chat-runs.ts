@@ -40,8 +40,10 @@ import {
   createRun,
   finishRun,
   getRun,
+  isRunActive,
   markRunPersistFailed,
   setRunError,
+  settleRunningToolCalls,
 } from './chat-store';
 import { ChatRequestError } from './chat-request-error';
 import { streamChat } from './chat-transport';
@@ -356,6 +358,11 @@ async function executeRun(
     // saveFinal 会把 stopped 落库，先同步到 run 上，避免「内存已停止、库里仍是 false」
     run.stopped = stopped;
 
+    // 终态落库前先结算仍在「进行中」的工具调用：saveFinal 写的是 run.toolCalls 原样，
+    // 而把 running 改成 complete 的 finishRun 在它之后。不提前结算，库里会永久留着
+    // 一条「进行中」，导出文件也跟着写错。
+    settleRunningToolCalls(run);
+
     try {
       await saveFinal(assistantMsgId, run);
       await touchSession(sessionId);
@@ -412,19 +419,24 @@ registerLifecycleFlush();
     什么？」这种不存在的追问。
 
     所以复用那条助手消息：清掉它的内容与待审批标记，把决定带进请求，让它重新生成为
-    完整的回答。`includeExcluded` 确保那条带 `tool_calls` 的消息仍在回放历史里——
-    服务端要靠它重建「要续跑什么」。
+    完整的回答。回放历史末尾那条带 `tool_calls` 的助手消息由 `executeRun` 用调用方给的
+    快照**构造**（`resumeToolCalls`），不从库里读——服务端要靠它重建「要续跑什么」。
 
-    ## 为什么先清 `approval` 再起跑
+    ## 为什么先清库再起跑
 
-    `loadContextMessages` 会把带 `approval.toolCalls` 的消息回放出去。清得太晚，
-    下一次请求会重复带上已经决定过的调用（服务端会把它当成新的待审批，于是一次又一次
-    弹同一个审批框）。清理与起跑的顺序因此不能反。
+    这条 `update` 与本轮起跑后的 `saveProgress` / `saveFinal` 写的是**同一行**：先起跑
+    再清，清理就排到了新一轮写入之后，可能把刚流出的内容擦掉。所以清库必须先发。
+
+    清 `approval` 本身**不是**为了防止下一轮重复回放：`loadContextMessages` 用
+    `excludeId: assistantMsgId` 把这条消息排除在历史之外，它上面残留什么都不会进请求。
+    清它是为了让卡片消失、并让下次 pull 不再把它拉回来。
 
     ## 失败时
 
-    起跑失败（槽位被占）不动任何数据：用户还能再点一次。落库失败只记日志——那一轮的
-    内存态仍是完整内容，终态落库会盖过去。
+    清库前先看槽位（`isRunActive`）：槽位被占时一行都不动，用户还能再点一次。清完之后
+    起跑仍可能失败（清库的 await 期间槽位被别处抢走）——旧内容已经清掉，但它本来就是
+    这次「批准」要作废的那一轮；内存里的卡片还在，重试仍走同一条路径（续跑用调用方给的
+    快照，不读这条记录）。落库失败只记日志：内存覆盖层与终态落库会盖过去。
  */
 export async function resumeApprovalRun({
   sessionId,
@@ -450,18 +462,8 @@ export async function resumeApprovalRun({
   approvalToken?: string | null;
 }): Promise<boolean> {
   if (Object.keys(decisions).length === 0) return false;
-
-  const started = startChatRun({
-    sessionId,
-    assistantMsgId,
-    model,
-    reasoningEffort,
-    approvals: decisions,
-    resumeToolCalls: toolCalls,
-    permissions,
-    approvalToken,
-  });
-  if (!started) return false;
+  // 清空不可逆：先确认槽位空闲，否则「起跑失败一行都不动」这条保证就没了
+  if (isRunActive(sessionId)) return false;
 
   try {
     await db.messages.update(assistantMsgId, {
@@ -471,7 +473,7 @@ export async function resumeApprovalRun({
       toolCalls: [],
       stopped: false,
       clarification: null,
-      // 决定已经带进这次请求：待审批标记必须清掉，否则下一轮还会回放它
+      // 决定已经带进这次请求：待审批标记清掉，卡片才会消失、下次 pull 也不会拉回来
       approval: null,
       fallback: null,
       error: null,
@@ -481,7 +483,18 @@ export async function resumeApprovalRun({
     console.warn('审批续跑：清空旧内容失败:', err);
   }
 
-  return true;
+  return (
+    startChatRun({
+      sessionId,
+      assistantMsgId,
+      model,
+      reasoningEffort,
+      approvals: decisions,
+      resumeToolCalls: toolCalls,
+      permissions,
+      approvalToken,
+    }) !== null
+  );
 }
 
 /**

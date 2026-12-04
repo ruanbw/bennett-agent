@@ -19,6 +19,15 @@ import { isSessionIdSendable } from './session-id';
  */
 export const SANDBOX_HEARTBEAT_INTERVAL_MS = 30_000;
 
+/**
+ * 状态 / 产物查询的超时（毫秒）。
+ *
+ * 与认证请求的 `AUTH_TIMEOUT_MS` 同一思路：这两条请求挂在「我的电脑」面板的轮询上，
+ * 一次挂住就是轮询停摆——面板停在旧快照上，而没有任何东西会再叫醒它。10s 远大于
+ * 正常响应（本地后端几十毫秒），又短到用户还能看到「暂时查不到」而不是无限转圈。
+ */
+export const SANDBOX_REQUEST_TIMEOUT_MS = 10_000;
+
 export interface SandboxStatus {
   /**
    * 租约状态：`provisioning` / `ready` / `paused` / `destroying` / `destroyed` / `failed` /
@@ -104,6 +113,7 @@ export async function fetchSandboxStatus(sessionId: string): Promise<SandboxStat
 
   const res = await apiFetch(
     `/api/sandbox/status?session_id=${encodeURIComponent(sessionId)}`,
+    { timeoutMs: SANDBOX_REQUEST_TIMEOUT_MS },
   );
   if (res.status === 404) return null;
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -144,6 +154,7 @@ export async function fetchSandboxArtifacts(sessionId: string): Promise<SandboxA
 
   const res = await apiFetch(
     `/api/sandbox/artifacts?session_id=${encodeURIComponent(sessionId)}`,
+    { timeoutMs: SANDBOX_REQUEST_TIMEOUT_MS },
   );
   if (res.status === 404) return { state: null, artifacts: [] };
   if (!res.ok) throw new Error(`HTTP ${res.status}`);

@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import {
+  SANDBOX_REQUEST_TIMEOUT_MS,
   describeSandboxState,
   fetchSandboxArtifacts,
   fetchSandboxStatus,
@@ -169,6 +170,29 @@ describe('fetchSandboxStatus', () => {
     await expect(fetchSandboxStatus('not-a-session')).resolves.toBeNull();
     expect(calls).toHaveLength(0);
   });
+
+  it('请求带超时：挂住的那一次会中止，而不是让轮询停摆', async () => {
+    vi.useFakeTimers();
+    try {
+      // 模拟「请求已发出、响应头永远不回来」：只靠 signal 结束
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(
+          (_url: string, init?: RequestInit) =>
+            new Promise<never>((_resolve, reject) => {
+              init?.signal?.addEventListener('abort', () => reject(init.signal?.reason));
+            }),
+        ),
+      );
+
+      const pending = fetchSandboxStatus(SESSION_ID);
+      const rejected = expect(pending).rejects.toThrow('等待服务器响应超时');
+      await vi.advanceTimersByTimeAsync(SANDBOX_REQUEST_TIMEOUT_MS);
+      await rejected;
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
 
 describe('fetchSandboxArtifacts', () => {
@@ -292,6 +316,28 @@ describe('fetchSandboxArtifacts', () => {
       artifacts: [],
     });
     expect(calls).toHaveLength(0);
+  });
+
+  it('产物查询同样带超时：预签名那一跳挂住不该拖死整个面板', async () => {
+    vi.useFakeTimers();
+    try {
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(
+          (_url: string, init?: RequestInit) =>
+            new Promise<never>((_resolve, reject) => {
+              init?.signal?.addEventListener('abort', () => reject(init.signal?.reason));
+            }),
+        ),
+      );
+
+      const pending = fetchSandboxArtifacts(SESSION_ID);
+      const rejected = expect(pending).rejects.toThrow('等待服务器响应超时');
+      await vi.advanceTimersByTimeAsync(SANDBOX_REQUEST_TIMEOUT_MS);
+      await rejected;
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 

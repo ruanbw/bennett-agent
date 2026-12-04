@@ -10,6 +10,7 @@ import {
   formatDuration,
   formatExactTokens,
   formatTokensPerSecond,
+  latestSessionUsage,
   sessionTokensPerSecond,
   sumSessionTokens,
   summarizeSession,
@@ -175,6 +176,68 @@ describe('summarizeSession', () => {
     expect(stats.turns).toBe(1);
     expect(tokens.turns).toBe(1);
     expect(tokens.totalTokens).toBe(tokens.billedInputTokens + tokens.outputTokens);
+  });
+});
+
+describe('latestSessionUsage', () => {
+  it('取最后一条带用量的助手消息，并带上它产生时的模型', () => {
+    const latest = latestSessionUsage([
+      assistant({ usage: usage({ contextTokens: 100 }), model: 'openai/gpt-4o' }),
+      { role: 'user' },
+      assistant({ usage: usage({ contextTokens: 300 }), model: 'openai/gpt-4o-mini' }),
+    ]);
+
+    expect(latest?.usage.contextTokens).toBe(300);
+    expect(latest?.model).toBe('openai/gpt-4o-mini');
+  });
+
+  it('没有用量时返回 null（圆环不编一个数）', () => {
+    expect(latestSessionUsage([])).toBeNull();
+    expect(latestSessionUsage([{ role: 'user' }, assistant({})])).toBeNull();
+  });
+});
+
+/**
+ * 流式期间消息数组每 16ms 重建一次，`ComposerStats` 的 useMemo 因此必然失效。
+ * 逐条解析按消息对象缓存：没变的消息不重算，只有正在生成的那一条（新对象）重算。
+ */
+describe('按消息对象缓存', () => {
+  it('同一条消息重复聚合不重新解析（返回同一份 usage 对象）', () => {
+    const message = assistant({ usage: usage(), model: 'openai/gpt-4o' });
+
+    const first = latestSessionUsage([message]);
+    const second = latestSessionUsage([message]);
+
+    // `readUsage` 每次都构造新对象：引用相同就说明第二次走的是缓存
+    expect(second?.usage).toBe(first?.usage);
+    expect(second?.model).toBe('openai/gpt-4o');
+  });
+
+  it('消息换了新对象（流式增量/重新生成）时重新解析，不返回旧数', () => {
+    const before = latestSessionUsage([assistant({ usage: usage({ contextTokens: 100 }) })]);
+    const after = latestSessionUsage([assistant({ usage: usage({ contextTokens: 200 }) })]);
+
+    expect(before?.usage.contextTokens).toBe(100);
+    expect(after?.usage.contextTokens).toBe(200);
+  });
+
+  it('500 条消息的整段聚合保持在一次渲染预算内', () => {
+    const messages: StatsMessageLike[] = [];
+    for (let index = 0; index < 500; index += 1) {
+      messages.push(
+        index % 2 === 0 ? { role: 'user' } : assistant({ usage: usage({ timing: timing() }) }),
+      );
+    }
+
+    for (let index = 0; index < 5; index += 1) summarizeSession(messages);
+    const runs = 20;
+    const start = performance.now();
+    for (let index = 0; index < runs; index += 1) summarizeSession(messages);
+    const perCall = (performance.now() - start) / runs;
+
+    // 实测未缓存约 0.3ms/次、缓存后约 0.03ms：这里只防「有人把聚合写成 O(n²) 或
+    // 每帧重新 JSON 往返」，不拿它卡真实性能（CI 机器可能慢一个数量级）
+    expect(perCall).toBeLessThan(16);
   });
 });
 

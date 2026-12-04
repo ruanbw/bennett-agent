@@ -288,8 +288,12 @@ export function finishRun(sessionId: string, { stopped = false } = {}): RunState
  * 只把 `status` 改成 complete、**不补 result**：渲染层看到「已完成但没有结果」就显示
  * 「未完成，工具没有返回结果」（`resolveToolCallViewStatus` 的 interrupted 分支），
  * 既不假装成功，也不假装失败。
+ *
+ * 导出给编排层用：终态落库（`saveFinal`）写的是 `run.toolCalls` 原样，而它发生在
+ * `finishRun` 之前——不在那里先结算，库里就会留下一条「进行中」，导出文件也跟着写错。
+ * **不能**放进 `saveProgress` 的路径（流式中的 running 是真实状态）。
  */
-function settleRunningToolCalls(run: RunState): void {
+export function settleRunningToolCalls(run: RunState): void {
   for (const call of run.toolCalls) {
     if (call.status === 'running') call.status = 'complete';
   }

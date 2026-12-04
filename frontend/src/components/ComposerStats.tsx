@@ -12,7 +12,6 @@ import { createPortal } from 'react-dom';
 import { Database, Gauge } from 'lucide-react';
 
 import { ContextUsageIndicator, type ContextBreakdown } from './ContextUsageIndicator';
-import { readUsage } from '@/lib/context-usage';
 import {
   cacheHitPercent,
   formatCacheHitPercent,
@@ -20,6 +19,7 @@ import {
   formatDuration,
   formatExactTokens,
   formatTokensPerSecond,
+  latestSessionUsage,
   sessionTokensPerSecond,
   summarizeSession,
   type SessionStats,
@@ -86,25 +86,20 @@ interface DerivedStats {
  * 从消息数组聚合出药丸需要的全部读数。
  *
  * 所有「拿不到」都保持 null / 0 而不是编造：药丸据此少渲染一项，绝不显示 0。
+ *
+ * 逐条解析按消息对象缓存在 `session-stats` 里：流式期间消息数组每 16ms 重建一次，
+ * `useMemo` 的依赖因此必然失效，但没变的消息（几百条）不该跟着重算。
  */
 function deriveStats(messages: readonly StatsMessageLike[]): DerivedStats {
   const { stats, tokens } = summarizeSession(messages);
+  const latest = latestSessionUsage(messages);
 
-  let latestUsage: UsageState | null = null;
-  let latestUsageModel: string | null = null;
-  for (let index = messages.length - 1; index >= 0; index -= 1) {
-    const message = messages[index];
-    if (message.role !== 'assistant') continue;
-    const custom = message.metadata?.custom;
-    if (!custom) continue;
-    const usage = readUsage(custom.usage);
-    if (!usage) continue;
-    latestUsage = usage;
-    latestUsageModel = typeof custom.model === 'string' ? custom.model : null;
-    break;
-  }
-
-  return { stats, tokens, latestUsage, latestUsageModel };
+  return {
+    stats,
+    tokens,
+    latestUsage: latest?.usage ?? null,
+    latestUsageModel: latest?.model ?? null,
+  };
 }
 
 /**
