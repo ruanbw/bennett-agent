@@ -9,6 +9,7 @@
 import random
 from dataclasses import FrozenInstanceError
 
+import pydantic
 import pytest
 
 from app.config import settings
@@ -17,7 +18,9 @@ from app.schemas.chat import (
     MAX_MESSAGE_CHARS,
     MAX_REPLAYED_TOOL_CALLS,
     MAX_TOOL_ARGS_CHARS,
+    MAX_TOOL_CALL_ID_CHARS,
     ChatMessage,
+    ChatRequest,
 )
 from app.services import token_budget
 from app.services.token_budget import (
@@ -66,6 +69,32 @@ def msg_with_tool_calls(chars, count=1, role="assistant", content=""):
             {"tool_call_id": f"call_{index}", "tool_name": "write_file", "args": "a" * chars} for index in range(count)
         ],
     )
+
+
+#: `ReplayedToolCall.tool_name` 的字段上限（schema 里是字面量 128，没有导出常量）。
+TOOL_NAME_CHARS = 128
+
+
+def id_and_name_flooded_history(assistant_count):
+    """造「`tool_call_id` 与 `tool_name` 全部填满」的历史，正文几乎为空。
+
+    形状刻意取「每条 assistant 带 50 个调用」这个上限：id 200 + name 128 就是每条消息
+    1.6 万字符，而 `convert_chat_history` 会把这两个字段一起发给上游。首尾都是 user
+    （末条必须是 user，否则 `ChatRequest` 会先被消息顺序校验拦住，测不到总预算）。
+    """
+    calls = [
+        {
+            "tool_call_id": f"{index:04d}".ljust(MAX_TOOL_CALL_ID_CHARS, "i"),
+            "tool_name": f"tool_{index}".ljust(TOOL_NAME_CHARS, "n"),
+        }
+        for index in range(MAX_REPLAYED_TOOL_CALLS)
+    ]
+    messages = []
+    for _ in range(assistant_count):
+        messages.append(ChatMessage(role="user", content="q"))
+        messages.append(ChatMessage(role="assistant", content="", tool_calls=calls))
+    messages.append(ChatMessage(role="user", content="再问"))
+    return messages
 
 
 @pytest.fixture(autouse=True)
@@ -210,6 +239,24 @@ def test_plain_ascii_is_unaffected_by_the_symbol_tier():
     assert estimate_tokens("Привет") == 2
 
 
+@pytest.mark.parametrize(
+    ("low", "high"),
+    [(0x10000, 0x1EFFF), (0x1FB00, 0x1FFFF), (0x40000, 0x10FFFF)],
+    ids=["ancient-scripts", "plane-14", "plane-4-16"],
+)
+def test_non_dense_astral_ranges_are_counted_as_narrow(low, high):
+    """4 字节字符不等于密集字符：`_is_dense_char` 只认 U+1F000–U+1FAFF 与 U+20000–U+3FFFF。
+
+    按 UTF-8 首字节分类只能知道「这是 4 字节」，于是 `U+1FB00–U+1FFFF`（Plane 14 私用区、
+    遗留计算符号）与 `U+40000–U+10FFFF`（Plane 4 以上私用区、标签字符）会被误当成密集档，
+    按每字 2 token 算——比真实高出一倍。这几段必须在密集数里扣掉、加回窄字符。
+    """
+    text = "".join(chr(code) for code in range(low, min(low + 20, high + 1)))
+
+    assert estimate_tokens(text) == -(-len(text) // ASCII_CHARS_PER_TOKEN)
+    assert estimate_tokens(text) == _reference_estimate_tokens(text)
+
+
 def test_cyrillic_is_not_treated_as_wide():
     """Ambiguous 宽度的文字不能被算成宽字符。
 
@@ -233,7 +280,11 @@ def test_estimate_messages_counts_replayed_tool_call_args():
     messages = [msg("user", "abcd"), msg_with_tool_calls(4_000)]
 
     # 两条消息的结构性开销 + 1（正文）+ 1000（4000 字符入参 / 4）
-    assert estimate_messages_tokens(messages) == 2 * MESSAGE_OVERHEAD_TOKENS + 1 + 1_000
+    # + id/name：convert_chat_history 会把它们一起发给上游，所以也必须计入。
+    call = messages[1].tool_calls[0]
+    id_name_tokens = estimate_tokens(call.tool_call_id) + estimate_tokens(call.tool_name)
+    assert id_name_tokens == 5  # "call_0" = 2、"write_file" = 3
+    assert estimate_messages_tokens(messages) == 2 * MESSAGE_OVERHEAD_TOKENS + 1 + 1_000 + id_name_tokens
 
 
 async def test_history_of_only_huge_tool_args_is_judged_over_limit(monkeypatch):
@@ -257,6 +308,71 @@ async def test_history_of_only_huge_tool_args_is_judged_over_limit(monkeypatch):
     # 前提：正文侧加起来只有几个字符，判定完全靠 args
     assert sum(len(message.content) for message in messages) < 10
     assert budget.over_limit
+
+
+def test_estimate_messages_counts_replayed_tool_call_id_and_name():
+    """`tool_call_id` 与 `tool_name` 同样会变成 `ToolCallPart` 发给上游，漏算等于放行一条绕路。
+
+    单看 `args` 时这条消息几乎不花钱；真实 prompt 里却多出 200 + 128 个字符。
+    """
+    message = ChatMessage(
+        role="assistant",
+        content="",
+        tool_calls=[{"tool_call_id": "i" * MAX_TOOL_CALL_ID_CHARS, "tool_name": "n" * TOOL_NAME_CHARS}],
+    )
+
+    assert estimate_messages_tokens([message]) == (
+        MESSAGE_OVERHEAD_TOKENS
+        + estimate_tokens("i" * MAX_TOOL_CALL_ID_CHARS)
+        + estimate_tokens("n" * TOOL_NAME_CHARS)
+        + estimate_tokens("{}")
+    )
+
+
+async def test_history_of_huge_tool_call_ids_is_judged_over_limit(monkeypatch):
+    """正文与 args 都接近零、超限全部来自 id/name 的历史也必须被拦下。
+
+    这是「只算 content/thinking/args」留下的最后一个缺口：每条消息 50 个调用、每个
+    id 200 + name 128 字符，几十条消息就能让真实 prompt 多出十几万 token，而估算说
+    「还早得很」——预检因此完全不起作用。
+    """
+    patch_limits(monkeypatch, context_window=32_000, max_output_tokens=0)
+    monkeypatch.setattr(settings, "context_reserve_tokens", 1_000)
+    messages = id_and_name_flooded_history(25)
+
+    budget = await resolve_context_budget("m", messages)
+
+    assert budget is not None
+    # 前提：正文侧只有 25 条 "q" 加末条 "再问"（27 字符），判定完全靠 id/name
+    assert sum(len(message.content) for message in messages) < 50
+    args_chars = sum(len(call.args) for message in messages for call in message.tool_calls)
+    id_name_chars = sum(
+        len(call.tool_call_id) + len(call.tool_name) for message in messages for call in message.tool_calls
+    )
+    # args 是默认的 "{}"（每条 50 个 × 2 字符），相对 id/name 的八十万字符可忽略
+    assert args_chars < id_name_chars / 100
+    assert budget.over_limit
+
+
+def test_total_history_budget_counts_tool_call_id_and_name():
+    """`ChatRequest` 的总预算同样要计入 id/name，否则上下文预检可以被绕过。
+
+    用 49 条 assistant（每条 50 个调用、id 200 + name 128 字符）构造：真实 prompt 会多出
+    约 80 万字符（≈19 万 token），而 content/thinking/args 加起来不到 200 字符。
+    """
+    messages = id_and_name_flooded_history(49)
+    id_name_chars = sum(
+        len(call.tool_call_id) + len(call.tool_name) for message in messages for call in message.tool_calls
+    )
+    other_chars = sum(len(message.content) + len(message.thinking or "") for message in messages) + sum(
+        len(call.args) for message in messages for call in message.tool_calls
+    )
+
+    # 前提：旧口径（只算 content/thinking/args）判不出超限，超限完全由 id/name 造成
+    assert other_chars < id_name_chars / 100
+    assert id_name_chars > MAX_HISTORY_CHARS
+    with pytest.raises(pydantic.ValidationError, match="超出上限"):
+        ChatRequest(messages=messages)
 
 
 # ---------------------------------------------------------------------
@@ -979,7 +1095,7 @@ async def test_a_realistic_anchor_on_a_long_prefix_is_trusted(monkeypatch):
 
 
 def test_estimate_tokens_matches_per_char_reference_on_random_unicode():
-    """字节分类必须与逐字符谓词逐位一致（含代理对、组合符、扩展 B）。
+    """字节分类必须与逐字符谓词逐位一致（含代理对、组合符、扩展 B、非密集的 4 字节段）。
 
     估算走的是 UTF-8 首字节分类（C 层），参考实现走逐字符谓词。两者一旦分叉，
     预算就会在「某种文字」上系统性偏大或偏小，而这种输入不会出现在常规用例里。
@@ -999,6 +1115,12 @@ def test_estimate_tokens_matches_per_char_reference_on_random_unicode():
         (0xFE0F, 0xFE0F),  # VS16
         (0x1F300, 0x1FAFF),  # emoji
         (0x20000, 0x2A6DF),  # 汉字扩展 B
+        # 以下三段都是 4 字节字符，但逐字符谓词把它们判成窄字符：按「4 字节 = 密集」
+        # 一刀切会把这些段落按每字 2 token 算。任何一段漏掉，PUA/标签字符为主的输入
+        # 都会被稳定高估一倍——而那正是「偏高是安全方向」唯一不该越界的地方。
+        (0x10000, 0x1EFFF),  # 线形文字 B、楔形文字等古文字
+        (0x1FB00, 0x1FFFF),  # Plane 14：遗留计算符号 + 私用区
+        (0x40000, 0x10FFFF),  # Plane 4–16：私用区与未分配区（含标签字符）
     )
     for _ in range(400):
         chars = []

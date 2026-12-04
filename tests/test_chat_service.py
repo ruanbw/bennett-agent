@@ -953,6 +953,51 @@ async def test_approval_turn_sends_usage_with_the_same_context_limit(monkeypatch
     assert metrics.counter_value(CHAT_STREAMS_TOTAL, outcome="approval_required") == before + 1
 
 
+async def test_stream_that_ends_without_a_final_result_is_an_error_not_done(monkeypatch):
+    """上游干净 EOF、却没给终态 `AgentRunResultEvent`：必须报错，不能以 `done` 收尾。
+
+    `run_result is None` 时旧逻辑照样发 `usage`/`done` 之外的收尾：客户端拿到 200 + 一句
+    没有正文的 `done`，界面上是一个空白回答，服务端指标还把这轮记成成功。用户看到的
+    「模型好像什么都没说」与真实原因（上游把回答截断了）就此断开，错误率也不会涨。
+    """
+    from app.schemas.events import StreamError
+    from app.services.metrics import CHAT_STREAMS_TOTAL, metrics
+
+    before = metrics.counter_value(CHAT_STREAMS_TOTAL, outcome="error")
+
+    produced, _ = await _drive_stream(monkeypatch, [[_content_event("半句")]])
+
+    assert [event.type for event in produced] == ["content", "error"]
+    final = produced[-1]
+    assert isinstance(final, StreamError)
+    # 截断是瞬时故障：同一请求再发一次完全可能成功，所以要给「重试」按钮
+    assert final.retryable is True
+    assert "重试" in final.message
+    assert metrics.counter_value(CHAT_STREAMS_TOTAL, outcome="error") == before + 1
+
+
+async def test_deferred_approval_without_a_final_result_still_asks_for_approval(monkeypatch):
+    """没有终态结果但流上给过 `DeferredToolRequestsEvent`：那是正常审批轮，不是中断。
+
+    审批轮的待批调用只从流上的事件里来（`_pending_from_result` 的 `deferred` 分支）：
+    把「没有 `run_result`」一律当中断，会把每次需要用户点确认的对话都判成失败。
+    """
+    from pydantic_ai import DeferredToolRequests, DeferredToolRequestsEvent
+    from pydantic_ai.messages import ToolCallPart
+
+    from app.services.metrics import CHAT_STREAMS_TOTAL, metrics
+
+    pending = DeferredToolRequests(approvals=[ToolCallPart(tool_name="sandbox_reset", args={}, tool_call_id="c1")])
+    before = metrics.counter_value(CHAT_STREAMS_TOTAL, outcome="approval_required")
+    script = [_content_event("准备执行"), DeferredToolRequestsEvent(requests=pending)]
+
+    produced, _ = await _drive_stream(monkeypatch, [script])
+
+    assert [event.type for event in produced] == ["content", "approval_required", "done"]
+    assert produced[1].tool_calls[0].tool_call_id == "c1"
+    assert metrics.counter_value(CHAT_STREAMS_TOTAL, outcome="approval_required") == before + 1
+
+
 async def test_terminal_upstream_error_is_counted_by_provider_and_class(monkeypatch):
     """终态上游错误按 provider + 有限类别计数；标签值必须是有限集合。"""
     from pydantic_ai.exceptions import ModelHTTPError

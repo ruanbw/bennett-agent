@@ -290,11 +290,17 @@ class ChatRequest(BaseModel):
     def _check_history_budget(self) -> "ChatRequest":
         """约束历史总长度：逐字段 max_length 只是把「无限」变成「很大」。
 
-        回放的 `tool_calls[].args` 也要计入：它会原样发给模型，而单条 64k × 最多 50 个
-        就是 320 万字符——只算 `content`/`thinking` 的话，这笔开销完全绕过总预算。
+        回放的 `tool_calls[]` 三个字段都要计入：`convert_chat_history` 会把 `tool_call_id`
+        与 `tool_name` 连同 `args` 一起装进 `ToolCallPart` 发给上游。单条 `args` 64k ×
+        最多 50 个就是 320 万字符；而 id（200）× name（128）× 50 个又是每条消息 1.6 万字符——
+        只算 `content`/`thinking`/`args` 的话，把 id 与 name 填满就能让真实 prompt 多出
+        约 77 万字符（≈19 万 token）而总预算完全不动，正好绕过上下文预检。
         """
         total = sum(
-            len(m.content) + len(m.thinking or "") + sum(len(call.args) for call in m.tool_calls) for m in self.messages
+            len(m.content)
+            + len(m.thinking or "")
+            + sum(len(call.args) + len(call.tool_call_id) + len(call.tool_name) for call in m.tool_calls)
+            for m in self.messages
         )
         if total > MAX_HISTORY_CHARS:
             raise ValueError(f"对话历史总长度 {total} 字符超出上限 {MAX_HISTORY_CHARS} 字符，请精简输入或开始新会话")

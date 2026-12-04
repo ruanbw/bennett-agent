@@ -650,6 +650,26 @@ async def stream_chat_events(
 
                     # 审批拦下是正常结束而非错误；先发用量再发审批请求，顺序才是「说完了，再确认」。
                     pending = _pending_from_result(run_result, deferred)
+                    # 上游干净地 EOF、又没给终态 `AgentRunResultEvent`，是「回复被截断」而不是
+                    # 「说完了」：往下走会发出 `done`，客户端于是把空回答当成模型的答复（200 +
+                    # 空白），指标也记成成功，而用户只看到莫名其妙的空白——最该告警的一类故障
+                    # 反而连错误率都不涨。
+                    # `pending` 仍可能来自 `deferred`（`DeferredToolRequestsEvent`）：那是一条
+                    # 正常的审批轮，上游按设计不会给出普通终态结果，所以只有「既没有结果也没有
+                    # 待批调用」才算中断，其余保持原逻辑。
+                    if run_result is None and pending is None:
+                        logger.warning(
+                            "上游流在未给出终态结果的情况下结束，按中断处理 (model=%s, emitted=%s)",
+                            model_name,
+                            emitted,
+                        )
+                        outcome = "error"
+                        # 不带 `code`：`StreamError.code` 只有 context_overflow /
+                        # model_unavailable / internal_error 三档，加新值要同时改前端契约；
+                        # 而「上游截断」既不等于模型不可用、也不该被写成服务端自身出错，
+                        # 所以让 `retryable=True` + 文案表达「再试一次就好」，前端按未分类展示。
+                        yield StreamError(message="生成意外中断，请重试", retryable=True)
+                        return
                     if pending:
                         usage_event = build_usage_event(answered_by, run_result)
                         emitted = True

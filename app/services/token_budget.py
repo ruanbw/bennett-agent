@@ -97,7 +97,9 @@ def _is_dense_char(char: str) -> bool:
 #: - 2 字节字符（U+0080–U+07FF，西里尔/希腊/带音标拉丁）在两套谓词里都算窄字符；
 #: - 3 字节字符（U+0800–U+FFFF）覆盖全部 BMP 宽字符与 BMP 密集符号，两者都是 3 字节，
 #:   所以再用一个只匹配密集区的正则把它们从 3 字节里拆出来；
-#: - 4 字节字符（U+10000 以上）覆盖 emoji 与汉字扩展 B，两者在两套谓词里都是密集档。
+#: - 4 字节字符（U+10000 以上）**大部分**是密集档（emoji 与汉字扩展 B），但 `_is_dense_char`
+#:   只认 U+1F000–U+1FAFF 与 U+20000–U+3FFFF，其余非 BMP 段仍要扣回窄字符，见
+#:   `_NARROW_ASTRAL_RE`。
 #: 这不是「近似」：分档结果与逐字符谓词逐位一致，`tests/test_token_budget.py` 的参考实现
 #: 会对任意文本做等值断言。
 _LEAD_CLASS_TABLE = bytearray(range(256))
@@ -110,13 +112,25 @@ for _byte in range(0xF0, 0xF5):  # 4 字节字符的首字节（UTF-8 上限 U+1
 _LEAD_CLASS = bytes(_LEAD_CLASS_TABLE)
 
 #: BMP 里的密集符号区（3 字节，必须从「3 字节 = 宽字符」里扣出来）：杂项符号、杂项符号与箭头、
-#: 变体选择符 VS16。扩展 B 及以上是 4 字节，由首字节分类直接归入密集档。
+#: 变体选择符 VS16。扩展 B 及以上是 4 字节，由首字节分类归入密集档，其中的非密集段再由
+#: `_NARROW_ASTRAL_RE` 扣回。
 _DENSE_BMP_RE = re.compile("[\u2600-\u27bf\u2b00-\u2bff\ufe0f]")
 
 #: UTF-16 代理区（U+D800–U+DFFF）。合法 UTF-8 编码里不会出现，但 JSON 的 `"\ud800"` 会被
 #: Python 解成一个孤立代理——客户端可控。它们按 3 字节编码（surrogatepass），若不单独扣掉
 #: 就会被当成宽字符；逐字符谓词把 `ord` 落在 D800–DFFF 的值判为窄字符，这里保持一致。
 _SURROGATE_RE = re.compile("[\ud800-\udfff]")
+
+#: 4 字节（U+10000 以上）里**不是**密集档的那些段，必须从「4 字节 = 密集」里扣回窄字符。
+#:
+#: 按首字节分类只能知道「这是个 4 字节字符」，而 `_is_dense_char` 只认 U+1F000–U+1FAFF
+#: 与 U+20000–U+3FFFF。剩下三段在谓词里是普通窄字符：
+#: - U+10000–U+1EFFF：线形文字 B、楔形文字等古文字；
+#: - U+1FB00–U+1FFFF：Plane 14 的遗留计算符号与私用区（标签用字符也落在 B 段附近）；
+#: - U+40000–U+10FFFF：Plane 4–16，几乎全是私用区（PUA-A/B）与未分配区。
+#: 不扣的话，一段 PUA 或标签字符会被按每字 2 token 估算——方向虽仍偏高，但「偏高 2 倍」
+#: 会让正常的私用区文本（图标字体回退、埋点用的标签字符）被误判成超限。
+_NARROW_ASTRAL_RE = re.compile("[\U00010000-\U0001efff\U0001fb00-\U0001ffff\U00040000-\U0010ffff]")
 
 
 def estimate_tokens(text: str) -> int:
@@ -139,40 +153,53 @@ def estimate_tokens(text: str) -> int:
     # 首字节分类后，同一类字符的个数就是对应标记字节的个数。续字节（0x80–0xBF）不在统计里，
     # ASCII 字节（<0x80）也不会与三个标记值相撞。
     classes = encoded.translate(_LEAD_CLASS)
-    two_byte = classes.count(0xC0)
+    # 2 字节字符全属窄档，不必单独数：下面的 `narrow` 用「总字符数 - 宽 - 密集」求，
+    # 少一次扫描也少一处可能与 `_is_wide_char` 分叉的口径。
     three_byte = classes.count(0xE0)
     four_byte = classes.count(0xF0)
 
     # 3 字节里混着 BMP 宽字符、BMP 密集符号与孤立代理：后两者要单独扣出来。
     dense_bmp = len(_DENSE_BMP_RE.findall(text))
     surrogates = len(_SURROGATE_RE.findall(text))
+    # 4 字节里也混着几段窄字符（古文字、Plane 14、Plane 4 以上的私用区）：首字节分类只知道
+    # 字节长度，不知道 `_is_dense_char` 的区间，所以同样要扣出来再加回窄字符。
+    narrow_astral = len(_NARROW_ASTRAL_RE.findall(text))
     wide = three_byte - dense_bmp - surrogates
-    dense = dense_bmp + four_byte
-    # 窄字符 = ASCII + 2 字节字符；两段合并后再向上取整，与逐字符口径一致。
+    dense = dense_bmp + four_byte - narrow_astral
+    # 窄字符 = ASCII + 2 字节字符 + 非密集的 4 字节字符；合并后再向上取整，与逐字符口径一致。
     narrow = len(text) - wide - dense
 
     return dense * DENSE_CHARS_TOKENS + wide + -(-narrow // ASCII_CHARS_PER_TOKEN)
 
 
 def estimate_message_tokens(message: ChatMessage) -> int:
-    """单条消息的 token 估算：正文 + `thinking` + 工具入参 + 结构性开销。
+    """单条消息的 token 估算：正文 + `thinking` + 工具调用(id/name/入参) + 结构性开销。
 
     单独拆出来是为了让「压缩时逐条累计」与「整份历史估算」共用同一份口径：两处各写一份
-    时，压缩链算出的切点会与预算判定差一截，表现为「压了还是超限」。
+    时，压缩链算出的切点会与预算判定差一截，表现为「压了还是超了」。
+
+    `tool_call_id` 与 `tool_name` 必须计入：`convert_chat_history` 会把它们装进
+    `ToolCallPart` 一起发给上游，两者都有各自的上限（200 / 128 字符），乘以「每条消息
+    50 个调用」就是每条消息 1.6 万字符。只算 `args` 时，客户端只要把 id 与 name 填满，
+    真实 prompt 就能比估算多出几十万 token 而预检完全不动——这正是本函数存在的理由。
     """
     total = MESSAGE_OVERHEAD_TOKENS
     total += estimate_tokens(message.content)
     total += estimate_tokens(message.thinking or "")
-    total += sum(estimate_tokens(call.args) for call in message.tool_calls)
+    total += sum(
+        estimate_tokens(call.args) + estimate_tokens(call.tool_call_id) + estimate_tokens(call.tool_name)
+        for call in message.tool_calls
+    )
     return total
 
 
 def estimate_messages_tokens(messages: list[ChatMessage]) -> int:
-    """估算整份历史的 token 数（含逐条结构性开销）；`thinking` 与 `tool_calls[].args` 都占窗口。
+    """估算整份历史的 token 数（含逐条结构性开销）；`thinking` 与 `tool_calls` 都占窗口。
 
-    工具入参必须计入：单条上限 64k 字符、每条消息最多 50 个，`convert_chat_history` 会把它们
-    变成真实的 `ToolCallPart` 发给模型。漏掉这一项时，客户端可控的字段能让「远未超限」的估算
-    与真实 prompt 差出几十万 token，最后撞在上游 400 上——而 400 的文案是「请更换模型」。
+    工具调用的三个字段（`tool_call_id` / `tool_name` / `args`）必须计入：`convert_chat_history`
+    会把它们变成真实的 `ToolCallPart` 发给模型。漏掉其中任一项时，客户端可控的字段就能让
+    「远未超限」的估算与真实 prompt 差出几十万 token，最后撞在上游 400 上——而 400 的文案
+    是「请更换模型」。
 
     同步函数：异步调用方走 `_estimate_messages_tokens_off_loop`，那里才按量决定要不要让出
     事件循环。
@@ -331,13 +358,17 @@ def usable_anchor(messages: list[ChatMessage], anchor: ContextAnchor | None) -> 
 
 
 def _history_chars(messages: Sequence[ChatMessage]) -> int:
-    """待估算历史里 `content + thinking + tool_calls[].args` 的字符总数。
+    """待估算历史里 `content + thinking + tool_calls[](id/name/args)` 的字符总数。
 
     只求 `len`、不做逐字符判定，所以它自己在多大输入下都是微秒级，可以拿它决定要不要挪线程。
-    工具入参也要算：它同样是接下来要逐字符估算的输入，漏掉就会把最大的一类文本留在同步路径上。
+    这里必须与 `estimate_message_tokens` 覆盖同一批字段：漏掉 `tool_calls[].args` 时，
+    一份几兆字符的入参历史会被当成「很小」而留在事件循环上同步估算；同理，漏掉
+    `tool_call_id`/`tool_name`（每条消息最多 1.6 万字符）也会让这条判断偏小。
     """
     return sum(
-        len(message.content) + len(message.thinking or "") + sum(len(call.args) for call in message.tool_calls)
+        len(message.content)
+        + len(message.thinking or "")
+        + sum(len(call.args) + len(call.tool_call_id) + len(call.tool_name) for call in message.tool_calls)
         for message in messages
     )
 
