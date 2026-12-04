@@ -48,6 +48,7 @@ import {
 import { ChatRequestError } from './chat-request-error';
 import { streamChat } from './chat-transport';
 import { describeConnectionFailure } from './connection-failure';
+import { notify } from './toast';
 import { acquireRunLock, notifySessionsChanged as broadcastToOtherTabs } from './multi-tab';
 import type { RunState } from './chat-store';
 import type { ContextToolCall } from './chat-persistence';
@@ -180,6 +181,21 @@ export interface StartChatRunParams {
    * 不该出现的数据。传快照让这件事变成确定性的。
    */
   resumeToolCalls?: ContextToolCall[] | null;
+  /**
+   * 起跑后先把这条助手消息的旧内容清空（审批续跑用：本轮要覆盖的是**已有记录**）。
+   *
+   * 为什么由 `executeRun` 清，而不是调用方在起跑前/后清：
+   *
+   *   - 清空必须排在本轮任何落库（`saveProgress` / `saveFinal`）之前，否则会擦掉刚
+   *     流出的内容——这是「先清」的理由；
+   *   - 但「这次起跑到底成不成」要等拿到 run 槽位（`createRun`）与跨标签锁
+   *     （`acquireRunLock`）才知道，而清空不可逆——这是「先清」的代价：起跑失败或
+   *     另一个标签页正在生成时，库里的正文与审批卡片已经没了，刷新后永久不可恢复。
+   *
+   * 交给 `executeRun` 就在同一个 await 链里：拿不到锁时一行都不动；拿到锁之后清理
+   * 又天然排在所有写入之前。两件事同时成立，调用方不需要在两个错误之间选一个。
+   */
+  resetAssistantRecord?: boolean;
 }
 
 // ---------------------------------------------------------------------
@@ -261,6 +277,7 @@ export function startChatRun(params: StartChatRunParams): RunState | null {
     params.resumeToolCalls ?? null,
     params.permissions ?? null,
     params.approvalToken ?? null,
+    params.resetAssistantRecord === true,
   );
   return run;
 }
@@ -271,6 +288,7 @@ async function executeRun(
   resumeToolCalls: ContextToolCall[] | null,
   permissions: string[] | null,
   approvalToken: string | null,
+  resetAssistantRecord: boolean,
 ): Promise<void> {
   const { sessionId, assistantMsgId, model, reasoningEffort, controller } = run;
 
@@ -278,6 +296,17 @@ async function executeRun(
   // 归它——本次 run 直接以终端错误收尾，既不发请求也不落库（写进去只会互相整段覆写）。
   const lock = await acquireRunLock(sessionId);
   if (lock.kind === 'busy') {
+    // 审批续跑例外：它要覆盖的是一条**已有内容**的记录，库里的正文与审批卡片是本轮
+    // 唯一的入口。把提示写进去等于把那条记录连同「用户还能再点一次」的出路一起抹掉
+    // （刷新也回不来）。所以这条路径一个字都不落库，只发一条 toast 说明原因。
+    // 随后的 finished-run 回读会按库里原样把审批卡片重新挂回来。
+    if (resetAssistantRecord) {
+      run.stopped = true;
+      finishRun(sessionId, { stopped: true });
+      notify('error', '另一个标签页正在生成回复，审批未提交：请等它完成后重新提交');
+      return;
+    }
+
     // 提示必须落库：只写内存的话，随后的 finished-run 回读会把它丢掉，用户只看到
     // 「消息发出去了、永远没有回复」。共享同一条助手记录（重生成竞态）时，持锁方
     // 会在自己的 saveFinal 里覆盖这里，最终内容仍以持锁方为准。
@@ -290,6 +319,31 @@ async function executeRun(
     }
     finishRun(sessionId, { stopped: true });
     return;
+  }
+
+  // 审批续跑：清空上一轮的正文与待审批标记。
+  //
+  // 位置是刻意的：拿不到锁时（上面那条分支）一行都没动，所以起跑失败/被别的标签页
+  // 抢走时库里的记录原样保留；拿到锁之后清理又排在本轮任何落库之前，不会擦掉刚流出
+  // 的内容。`approval` 清掉是为了让卡片消失、下次 pull 也不会把它拉回来——本轮要用
+  // 的调用快照与回执已经由调用方带在请求参数里，不依赖这条记录。
+  if (resetAssistantRecord) {
+    try {
+      await db.messages.update(assistantMsgId, {
+        content: '',
+        thinking: '',
+        thinkingMs: 0,
+        toolCalls: [],
+        stopped: false,
+        clarification: null,
+        approval: null,
+        fallback: null,
+        error: null,
+      });
+    } catch (err) {
+      // 清不掉不影响本轮生成：内存覆盖层与终态落库都会盖过去
+      console.warn('审批续跑：清空旧内容失败:', err);
+    }
   }
 
   let lastFlushAt = 0;
@@ -422,10 +476,16 @@ registerLifecycleFlush();
     完整的回答。回放历史末尾那条带 `tool_calls` 的助手消息由 `executeRun` 用调用方给的
     快照**构造**（`resumeToolCalls`），不从库里读——服务端要靠它重建「要续跑什么」。
 
-    ## 为什么先清库再起跑
+    ## 清库的位置：`executeRun` 里，拿到锁之后（`resetAssistantRecord`）
 
-    这条 `update` 与本轮起跑后的 `saveProgress` / `saveFinal` 写的是**同一行**：先起跑
-    再清，清理就排到了新一轮写入之后，可能把刚流出的内容擦掉。所以清库必须先发。
+    这条 `update` 与本轮起跑后的 `saveProgress` / `saveFinal` 写的是**同一行**，所以
+    清理必须排在它们之前——否则会擦掉刚流出的内容。但它同样**不能**排在「起跑成功」
+    之前：清空不可逆，而槽位（`createRun`）与跨标签锁（`acquireRunLock`）都可能被抢。
+    改动前就是先清后跑，于是被抢时库里的正文与审批卡片一起消失，刷新后永久不可恢复
+    ——那一批被拦下的调用再没有审批入口。
+
+    现在清空挂在 run 内部：拿不到锁时一行都不动，拿到锁之后才清，天然排在所有写入
+    之前。两个方向的要求同时满足，调用方不必在两种损失之间取舍。
 
     清 `approval` 本身**不是**为了防止下一轮重复回放：`loadContextMessages` 用
     `excludeId: assistantMsgId` 把这条消息排除在历史之外，它上面残留什么都不会进请求。
@@ -433,10 +493,10 @@ registerLifecycleFlush();
 
     ## 失败时
 
-    清库前先看槽位（`isRunActive`）：槽位被占时一行都不动，用户还能再点一次。清完之后
-    起跑仍可能失败（清库的 await 期间槽位被别处抢走）——旧内容已经清掉，但它本来就是
-    这次「批准」要作废的那一轮；内存里的卡片还在，重试仍走同一条路径（续跑用调用方给的
-    快照，不读这条记录）。落库失败只记日志：内存覆盖层与终态落库会盖过去。
+    槽位被占（本页已有 run）时 `isRunActive` 直接返回 false，一行都不动，卡片自己会
+    提示「未能开始执行」；跨标签锁被抢时 `executeRun` 只发一条 toast、**不落库**，
+    库里那条记录（正文 + 审批卡片 + 回执）原样保留，用户可以等对方跑完再点一次。
+    落库失败只记日志：内存覆盖层与终态落库会盖过去。
  */
 export async function resumeApprovalRun({
   sessionId,
@@ -462,26 +522,9 @@ export async function resumeApprovalRun({
   approvalToken?: string | null;
 }): Promise<boolean> {
   if (Object.keys(decisions).length === 0) return false;
-  // 清空不可逆：先确认槽位空闲，否则「起跑失败一行都不动」这条保证就没了
+  // 槽位被占：一行都不动（清空不可逆，用户还能再点一次）。真正的清空已经挪到
+  // `executeRun` 里，所以这里不再有任何写库动作。
   if (isRunActive(sessionId)) return false;
-
-  try {
-    await db.messages.update(assistantMsgId, {
-      content: '',
-      thinking: '',
-      thinkingMs: 0,
-      toolCalls: [],
-      stopped: false,
-      clarification: null,
-      // 决定已经带进这次请求：待审批标记清掉，卡片才会消失、下次 pull 也不会拉回来
-      approval: null,
-      fallback: null,
-      error: null,
-    });
-  } catch (err) {
-    // 清不掉不影响本轮生成：内存覆盖层与终态落库都会盖过去
-    console.warn('审批续跑：清空旧内容失败:', err);
-  }
 
   return (
     startChatRun({
@@ -493,6 +536,8 @@ export async function resumeApprovalRun({
       resumeToolCalls: toolCalls,
       permissions,
       approvalToken,
+      // 起跑成功（且拿到了跨标签锁）之后才清空旧内容与待审批标记
+      resetAssistantRecord: true,
     }) !== null
   );
 }

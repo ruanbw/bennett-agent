@@ -296,6 +296,18 @@ export function pendingClarification(
  *   - 用户批准/拒绝 → 记录上的 `approval` 被清空 → 自然消解；
  *   - 用户不发请求就关掉页面 → 记录还在 → 下次打开审批框仍然出现。
  *
+ * ## 为什么扫全部消息，而不是只看最后一条
+ *
+ * 提问（`pendingClarification`）可以只看最后一条：它的解药就是「用户下一条消息」，
+ * 新消息一到推导条件自然不成立。审批**不行**——审批轮结束时本轮已经 finished，用户
+ * 完全可以接着提下一个问题。改动前只看最后一条，于是新提问一落库卡片就消失，而那条
+ * 记录上的 `approval` 还在库里（还会同步到别的设备）、还会被 `renderEmptyAssistant`
+ * 回放给模型当正文，那批被拦下的调用从此**没有任何审批入口**（刷新也不会再出现）。
+ *
+ * 取「最近一条仍带 `approval` 的助手记录」：卡片挂回它自己那条消息下面，直到用户
+ * 真的做出决定（批准/拒绝）或显式忽略为止。之所以取最近的而不是最旧的：用户按顺序
+ * 处理，最新的一批才是当下该回答的那个问题。
+ *
  * `isRunning` 时返回 null：审批请求到达意味着本轮已经结束，但生成态下不该抢先拉
  * 起卡片（那时 `done` 可能还没到，用户看到卡片却点不动）。
  */
@@ -306,12 +318,18 @@ export function pendingApproval(
   if (isRunning) return null;
 
   const list = messages ?? [];
-  const last = list[list.length - 1];
-  if (!last || last.role !== 'assistant') return null;
+  for (let i = list.length - 1; i >= 0; i -= 1) {
+    const message = list[i];
+    // 用户消息不可能带审批；跳过而不是中断，中间那条助手记录才是要找的
+    if (!message || message.role !== 'assistant') continue;
 
-  const pending = last.metadata?.custom?.approval as ApprovalState | null | undefined;
-  if (!pending?.toolCalls?.length) return null;
-  return { messageId: last.id ?? '', ...pending };
+    const pending = message.metadata?.custom?.approval as ApprovalState | null | undefined;
+    // 已处理（approval 为 null）或形状不完整的记录继续往前找
+    if (!pending?.toolCalls?.length) continue;
+
+    return { messageId: message.id ?? '', ...pending };
+  }
+  return null;
 }
 
 /**

@@ -39,6 +39,7 @@ import {
 import { apiFetch } from '../lib/api';
 import { buildApprovalResumeParams, resumeApprovalWithPermissions } from '../lib/approval-resume';
 import { createPendingExchange, loadSessionMessages } from '../lib/chat-persistence';
+import { resolveNewMessageBlock } from '../lib/composer-send';
 import { FALLBACK_TITLE_CHARS, newMessageId } from '../lib/constants';
 import { notify } from '../lib/toast';
 import {
@@ -448,10 +449,34 @@ export function ChatProvider({
     ]
   );
 
+  /**
+   * 用户放弃这批审批（卡片右上角的 ×）。
+   *
+   * 除了 `dismissApproval`（清内存 run + 清库），这里还要把**屏幕上那份快照**里这条
+   * 消息的 approval 清掉：`dbMessages` 是 useState 快照而不是 live query，只改库的话
+   * 卡片会留在原处。改动前只是「点了没反应」；现在 `onNew` 会因为「仍有未处理审批」
+   * 拦住发送，卡片点不掉就等于把用户锁死在会话里（只能刷新）——而刷新后卡片正是从
+   * 库里来、内存里没有 run，走的恰好是这条路径。
+   */
   const dismissPendingApproval = useCallback(() => {
     if (!activeApproval) return;
-    dismissApproval(activeApproval.messageId);
-  }, [activeApproval]);
+    const messageId = activeApproval.messageId;
+    dismissApproval(messageId);
+    invalidateInFlightLoad();
+    setDbMessages((prev) =>
+      prev.map((m) =>
+        m.id === messageId
+          ? {
+              ...m,
+              metadata: {
+                ...m.metadata,
+                custom: { ...(m.metadata?.custom ?? {}), approval: null },
+              },
+            }
+          : m
+      )
+    );
+  }, [activeApproval, invalidateInFlightLoad]);
 
   const showNotice = useCallback((text: string) => setNotice(text), []);
   const dismissNotice = useCallback(() => setNotice(null), []);
@@ -583,11 +608,22 @@ export function ChatProvider({
   const onNew = useCallback(
     async (message: AppendMessageInput) => {
       if (!currentSessionId) return;
-      // 已有生成在跑：抛给 composer 恢复草稿，而不是静默丢掉用户刚输入的内容。
-      // 插入排队模式下这里不拦——队列适配器（capabilities.queue）会让 composer 把
-      // 生成期间的发送直接送进队列，走不到这条路径。
-      if (!queueEnabled && isRunActive(currentSessionId))
-        throw new MessageNotSentError('已有回复正在生成');
+      // 发送门：已有生成在跑 / 仍有未处理的工具审批。抛给 composer 恢复草稿，而不是
+      // 静默丢掉用户刚输入的内容；审批那条还会留一条内联提示，说清先处理什么。
+      //
+      // 为什么审批必须在这里拦：审批轮结束时本轮已经 finished，用户完全可以接着提
+      // 下一个问题。但那张卡片是那批工具调用唯一的入口（回执也存在那条记录上），
+      // 新问题一发，那批调用就再也没有审批入口了。详细取舍见
+      // `lib/composer-send.ts:resolveNewMessageBlock`。
+      const block = resolveNewMessageBlock({
+        isRunning: isRunActive(currentSessionId),
+        hasPendingApproval,
+        queueInsert: queueEnabled,
+      });
+      if (block) {
+        if (block.notice) showNotice(block.notice);
+        throw new MessageNotSentError(block.message);
+      }
 
       const userText = message.content
         .filter((c) => c.type === 'text')
@@ -603,7 +639,7 @@ export function ChatProvider({
 
       await sendUserTextCore(currentSessionId, userText);
     },
-    [currentSessionId, queueEnabled, sendUserTextCore]
+    [currentSessionId, queueEnabled, hasPendingApproval, showNotice, sendUserTextCore]
   );
 
   /**
@@ -727,8 +763,10 @@ export function ChatProvider({
   const runtime = useExternalStoreRuntime({
     messages,
     isRunning,
-    // 上下文已满时连发送按钮一起禁掉：同一模型下重发必然同样失败，历史只会更长
-    isSendDisabled: isRunning || contextLocked,
+    // 上下文已满时连发送按钮一起禁掉：同一模型下重发必然同样失败，历史只会更长。
+    // 待审批同理（硬闸门，见 `lib/composer-send.ts`）：放行等于让那批被拦下的调用
+    // 永久失去审批入口。runtime 层再挡一道，队列派发（`driver.run`）也走不到发送。
+    isSendDisabled: isRunning || contextLocked || hasPendingApproval,
     onNew,
     onReload,
     onCancel,

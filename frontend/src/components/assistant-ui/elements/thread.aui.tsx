@@ -497,6 +497,7 @@ export const Thread: FC<ThreadProps> = ({
               permissionPresets={permissionPresets}
               defaultPermissions={defaultPermissions}
               contextLocked={contextLocked}
+              approvalPending={approval.pending !== null}
               onCreateSession={onCreateSession}
             />
           </div>
@@ -546,6 +547,13 @@ const Composer: FC<{
   inputRef?: RefObject<HTMLTextAreaElement | null>;
   /** 本会话上下文已满：锁住输入框并给出「新建会话」按钮。 */
   contextLocked?: boolean;
+  /**
+   * 仍有未处理的工具审批：卡片就浮在输入框正上方，先处理它才能继续提问。
+   *
+   * 由上层从 `useApproval()` 传进来（与 `contextLocked` 同一条路），不在 Composer
+   * 里自己读 context：这个组件只负责「怎么呈现」，判据留在上层。
+   */
+  approvalPending?: boolean;
   onCreateSession?: () => void | Promise<unknown>;
 }> = ({
   models,
@@ -560,6 +568,7 @@ const Composer: FC<{
   defaultPermissions,
   inputRef,
   contextLocked = false,
+  approvalPending = false,
   onCreateSession,
 }) => {
   const selectedModel = models.find((m) => m.id === currentModel);
@@ -660,9 +669,18 @@ const Composer: FC<{
     lastComposer.current = next;
   }, [composerEmpty, sessionId]);
 
-  // 两个禁用理由共存时以上下文为准：附件可以移除，换模型/新会话不能省
-  const blocked = contextLocked || blockedByAttachments;
-  const inputPlaceholder = contextLocked ? "本会话上下文已满，请新建会话继续" : "问点什么吧...";
+  // 多个禁用理由共存时的优先级由 `resolveSendGate` 决定：附件可以移除，上下文锁不能，
+  // 审批则必须由用户做出决定——所以上下文 > 审批 > 附件。
+  //
+  // 待审批也要 `preventDefault`（不只是禁用按钮）：卡片浮在输入框上方，回车提交同样
+  // 会走到这里；放行的话那条消息要么被 runtime 拒绝（isSendDisabled），要么在插队
+  // 模式下静默进队列，用户看不出「为什么它没发出去」。
+  const blocked = contextLocked || approvalPending || blockedByAttachments;
+  const inputPlaceholder = contextLocked
+    ? "本会话上下文已满，请新建会话继续"
+    : approvalPending
+      ? "请先处理上方的工具审批，再继续提问"
+      : "问点什么吧...";
   // 生成中：插队档下发送可用（入队），否则按 runtime 能力走旧有禁用逻辑。
   const isRunning = useAuiState((s) => s.thread.isRunning);
   // 空输入也要禁用：ComposerPrimitive.Send 内部会拒绝发送，但 asChild 会把按钮
@@ -671,6 +689,7 @@ const Composer: FC<{
     contextLocked,
     hasAttachments: blockedByAttachments,
     isEmpty: composerEmpty,
+    pendingApproval: approvalPending,
     queueInsert,
     isRunning,
   });

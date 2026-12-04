@@ -29,9 +29,10 @@ const approval: ApprovalState = {
   ],
 };
 
-function assistantWith(approvalState: ApprovalState | null): RuntimeMessage {
+/** `id` 可指定：多轮审批的用例要能区分「卡片挂在哪一条记录上」。 */
+function assistantWith(approvalState: ApprovalState | null, id = 'a1'): RuntimeMessage {
   return {
-    id: 'a1',
+    id,
     role: 'assistant',
     content: [],
     createdAt: new Date(0),
@@ -59,8 +60,50 @@ describe('pendingApproval', () => {
     expect(pendingApproval([userMessage, assistantWith(approval)], true)).toBeNull();
   });
 
-  it('最后一条不是 assistant 时不推导（用户已经发了新消息 → 自然消解）', () => {
-    expect(pendingApproval([assistantWith(approval), userMessage], false)).toBeNull();
+  it('最后一条是 user 时仍然推导：新提问不能把审批顶掉', () => {
+    // 改动前这里期望 null（「用户已经发了新消息 → 自然消解」）。那条推理只对提问成立：
+    // 审批轮结束时本轮已经 finished，用户完全可以接着提下一个问题，而记录上的
+    // `approval` 还在库里（还会同步到别的设备）、还会被回放给模型当正文——只看最后
+    // 一条的话，那批调用从此没有任何审批入口。
+    const pending = pendingApproval([assistantWith(approval), userMessage], false);
+
+    expect(pending?.messageId).toBe('a1');
+    expect(pending?.toolCalls[0].toolName).toBe('delete_document');
+  });
+
+  it('取最近一条仍带 approval 的助手记录（中间那条也算）', () => {
+    const messages: RuntimeMessage[] = [
+      userMessage,
+      assistantWith(approval, 'a-old'),
+      userMessage,
+      assistantWith(approval, 'a-new'),
+      userMessage,
+    ];
+
+    // 用户按顺序处理，最新的一批才是当下该回答的那个问题
+    expect(pendingApproval(messages, false)?.messageId).toBe('a-new');
+  });
+
+  it('较新的助手记录已处理（approval 为 null）时，仍会往前找到没处理的那条', () => {
+    const messages: RuntimeMessage[] = [
+      userMessage,
+      assistantWith(approval, 'a-old'),
+      userMessage,
+      assistantWith(null, 'a-new'),
+    ];
+
+    expect(pendingApproval(messages, false)?.messageId).toBe('a-old');
+  });
+
+  it('全部处理完（每条都没有 approval）时才不再推导', () => {
+    const messages: RuntimeMessage[] = [
+      userMessage,
+      assistantWith(null),
+      userMessage,
+      assistantWith(null),
+    ];
+
+    expect(pendingApproval(messages, false)).toBeNull();
   });
 
   it('没有 approval 字段时不推导', () => {

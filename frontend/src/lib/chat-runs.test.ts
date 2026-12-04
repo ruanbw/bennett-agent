@@ -65,9 +65,12 @@ beforeEach(() => {
   vi.stubGlobal('navigator', {})
 })
 
-afterEach(() => {
+afterEach(async () => {
   for (const sessionId of ['a', ...activeSessionIds()]) removeRun(sessionId)
   flushNow()
+  // toast 是模块级状态 + 自动消失定时器：不清会漏到下一条用例
+  const { dismissAllToasts } = await import('./toast')
+  dismissAllToasts()
   vi.unstubAllGlobals()
   vi.restoreAllMocks()
 })
@@ -478,7 +481,7 @@ describe('审批续跑的写入顺序', () => {
     })
   }
 
-  it('先清库再起跑：清理不会排到新一轮的落库之后', async () => {
+  it('清理仍排在本轮写入之前（清空不能擦掉刚流出的内容）', async () => {
     const order: string[] = []
     mocks.update.mockImplementation(async () => {
       order.push('update')
@@ -492,19 +495,39 @@ describe('审批续跑的写入顺序', () => {
     await expect(resume()).resolves.toBe(true)
     await vi.waitFor(() => expect(order).toContain('stream'))
 
-    // 先起跑再清的话，这条 update 会与本轮 saveProgress/saveFinal 争同一行，
-    // 存在「新内容先落库、随后被清空」的窗口
+    // 清理挂在 run 内部（拿到跨标签锁之后、开流之前）：既不会排到 saveProgress /
+    // saveFinal 之后把新内容擦掉，也不会在起跑失败时提前把记录毁掉
     expect(order[0]).toBe('update')
+    expect(mocks.update.mock.calls[0][1]).toEqual(
+      expect.objectContaining({ content: '', approval: null }),
+    )
   })
 
-  it('槽位被占时一行都不动（清空不可逆，用户还要能再点一次）', async () => {
+  it('本页槽位被占时起跑返回 false，且一行都不动（正文与审批卡片原样保留）', async () => {
     pendingStream({ type: 'content', delta: '本页正在生成' })
     start()
     await vi.waitFor(() => expect(getRun('a')?.content).toBe('本页正在生成'))
 
     mocks.update.mockClear()
     await expect(resume()).resolves.toBe(false)
+    // 关键：库里的 content / approval 没有被清空，刷新后审批卡片仍然在，用户还能再点
     expect(mocks.update).not.toHaveBeenCalled()
+  })
+
+  it('跨标签锁被抢时保留原记录（不落库），并给一条可见的 toast 提示', async () => {
+    const { getToasts } = await import('./toast')
+    const locks = fakeLocks(['bennett:chat-run:a'])
+    vi.stubGlobal('navigator', { locks })
+
+    await expect(resume()).resolves.toBe(true)
+    await vi.waitFor(() => expect(getRun('a')?.finished).toBe(true))
+
+    // 改动前这里会 appendNotice + saveFinal，把上一轮的正文和审批卡片整行覆盖掉：
+    // 那批调用就此失去唯一的审批入口（刷新也回不来）
+    expect(mocks.update).not.toHaveBeenCalled()
+    expect(getRun('a')?.content).toBe('')
+    expect(getRun('a')?.approval).toBeNull()
+    expect(getToasts().some((toast) => toast.message.includes('审批未提交'))).toBe(true)
   })
 })
 

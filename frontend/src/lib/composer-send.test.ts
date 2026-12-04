@@ -1,6 +1,10 @@
 import { describe, expect, it } from 'vitest';
 
-import { resolveSendGate } from './composer-send';
+import {
+  PENDING_APPROVAL_TOOLTIP,
+  resolveNewMessageBlock,
+  resolveSendGate,
+} from './composer-send';
 
 const gate = (overrides: Partial<Parameters<typeof resolveSendGate>[0]> = {}) =>
   resolveSendGate({ contextLocked: false, hasAttachments: false, isEmpty: false, ...overrides });
@@ -66,5 +70,73 @@ describe('resolveSendGate', () => {
 
   it('普通模式下生成中不受 sendGate 影响（runtime 另有判定），文案保持原样', () => {
     expect(gate({ isRunning: true })).toEqual({ disabled: false, tooltip: '发送消息' });
+  });
+
+  it('待审批时禁用发送，并说明先去处理卡片', () => {
+    // 卡片浮在输入框上方；不禁用的话用户会先打一句、再被 onNew 拦回来
+    expect(gate({ pendingApproval: true })).toEqual({
+      disabled: true,
+      tooltip: '请先处理待审批的工具调用',
+    });
+  });
+
+  it('审批优先于附件与空输入，但让位于上下文锁', () => {
+    expect(gate({ pendingApproval: true, hasAttachments: true, isEmpty: true })).toEqual({
+      disabled: true,
+      tooltip: PENDING_APPROVAL_TOOLTIP,
+    });
+    expect(gate({ pendingApproval: true, contextLocked: true })).toEqual({
+      disabled: true,
+      tooltip: '本会话上下文已满，请新建会话',
+    });
+  });
+
+  it('插队模式也挡：待审批不是「生成中」，排队不解决它', () => {
+    expect(gate({ pendingApproval: true, queueInsert: true, isRunning: false })).toEqual({
+      disabled: true,
+      tooltip: PENDING_APPROVAL_TOOLTIP,
+    });
+  });
+});
+
+/**
+ * `onNew` 的发送门：组件在 node 环境测不了（仓库没有 jsdom），判定与文案都在这个
+ * 纯函数里，用例钉住的是「什么情况下拦、拦的时候说什么」。
+ */
+describe('resolveNewMessageBlock', () => {
+  const block = (overrides: Partial<Parameters<typeof resolveNewMessageBlock>[0]> = {}) =>
+    resolveNewMessageBlock({ isRunning: false, hasPendingApproval: false, queueInsert: false, ...overrides });
+
+  it('一切正常时放行', () => {
+    expect(block()).toBeNull();
+  });
+
+  it('仍有未处理审批时拦住新提问，并给出「先处理哪张卡片」的提示', () => {
+    const result = block({ hasPendingApproval: true });
+
+    expect(result?.message).toBe(PENDING_APPROVAL_TOOLTIP);
+    // 提示必须说清出路：批准 / 拒绝 / 点 × 放弃这一轮。只说「不能发」等于让用户卡住
+    expect(result?.notice).toContain('批准');
+    expect(result?.notice).toContain('×');
+  });
+
+  it('审批优先于「生成中」：两条判定不会同时成立，顺序写死在这里', () => {
+    expect(block({ hasPendingApproval: true, isRunning: true })?.message).toBe(
+      PENDING_APPROVAL_TOOLTIP,
+    );
+  });
+
+  it('生成中照旧拦（不额外给提示：composer 会恢复草稿）', () => {
+    expect(block({ isRunning: true })).toEqual({ message: '已有回复正在生成', notice: null });
+  });
+
+  it('插队模式下生成中不拦：消息进队列，走不到这里', () => {
+    expect(block({ isRunning: true, queueInsert: true })).toBeNull();
+  });
+
+  it('插队模式仍拦待审批：队列不会替用户做审批决定', () => {
+    expect(block({ hasPendingApproval: true, queueInsert: true })?.message).toBe(
+      PENDING_APPROVAL_TOOLTIP,
+    );
   });
 });
