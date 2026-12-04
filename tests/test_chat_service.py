@@ -807,6 +807,27 @@ async def test_prompt_token_counter_uses_the_billed_total(monkeypatch):
     assert metrics.counter_value(chat_service.CHAT_PROMPT_TOKENS_TOTAL, model="openai/gpt-4o") == before + 2_400
 
 
+async def test_usage_counts_only_this_turn_not_the_replayed_history(monkeypatch):
+    """用量只统计本轮响应：`all_messages()` 含客户端回放的历史，历史里带 usage 就会重复计费。
+
+    前端会把上一轮的用量随历史一起回放，取 `all_messages()` 时 `billed_prompt_tokens`
+    与 `output_tokens` 会把前几轮再算一遍——成本报表按轮数系统性偏高，越长的会话偏得越多。
+    """
+    from app.services.metrics import metrics
+
+    before = metrics.counter_value(chat_service.CHAT_PROMPT_TOKENS_TOTAL, model="openai/gpt-4o")
+    replayed = [_response(input_tokens=5_000, output_tokens=4_000), _response(input_tokens=5_000, output_tokens=4_000)]
+    run_result = _FakeRunResult([_response(input_tokens=1_000, output_tokens=7)], history_messages=replayed)
+
+    produced, _ = await _drive_stream(monkeypatch, [[_result_event(run_result)]])
+
+    usage_event = next(event for event in produced if event.type == "usage")
+    # 只算本轮那一条：回放的两条（各 5000/4000）不能进来
+    assert usage_event.context_tokens == 1_000
+    assert usage_event.output_tokens == 7
+    assert metrics.counter_value(chat_service.CHAT_PROMPT_TOKENS_TOTAL, model="openai/gpt-4o") == before + 1_000
+
+
 async def test_missing_usage_does_not_increment_token_counters(monkeypatch):
     """上游没回 usage 时整块跳过：给 0 会让「本月花了多少 token」永远偏低。"""
     from pydantic_ai.messages import ModelResponse, TextPart

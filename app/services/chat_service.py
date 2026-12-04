@@ -526,8 +526,11 @@ async def stream_chat_events(
 
         审批轮与正常轮共用这一份字段计算：少了 `context_limit_tokens`，前端只能退回拿
         `context_window` 当分母，同一个会话里审批前后两轮的进度条百分比会跳。
+        取 `new_messages()` 而非 `all_messages()`：后者含客户端回放的历史，历史里一旦带
+        usage（前端会把上一轮的用量原样回放），`billed_prompt_tokens` 与 `output_tokens`
+        就会把前几轮再算一遍——成本报表按轮数系统性偏高，且越长的会话偏得越多。
         """
-        usage = extract_turn_usage(run_result.all_messages() if run_result is not None else None)
+        usage = extract_turn_usage(run_result.new_messages() if run_result is not None else None)
         if usage is None:
             return None
         _record_token_usage(usage, answered_by)
