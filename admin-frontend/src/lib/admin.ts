@@ -23,6 +23,8 @@ export interface AdminProvider {
   api_key_hint: string | null;
   enabled: boolean;
   model_count: number;
+  /** 已启用模型数。可选：后端滚动升级期间老实例不返回，按 0 处理。 */
+  enabled_model_count?: number;
   created_at: string;
   /** 认证方式：API Key 放进哪个请求头（bearer / x-api-key / x-goog-api-key / none）。 */
   auth_style: string;

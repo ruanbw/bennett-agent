@@ -57,6 +57,7 @@ def _provider_read(provider) -> ProviderRead:  # noqa: ANN001 - ORM 对象，避
         api_key_hint=mask_api_key(provider.api_key),
         enabled=provider.enabled,
         model_count=len(provider.models or []),
+        enabled_model_count=sum(1 for model in (provider.models or []) if model.enabled),
         created_at=provider.created_at,
         auth_style=provider.auth_style,
         preset_key=provider.preset_key,

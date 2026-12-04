@@ -103,11 +103,17 @@ describe('modelDraftSchema', () => {
     expect(issue.message).toContain(String(MAX_MODEL_DISPLAY_NAME_CHARS));
   });
 
-  it('上下文窗口：非数字、负数、零、小数都拒绝', () => {
-    for (const bad of ['12a', '-1', '0', '1.5', '1e3']) {
+  it('上下文窗口：非数字、小数、越界都拒绝（边界与后端 ge=1024/le=10_000_000 一致）', () => {
+    for (const bad of ['12a', '-1', '0', '1.5', '1e3', '512', '10000001']) {
       const issue = modelDraftSchema.safeParse(modelDraft({ contextWindow: bad })).error!.issues[0];
       expect(issue.path, `${bad} 应指向 contextWindow`).toEqual(['contextWindow']);
-      expect(issue.message).toBe('上下文窗口必须是正整数，或留空');
+      expect(issue.message).toBe('上下文窗口必须是 1024–10 000 000 之间的整数，或留空');
+    }
+  });
+
+  it('上下文窗口的两个端点值都算合法', () => {
+    for (const ok of ['1024', '10000000']) {
+      expect(modelDraftSchema.safeParse(modelDraft({ contextWindow: ok })).success, ok).toBe(true);
     }
   });
 

@@ -84,6 +84,9 @@ class ProviderRead(BaseModel):
     api_key_hint: str | None
     enabled: bool
     model_count: int
+    #: 已启用的模型数。列表页用它判断「已启用 / 无可用模型」，前端于是不必为了这一列
+    #: 对每个提供商各发一条「拉全量模型」的请求（打开后台就是 1+N 请求）。
+    enabled_model_count: int = 0
     created_at: datetime
     #: 认证方式（API Key 放进哪个头），见 `model_service.presets.AUTH_STYLES`。
     auth_style: str = "bearer"

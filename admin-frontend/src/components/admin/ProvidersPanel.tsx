@@ -106,11 +106,16 @@ export function ProvidersPanel() {
   const providersQuery = useQuery({ queryKey: queryKeys.providers, queryFn: listProviders });
   const providers = useMemo(() => providersQuery.data ?? [], [providersQuery.data]);
 
-  // 模型清单：每个提供商一条 query，key 里带 providerId，失效时能只打掉一个
+  // 模型清单：每个提供商一条 query，key 里带 providerId，失效时能只打掉一个。
+  //
+  // `enabled` 只在展开时打开：挂载即对**全部**提供商各发一条「拉全量模型」的请求，打开
+  // 后台就是 1+N 请求，而收起的行只需要一个计数（`provider.model_count` /
+  // `enabled_model_count` 由列表接口一并返回）。
   const modelQueries = useQueries({
     queries: providers.map((provider) => ({
       queryKey: queryKeys.providerModels(provider.id),
       queryFn: () => listProviderModels(provider.id),
+      enabled: isRowExpanded(expanded, provider.id),
     })),
   });
 
@@ -332,11 +337,15 @@ export function ProvidersPanel() {
         header: '状态',
         accessorFn: (provider) => (provider.enabled ? 'enabled' : 'disabled'),
         cell: ({ row }) => {
-          const list = modelsByProvider.get(row.original.id);
-          const enabledCount = list?.filter((model) => model.enabled).length ?? 0;
-          if (!row.original.enabled) return <Badge tone="muted">已停用</Badge>;
-          // 清单没拉到（加载中或失败）时不下结论：说「无可用模型」可能是假的
-          if (!list) return <Badge tone="muted">检查中</Badge>;
+          const provider = row.original;
+          if (!provider.enabled) return <Badge tone="muted">已停用</Badge>;
+          // 展开时用清单（最新），收起时用列表接口给的计数（省掉 N 条请求）。
+          // 两者都拿不到才说「检查中」——那是加载态，不能当成「无可用模型」。
+          const list = modelsByProvider.get(provider.id);
+          const enabledCount = list
+            ? list.filter((model) => model.enabled).length
+            : (provider.enabled_model_count ?? 0);
+          if (!list && provider.model_count === 0) return <Badge tone="muted">未同步</Badge>;
           if (enabledCount === 0) return <Badge tone="warn">无可用模型</Badge>;
           return <Badge tone="ok">已启用</Badge>;
         },
@@ -351,12 +360,19 @@ export function ProvidersPanel() {
           const list = state?.models;
           if (!list) {
             // 失败要说「拉取失败」，不能停在「统计中…」——那是加载态，会让人一直等
-            return state?.error ? (
-              <span className="text-xs text-destructive" title={describeFailure(state.error)}>
-                拉取失败
+            if (state?.error) {
+              return (
+                <span className="text-xs text-destructive" title={describeFailure(state.error)}>
+                  拉取失败
+                </span>
+              );
+            }
+            // 收起时没有清单（也不该为它发请求）：用列表接口一并返回的两个计数
+            return (
+              <span className="text-xs tabular-nums text-muted-foreground">
+                {provider.enabled ? (provider.enabled_model_count ?? 0) : '—'}
+                <span> / {provider.model_count}</span>
               </span>
-            ) : (
-              <span className="text-xs text-muted-foreground">统计中…</span>
             );
           }
           const enabledCount = list.filter((model) => model.enabled).length;
@@ -1031,4 +1047,10 @@ function ModelsArea({
       </form>
     </div>
   );
+}
+
+/** 某一行的模型清单是否需要请求：只有展开的行才拉全量模型。 */
+function isRowExpanded(expanded: ExpandedState, providerId: string): boolean {
+  if (expanded === true) return true;
+  return expanded[providerId] === true;
 }

@@ -69,23 +69,25 @@ export const modelDraftSchema = z.object({
     .trim()
     .min(1, '请填写显示名称')
     .max(MAX_MODEL_DISPLAY_NAME_CHARS, `名称最多 ${MAX_MODEL_DISPLAY_NAME_CHARS} 字`),
-  contextWindow: z.string().refine((value) => isOptionalPositiveInt(value), {
-    message: '上下文窗口必须是正整数，或留空',
+  // 边界与后端 `ModelCreate/ModelUpdate` 一致（`ge=1024, le=10_000_000`）：本地放行一个
+  // 服务端必拒的值，管理员会在提交后才拿到一条 pydantic 的英文报错。
+  contextWindow: z.string().refine((value) => isOptionalIntInRange(value, 1024, 10_000_000), {
+    message: '上下文窗口必须是 1024–10 000 000 之间的整数，或留空',
   }),
-  maxOutputTokens: z.string().refine((value) => isOptionalPositiveInt(value), {
-    message: '最大输出 tokens 必须是正整数，或留空',
+  maxOutputTokens: z.string().refine((value) => isOptionalIntInRange(value, 1024, 10_000_000), {
+    message: '最大输出 tokens 必须是 1024–10 000 000 之间的整数，或留空',
   }),
   reasoning: z.boolean(),
 });
 
 export type ModelFormValues = z.infer<typeof modelDraftSchema>;
 
-function isOptionalPositiveInt(value: string): boolean {
+function isOptionalIntInRange(value: string, min: number, max: number): boolean {
   const trimmed = value.trim();
   if (!trimmed) return true;
   if (!/^\d+$/.test(trimmed)) return false;
   const parsed = Number(trimmed);
-  return Number.isSafeInteger(parsed) && parsed > 0;
+  return parsed >= min && parsed <= max;
 }
 
 /**

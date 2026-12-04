@@ -382,7 +382,7 @@ describe('modelDraftSchema（zod）', () => {
   it('非正整数被拦下，且指向具体字段', () => {
     expect(
       validateModelDraft({ displayName: '模型', contextWindow: '12a', maxOutputTokens: '', reasoning: false }),
-    ).toEqual({ field: 'contextWindow', message: '上下文窗口必须是正整数，或留空' });
+    ).toEqual({ field: 'contextWindow', message: '上下文窗口必须是 1024–10 000 000 之间的整数，或留空' });
   });
 
   it('名称超长按字符数（不是字节数）判断', () => {
