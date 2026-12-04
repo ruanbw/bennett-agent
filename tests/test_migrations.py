@@ -1,8 +1,9 @@
 """迁移脚手架的离线测试：零基础设施（不连库、不连网）。
 
-锁四件事：①迁移链是一条单链且头就是 baseline；②upgrade() 在「业务表已存在」分支只 stamp、
+锁五件事：①迁移链是一条单链且头就是最后一个增量脚本；②upgrade() 在「业务表已存在」分支只 stamp、
 「表不存在」分支报错引导跑 init.sql（用替身 connection 模拟，不碰 PostgreSQL）；③downgrade()
-只删版本行、不碰业务表；④env.py 的两个关键绑定用 AST 断言——target_metadata 必须赋值为
+只删版本行、不碰业务表；④每个增量脚本的语句形状（先加列、再回填、再建索引，且一条语句一条命令）；
+⑤env.py 的两个关键绑定用 AST 断言——target_metadata 必须赋值为
 app.db 的 Base.metadata（指到空 metadata 会安静产出错误脚本），连接串必须取自
 settings.database_url（alembic.ini 不落第二份）。env.py 本身不 import：alembic.context
 只在 alembic 初始化好的运行环境里有意义，exec 它反而是在测框架而不是测我们写的东西。
@@ -30,16 +31,17 @@ def _script_directory() -> ScriptDirectory:
     return ScriptDirectory.from_config(cfg)
 
 
-def test_migration_chain_is_single_linear_chain_with_baseline_head():
-    """迁移链必须是一条单链（无分叉多头），且唯一的头是 baseline。"""
+def test_migration_chain_is_single_linear_chain_with_the_tombstone_gc_head():
+    """迁移链必须是一条单链（无分叉多头），头是最后一个增量脚本。"""
     script = _script_directory()
 
-    assert script.get_heads() == ["0001_baseline"]
+    assert script.get_heads() == ["0002_sync_tombstone_gc"]
 
-    # walk 从 base 到 head 恰好一个 revision，基线没有 down_revision。
+    # walk 从 base 到 head 恰好一条链：baseline 没有 down_revision，增量接在它后面。
     walked = list(script.walk_revisions())
-    assert [rev.revision for rev in walked] == ["0001_baseline"]
-    assert walked[0].down_revision is None
+    assert [rev.revision for rev in walked] == ["0002_sync_tombstone_gc", "0001_baseline"]
+    assert walked[-1].down_revision is None
+    assert walked[0].down_revision == "0001_baseline"
 
 
 def test_baseline_module_exports_alembic_identifiers():
@@ -48,6 +50,14 @@ def test_baseline_module_exports_alembic_identifiers():
 
     assert module.revision == "0001_baseline"
     assert module.down_revision is None
+
+
+def test_tombstone_gc_module_exports_alembic_identifiers():
+    """增量脚本同样要能被 Alembic 按链正确接上：down_revision 指错就是一个分叉的第二个头。"""
+    module = importlib.import_module("migrations.versions.0002_sync_tombstone_gc")
+
+    assert module.revision == "0002_sync_tombstone_gc"
+    assert module.down_revision == "0001_baseline"
 
 
 class _RecordingBind:
@@ -108,6 +118,51 @@ def test_downgrade_deletes_only_the_version_row():
 
     assert len(recorded.statements) == 1
     assert recorded.statements[0] == "DELETE FROM alembic_version WHERE version_num = '0001_baseline'"
+
+
+def test_tombstone_gc_upgrade_adds_columns_and_backfills_before_purging():
+    """升级必须「先加列 → 再回填 → 再建索引」，且回填用服务端 now()。
+
+    回填这一步漏掉了，存量墓碑的 `tombstoned_at` 全是 NULL，回收条件（`tombstoned_at < cutoff`）
+    对 NULL 永不成立——等于升级完还是什么都不回收；而如果反过来拿客户端的 `created_at` 回填，
+    升级瞬间会把全部历史墓碑一次性判过期，删除信号当场丢光。
+    另外每条语句都是独立的 `execute`：asyncpg 的扩展协议下一个 statement 只允许一条命令。
+    """
+    module = importlib.import_module("migrations.versions.0002_sync_tombstone_gc")
+    recorded = _RecordingBind(True)
+
+    with patch.object(module.op, "get_bind", return_value=recorded):
+        module.upgrade()
+
+    statements = recorded.statements
+    assert len(statements) == 4
+    assert statements[0].startswith("ALTER TABLE conversation ADD COLUMN IF NOT EXISTS tombstoned_at TIMESTAMPTZ")
+    assert statements[1] == "UPDATE conversation SET tombstoned_at = now() WHERE deleted AND tombstoned_at IS NULL"
+    assert statements[2].startswith("ALTER TABLE sync_counter ADD COLUMN IF NOT EXISTS purged_before BIGINT")
+    assert "DEFAULT 0" in statements[2]
+    assert statements[3].startswith("CREATE INDEX IF NOT EXISTS ix_conversation_tombstone")
+    assert "WHERE deleted" in statements[3]
+    # 回填语句里不许出现客户端时间戳：那是客户端可填的值。
+    assert "created_at" not in statements[1]
+    assert "updated_at" not in statements[1]
+    for statement in statements:
+        assert statement.count(";") == 0
+
+
+def test_tombstone_gc_downgrade_drops_only_the_new_objects():
+    """降级只移除本次新增的列与索引，不碰任何业务行。"""
+    module = importlib.import_module("migrations.versions.0002_sync_tombstone_gc")
+    recorded = _RecordingBind(True)
+
+    with patch.object(module.op, "get_bind", return_value=recorded):
+        module.downgrade()
+
+    assert recorded.statements == [
+        "DROP INDEX IF EXISTS ix_conversation_tombstone",
+        "ALTER TABLE sync_counter DROP COLUMN IF EXISTS purged_before",
+        "ALTER TABLE conversation DROP COLUMN IF EXISTS tombstoned_at",
+    ]
+    assert not [statement for statement in recorded.statements if "DELETE FROM conversation" in statement]
 
 
 def _env_py_source() -> str:

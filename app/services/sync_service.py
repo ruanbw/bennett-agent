@@ -14,7 +14,7 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from typing import Literal
 
-from sqlalchemy import delete, func, select, text, update
+from sqlalchemy import case, delete, func, select, text, update
 
 # PostgreSQL 方言的 `INSERT ... ON CONFLICT DO UPDATE ... RETURNING`。必须用它的 insert：
 # 通用 insert 在 PG 上编译期就抛 AttributeError（OnConflictDoUpdate 没有 constraint_target）。
@@ -44,6 +44,18 @@ logger = logging.getLogger(__name__)
 
 #: `WHERE id IN (...)` 的单批大小。PG 绑定参数上限 65535，留足余量。
 _IN_CHUNK = 400
+
+#: 块分配器的块大小（版本号与顺序号共用）。
+#:
+#: 64 是「发号往返次数」与「留下的空洞大小」的折中：push 改成块分配之前，每行要发两到三个号
+#: （版本 + seq），200 行的批次 ≈ 600 次往返，而**整个过程都持着该用户的 advisory lock**
+#: （连接层 `lock_timeout=3s`）——同账号的第二台设备等锁超过 3s 就直接 500。按 64 取块后往返
+#: 次数降到 O(行数/64)（200 行 ≤ 4 次），持锁时间随之掉一个数量级。
+#:
+#: 块里没用完的号留成空洞，**无害**：`pull` 在一路没有更多行时把游标直接推到头
+#: （`sync_counter.version`），根本不会停在空洞上；而「版本严格递增」只要求分配出去的值唯一，
+#: 不要求连续。空洞的代价只是版本号看起来跳了几格。
+_ISSUE_BLOCK = 64
 
 # 同步路径的指标名。指标注册表在 `app/services/metrics.py`，但同步的名字只有这一层用，
 # 放在这里才好连同「什么时候加一、为什么值得记」一起读。
@@ -134,7 +146,11 @@ async def wait_for_change(user_id: uuid.UUID, since: int, timeout: float) -> Non
 
 
 async def _next_version(session: AsyncSession, user_id: uuid.UUID) -> int:
-    """原子发号：一条语句完成「没有就建、有就 +1 并返回」。"""
+    """原子发号：一条语句完成「没有就建、有就 +1 并返回」。
+
+    单发语义保留给「一次只需要一个号」的调用方；push 的循环已改用 `_VersionBlocks`（块分配），
+    逐行单发在 200 行的批次上是 600 次往返，而这些往返全程都持着该用户的 advisory lock。
+    """
     statement = (
         pg_insert(SyncCounter)
         .values(user_id=user_id, version=1)
@@ -145,6 +161,108 @@ async def _next_version(session: AsyncSession, user_id: uuid.UUID) -> int:
         .returning(SyncCounter.version)
     )
     return int((await session.execute(statement)).scalar_one())
+
+
+async def _counter_state(session: AsyncSession, user_id: uuid.UUID) -> tuple[int, int]:
+    """一次取出该用户的 (当前版本 head, 已回收墓碑的最大版本 purged_before)。
+
+    两列必须一起读：`pull` 要用它们同时判断「游标跑到头之前了」与「游标落在被回收的墓碑之后」，
+    分两次查会读到一个不存在的中间状态（头已前进、回收值还没跟上）。
+    """
+    row = (
+        await session.execute(
+            select(SyncCounter.version, SyncCounter.purged_before).where(SyncCounter.user_id == user_id)
+        )
+    ).one_or_none()
+    if row is None:
+        # 从没 push 过的用户：两个值都是 0（语义就是「没有版本、没回收过任何墓碑」）。
+        return 0, 0
+    return int(row[0] or 0), int(row[1] or 0)
+
+
+class _VersionBlocks:
+    """按块向 `sync_counter` 要版本号，push 的循环里从本地块取（每次取号不再往返）。
+
+    与 `_next_version` 的单发语义等价：分配出去的值唯一且严格递增，且仍与业务写入同事务
+    （回滚时整块一起回滚）。区别只是「提前一次要 64 个」——被浪费的号留成空洞，无害。
+    """
+
+    __slots__ = ("_session", "_user_id", "_next", "_end")
+
+    def __init__(self, session: AsyncSession, user_id: uuid.UUID) -> None:
+        self._session = session
+        self._user_id = user_id
+        self._next = 1
+        self._end = 0
+
+    async def take(self) -> int:
+        if self._next > self._end:
+            await self._refill()
+        value = self._next
+        self._next += 1
+        return value
+
+    async def _refill(self) -> None:
+        """一次拿到一整块 `[high - n + 1, high]`，`n = _ISSUE_BLOCK`。
+
+        语句形状与 `_next_version` 完全相同（`INSERT ... ON CONFLICT DO UPDATE ... RETURNING`），
+        只是 +n 而不是 +1：行锁的语义不变，并发 push 依然拿不到同一批号。首次插入取
+        `version=n` 而不是 0，这样第一块正好是 `[1, n]`——版本 0 永远表示「什么都没有」，
+        与 `parse_cursor("")` 的起点保持一致。
+        """
+        block = _ISSUE_BLOCK
+        statement = (
+            pg_insert(SyncCounter)
+            .values(user_id=self._user_id, version=block)
+            .on_conflict_do_update(
+                index_elements=[SyncCounter.user_id],
+                set_={SyncCounter.version: SyncCounter.version + block},
+            )
+            .returning(SyncCounter.version)
+        )
+        high = int((await self._session.execute(statement)).scalar_one())
+        self._next = high - block + 1
+        self._end = high
+
+
+class _SeqBlocks:
+    """按块向 `conversation.seq_counter` 要顺序号；块按会话分开，循环里从本地取。
+
+    `want` 是「本批这个会话还要插入几条消息」。块大小取 `min(want, _ISSUE_BLOCK)` 而不是恒为
+    64，是为了**不留空洞**：`seq_counter` 不只是发号器，它同时被当成「这个会话已有多少条消息」
+    的配额基数（见 `_push_once` 里的 `message_counts`）。恒为 64 时，一条一条 push 的会话每轮
+    白占 63 个号，会在 5000 条上限的 1/64 处就报 `quota_exceeded`。
+    """
+
+    __slots__ = ("_session", "_blocks")
+
+    def __init__(self, session: AsyncSession) -> None:
+        self._session = session
+        self._blocks: dict[str, list[int]] = {}
+
+    async def take(self, conversation_id: str, *, want: int) -> int:
+        block = self._blocks.get(conversation_id)
+        if block is None or block[0] > block[1]:
+            block = await self._refill(conversation_id, want)
+        value = block[0]
+        block[0] += 1
+        return value
+
+    async def _refill(self, conversation_id: str, want: int) -> list[int]:
+        size = max(1, min(want, _ISSUE_BLOCK))
+        statement = (
+            update(Conversation)
+            .where(Conversation.id == conversation_id)
+            .values(seq_counter=Conversation.seq_counter + size)
+            .returning(Conversation.seq_counter)
+        )
+        high = (await self._session.execute(statement)).scalar_one_or_none()
+        if high is None:
+            # 调用方已经校验过会话存在；走到这里说明数据在事务里被并发删掉了。
+            raise SyncError(f"会话不存在，无法分配顺序号：{conversation_id}")
+        block = [int(high) - size + 1, int(high)]
+        self._blocks[conversation_id] = block
+        return block
 
 
 async def _head_version(session: AsyncSession, user_id: uuid.UUID) -> int:
@@ -309,7 +427,11 @@ def _conversation_signature(value: ConversationIn | _ConversationMeta) -> tuple:
 
 
 async def _next_seq(session: AsyncSession, conversation_id: str) -> int:
-    """会话内顺序发号。与消息插入同事务：回滚时序号一起回滚。"""
+    """会话内顺序发号（单发）。与消息插入同事务：回滚时序号一起回滚。
+
+    push 的循环已改用 `_SeqBlocks`（按块取号）；这里保留单发语义给「一次只要一个号」的调用方，
+    也留作块分配器的参照实现。
+    """
     statement = (
         update(Conversation)
         .where(Conversation.id == conversation_id)
@@ -348,6 +470,62 @@ async def _lock_user(session: AsyncSession, user_id: uuid.UUID) -> None:
     )
 
 
+def _conversation_upsert(user_id: uuid.UUID, row: ConversationIn, version: int):
+    """会话行的幂等 upsert（`ON CONFLICT (id) DO UPDATE`）。
+
+    墓碑时刻 `tombstoned_at` 只由服务端时钟写，且只在 `deleted` **false→true** 那一次写：
+    - 插入即墓碑（离线期间「新建又删除」）也算一次删除，取 `now()`；
+    - 冲突分支用 `CASE WHEN conversation.deleted = false THEN now() ELSE 老值 END`：SQL 里的
+      `conversation.deleted` 是**更新前**那一行，所以重复推同一条墓碑（重试拼接的批次、或客户端
+      故意反复推送）不会续期。若能续期，客户端只要一直推就能把墓碑永久钉住，回收永远不生效；
+    - 绝不采用 `row.created_at / row.updated_at`：那是客户端可控的，填 1970 就能让一条刚写下的
+      墓碑立刻满足回收条件，删除信号对其它设备就永久丢了。
+
+    抽成函数是为了能被单测直接编译成 SQL 检查（`tests/test_sync.py` 里锁这条语义）。
+    """
+    updates: dict[str, object] = {
+        "title": row.title,
+        "model": row.model,
+        "reasoning_effort": row.reasoning_effort,
+        "is_pinned": row.is_pinned,
+        "deleted": row.deleted,
+        "client_rev": row.client_rev,
+        "version": version,
+        "updated_at": row.updated_at,
+    }
+    if row.deleted:
+        updates["tombstoned_at"] = case(
+            (Conversation.deleted.is_(False), func.now()),
+            # 兼容历史行（升级回填之外、或由旧版本服务端写入的墓碑）：NULL 会让它永远不被回收，
+            # 顺手补一次服务端时刻，仍然是 now()。
+            else_=func.coalesce(Conversation.tombstoned_at, func.now()),
+        )
+    return (
+        pg_insert(Conversation)
+        .values(
+            id=row.id,
+            user_id=user_id,
+            title=row.title,
+            model=row.model,
+            reasoning_effort=row.reasoning_effort,
+            is_pinned=row.is_pinned,
+            deleted=row.deleted,
+            client_rev=row.client_rev,
+            version=version,
+            created_at=row.created_at,
+            updated_at=row.updated_at,
+            # 非墓碑行的这一列保持 NULL：`NULL` 让回收条件的 `<` 永不成立，不会被误回收。
+            tombstoned_at=func.now() if row.deleted else None,
+        )
+        .on_conflict_do_update(
+            index_elements=[Conversation.id],
+            set_=updates,
+            where=(Conversation.user_id == user_id) & (Conversation.client_rev <= row.client_rev),
+        )
+        .returning(Conversation.id)
+    )
+
+
 async def push(user_id: uuid.UUID, request: PushRequest) -> PushResult:
     """批量写入（幂等 upsert），逐行拒绝坏数据。"""
     total = len(request.conversations) + len(request.messages)
@@ -374,6 +552,12 @@ async def _push_once(user_id: uuid.UUID, request: PushRequest) -> PushResult:
     async with async_session_maker() as session, session.begin():
         # 第一句就上锁：配额与版本号都在这个事务里读写，晚一条语句取锁就已经读过旧计数了。
         await _lock_user(session, user_id)
+
+        # 块分配器：整批的版本号与顺序号都从这里取，循环里一次往返都不再发。
+        # 为什么必须这样：逐行发号时 200 行的批次要 ~600 次往返，而这段代码全程持着上面那把
+        # 用户 advisory lock（连接层 `lock_timeout=3s`）——同账号的第二台设备等锁一超时就是 500。
+        versions = _VersionBlocks(session, user_id)
+        seqs = _SeqBlocks(session)
 
         conversation_rows = _dedupe_conversations(request.conversations)
         message_rows = _dedupe_messages(request.messages)
@@ -440,38 +624,8 @@ async def _push_once(user_id: uuid.UUID, request: PushRequest) -> PushResult:
             # 可能先于创建行到达；不落墓碑时后到的创建会把它复活（用户删掉的东西自己回来了）。
             # 为任意 id 写墓碑并不比「为任意 id 创建会话」多给攻击者什么：两种都能预占 id、都能刷行。
 
-            version = await _next_version(session, user_id)
-            statement = (
-                pg_insert(Conversation)
-                .values(
-                    id=row.id,
-                    user_id=user_id,
-                    title=row.title,
-                    model=row.model,
-                    reasoning_effort=row.reasoning_effort,
-                    is_pinned=row.is_pinned,
-                    deleted=row.deleted,
-                    client_rev=row.client_rev,
-                    version=version,
-                    created_at=row.created_at,
-                    updated_at=row.updated_at,
-                )
-                .on_conflict_do_update(
-                    index_elements=[Conversation.id],
-                    set_={
-                        "title": row.title,
-                        "model": row.model,
-                        "reasoning_effort": row.reasoning_effort,
-                        "is_pinned": row.is_pinned,
-                        "deleted": row.deleted,
-                        "client_rev": row.client_rev,
-                        "version": version,
-                        "updated_at": row.updated_at,
-                    },
-                    where=(Conversation.user_id == user_id) & (Conversation.client_rev <= row.client_rev),
-                )
-                .returning(Conversation.id)
-            )
+            version = await versions.take()
+            statement = _conversation_upsert(user_id, row, version)
             if (await session.execute(statement)).scalar_one_or_none() is None:
                 # 前置校验已挡住所有已知情况；留着这条兜住未来的新分支，
                 # 宁可少写一行并明确拒绝，也不要静默变成「推送成功」。
@@ -514,6 +668,18 @@ async def _push_once(user_id: uuid.UUID, request: PushRequest) -> PushResult:
         unchanged_payloads = await _existing_message_payloads(session, equal_rev_ids) if equal_rev_ids else {}
 
         ordered = sorted(message_rows, key=lambda item: (item.conversation_id, item.created_at, item.id))
+
+        # 每个会话本批**可能**新插入多少条：seq 块按这个数取，故意一个号都不多要。
+        # 理由见 `_SeqBlocks`：`seq_counter` 同时是配额基数，多要 63 个号会让「一条一条 push」
+        # 的会话按 64 倍速撞上 `sync_max_messages_per_conversation`。
+        # 这些行后面仍可能被拒绝（`too_large` / `quota_exceeded`）而留下空洞——那最多浪费几十个
+        # 号，且只会发生在异常批次里，可以接受。
+        planned_new: dict[str, int] = {}
+        for row in ordered:
+            if row.id in existing_messages or row.conversation_id in deleted_ids:
+                continue
+            planned_new[row.conversation_id] = planned_new.get(row.conversation_id, 0) + 1
+
         for row in ordered:
             current = existing_messages.get(row.id)
             if current is not None and current.user_id != user_id:
@@ -549,11 +715,16 @@ async def _push_once(user_id: uuid.UUID, request: PushRequest) -> PushResult:
                 message_counts[row.conversation_id] = used + 1
                 # seq 只在插入时赋值：后面内容再变（流式助手消息）也不许动它，
                 # 否则消息会在列表里跳位。
-                seq = await _next_seq(session, row.conversation_id)
+                seq = await seqs.take(
+                    row.conversation_id,
+                    want=planned_new.get(row.conversation_id, 1),
+                )
+                # 用掉一个就减一：块大小始终跟着「本批还剩几条要插」，不多占号。
+                planned_new[row.conversation_id] = planned_new.get(row.conversation_id, 1) - 1
             else:
                 seq = current.seq
 
-            version = await _next_version(session, user_id)
+            version = await versions.take()
             statement = (
                 pg_insert(Message)
                 .values(
@@ -628,15 +799,31 @@ def _record_rejections(rejected: Sequence[RejectedRow]) -> None:
 
 
 async def pull(user_id: uuid.UUID, since: int, limit: int | None = None) -> PullResult:
-    """增量拉取：返回 `version > since` 的会话与消息。"""
+    """增量拉取：返回 `version > since` 的会话与消息。
+
+    两种游标失效（都抛 `StaleCursor` → HTTP 410 → 客户端丢游标全量重拉）：
+    - `since` 大于服务端当前 head（回滚过库、换过数据目录）；
+    - `since` 早于已回收的墓碑版本（`sync_counter.purged_before`，见下面的注释）。
+    """
     max_rows = settings.sync_pull_max_rows
     if limit is not None and limit > 0:
         max_rows = min(limit, max_rows)
 
     async with async_session_maker() as session:
-        head = await _head_version(session, user_id)
+        head, purged_before = await _counter_state(session, user_id)
         if since > head:
             raise StaleCursor(f"游标 {since} 超出服务端当前版本 {head}")
+
+        # 墓碑会过期回收（`maintenance.cleanup_sync_tombstones`）。回收之后那条删除信号就再也不
+        # 出现在任何增量结果里，所以游标落后的客户端必须整库重拉，否则它会永远留着一条服务端
+        # 已经删掉的会话——没有任何后续 pull 能纠正它。
+        #
+        # `since == 0` 例外：那是「从零开始」的全量拉取，本来就没有已消费过的版本范围，
+        # 也不会有「漏掉中间某段」的问题。对它报 410 只会让客户端在
+        # 「410 → 丢游标全量拉 → 又是 410」之间原地打转（前端 cursor-reset 只给 3 次机会就
+        # 停下来报错），而它拉到的正是回收之后的当前全量，已经是想要的答案。
+        if 0 < since < purged_before:
+            raise StaleCursor(f"游标 {since} 早于已回收的墓碑版本 {purged_before}，需要全量重拉")
 
         conversation_rows = list(
             (

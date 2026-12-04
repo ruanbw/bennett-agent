@@ -21,7 +21,14 @@ from app.api.sandbox import router as sandbox_router
 from app.api.sync import router as sync_router
 from app.config import settings
 from app.config.settings import is_production_like
-from app.db import audit_provider_key_decryption, cleanup_expired_access_tokens, engine, verify_schema_at_head
+from app.db import (
+    audit_provider_key_decryption,
+    cleanup_expired_access_tokens,
+    cleanup_sync_tombstones,
+    engine,
+    run_tombstone_sweeper,
+    verify_schema_at_head,
+)
 from app.middleware import MaxBodySizeMiddleware, OriginGuardMiddleware, SecurityHeadersMiddleware
 from app.observability import HttpMetricsMiddleware, RequestContextMiddleware
 from app.prompts import prompt_manager
@@ -47,6 +54,22 @@ async def _cleanup_expired_sessions_on_startup() -> None:
 
     if removed:
         logger.info("启动清理过期会话: 删除=%d", removed)
+
+
+async def _sweep_sync_tombstones_on_startup() -> None:
+    """启动时回收一次过期墓碑（best-effort，为什么要回收见 `app.db.cleanup_sync_tombstones`）。
+
+    与过期会话清理同样的取舍：失败只记警告，数据库被锁之类的瞬时故障不该把服务拦在启动之外
+    ——常驻循环会在下一轮补上。
+    """
+    try:
+        purged = await cleanup_sync_tombstones(settings.sync_tombstone_retention_days)
+    except Exception:  # noqa: BLE001 - 维护动作的任何故障都必须与启动隔离
+        logger.warning("启动回收同步墓碑失败（不影响启动）", exc_info=True)
+        return
+
+    if purged:
+        logger.info("启动回收同步墓碑: 删除=%d", purged)
 
 
 def _warn_if_auth_rate_limit_is_global() -> None:
@@ -111,6 +134,7 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         logger.warning("模型提供商引导失败（不影响启动）", exc_info=True)
 
     await _cleanup_expired_sessions_on_startup()
+    await _sweep_sync_tombstones_on_startup()
     _warn_if_auth_rate_limit_is_global()
     await _warn_if_provider_keys_are_undecryptable()
     await _ensure_object_storage()
@@ -123,12 +147,30 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     stop_reaper = asyncio.Event()
     reaper_task = asyncio.create_task(run_reaper(stop_reaper), name="sandbox-reaper")
 
+    # 墓碑回收同样是「时间驱动的后台动作」：不挂在请求路径上，也没有别的地方会替它跑。
+    # 与沙箱回收共用一套停机顺序（先置 stop 再等这一轮跑完），理由见下面 finally 里的注释。
+    stop_tombstones = asyncio.Event()
+    tombstone_task = asyncio.create_task(
+        run_tombstone_sweeper(
+            stop_tombstones,
+            retention_days=settings.sync_tombstone_retention_days,
+            interval_seconds=settings.sync_tombstone_sweep_interval_seconds,
+        ),
+        name="sync-tombstone-sweeper",
+    )
+
     try:
         yield
     finally:
         # 先停回收：停机的顺序是「不再接活 → 收尾」，而正在销毁的机器由 `main.py` 那条
         # 任务在 serve() 返回后继续跑完（见那里的注释）。
         stop_reaper.set()
+        # 墓碑回收只是几条 SQL，不涉及外部 provider：等不到就直接取消，不给停机加延迟。
+        stop_tombstones.set()
+        try:
+            await asyncio.wait_for(tombstone_task, timeout=5)
+        except (asyncio.TimeoutError, asyncio.CancelledError):
+            tombstone_task.cancel()
         try:
             # 等当前这一轮回收跑完（通常 <5s）：正在销毁的机器不能被半路取消，否则租约停在
             # `destroying`，要等 15 分钟才能被重抢。上限 15s 是为了和 `docker-compose.yml` 的

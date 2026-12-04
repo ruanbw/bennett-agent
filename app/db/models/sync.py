@@ -1,11 +1,13 @@
 """跨设备同步表：会话与消息的服务端镜像，`version` 是拉取游标。"""
 
 import uuid
+from datetime import datetime
 
 from fastapi_users_db_sqlalchemy.generics import GUID
 from sqlalchemy import (
     BigInteger,
     Boolean,
+    DateTime,
     ForeignKey,
     ForeignKeyConstraint,
     Index,
@@ -13,6 +15,7 @@ from sqlalchemy import (
     String,
     Text,
     UniqueConstraint,
+    text,
 )
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
@@ -39,6 +42,11 @@ class SyncCounter(Base):
         primary_key=True,
     )
     version: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+    #: 「已被回收的墓碑里最大的 version」。墓碑被物理删除后，那个删除信号就再也不会出现在 pull
+    #: 结果里：游标停在它之前的客户端会一直以为自己家的那份副本还在服务端，于是把删除过的会话
+    #: 永远留在本地。`pull` 拿它跟游标比，落后的直接报 410 逼客户端全量重拉——墓碑表因此可以
+    #: 无界增长变成有界，而「删除」这条语义不会因为回收而丢。
+    purged_before: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0, server_default=text("0"))
 
 
 class Conversation(Base):
@@ -51,6 +59,14 @@ class Conversation(Base):
     __tablename__ = "conversation"
     __table_args__ = (
         Index("ix_conversation_pull", "user_id", "version"),
+        # 墓碑回收（`app/db/maintenance.py:cleanup_sync_tombstones`）的唯一形状：
+        # `WHERE deleted AND tombstoned_at < cutoff`。部分索引只收墓碑行（通常是全表里极少数），
+        # 否则每次回收都得把整张会话表扫一遍——而回收本来就是为「别让表无界增长」做的。
+        Index(
+            "ix_conversation_tombstone",
+            "tombstoned_at",
+            postgresql_where=text("deleted"),
+        ),
         # 主键是 `id`，这条唯一约束本身是冗余的：它存在的唯一理由是给 `message` 的
         # `(conversation_id, user_id)` 复合外键当参照目标（PG 要求外键的参照列组上有唯一约束）。
         UniqueConstraint("id", "user_id", name="uq_conversation_id_user"),
@@ -67,6 +83,12 @@ class Conversation(Base):
     reasoning_effort: Mapped[str | None] = mapped_column(String(32), nullable=True)
     is_pinned: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     deleted: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    #: 「这条墓碑是什么时候变成墓碑的」，**服务端时钟**（`now()`），不是客户端的
+    #: `created_at/updated_at`。客户端时间戳是可填的：填 1970 就能让墓碑立刻满足回收条件被清掉，
+    #: 于是别的设备永远收不到这条删除信号，删掉的会话自己回来。所以这一列只由服务端在
+    #: `deleted` 从 false→true（或插入即 deleted）时写一次，之后不再刷新（重复推同一条墓碑
+    #: 也不能续期，否则客户端能靠反复推送把墓碑永久钉住）。
+    tombstoned_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     #: 客户端自己的修订号：服务端据此拒绝「旧内容覆盖新内容」的重放。
     client_rev: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     #: 消息顺序发号器（每个会话独立，只增不减）。

@@ -71,8 +71,12 @@ CREATE TABLE IF NOT EXISTS accesstoken (
 CREATE INDEX IF NOT EXISTS ix_accesstoken_created_at ON accesstoken (created_at);
 
 CREATE TABLE IF NOT EXISTS sync_counter (
-    user_id UUID   NOT NULL PRIMARY KEY REFERENCES "user" (id) ON DELETE CASCADE,
-    version BIGINT NOT NULL
+    user_id       UUID   NOT NULL PRIMARY KEY REFERENCES "user" (id) ON DELETE CASCADE,
+    version       BIGINT NOT NULL,
+    -- 已被回收的墓碑里最大的 version。墓碑物理删除后删除信号就不再出现在 pull 里，
+    -- 游标落后于此的客户端必须全量重拉（见 app/services/sync_service.py:pull），
+    -- 否则它会永远留着一条服务端已经删掉的会话。
+    purged_before BIGINT NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS conversation (
@@ -83,6 +87,9 @@ CREATE TABLE IF NOT EXISTS conversation (
     reasoning_effort VARCHAR(32),
     is_pinned        BOOLEAN     NOT NULL,
     deleted          BOOLEAN     NOT NULL,
+    -- 墓碑的服务端时刻（now()），不是客户端的 created_at/updated_at：后者可被客户端填成 1970，
+    -- 那样墓碑会立刻满足回收条件被清掉，删除信号对其它设备就永久丢了。
+    tombstoned_at    TIMESTAMPTZ,
     client_rev       INTEGER     NOT NULL,
     seq_counter      INTEGER     NOT NULL,
     version          BIGINT      NOT NULL,
@@ -91,6 +98,8 @@ CREATE TABLE IF NOT EXISTS conversation (
     CONSTRAINT uq_conversation_id_user UNIQUE (id, user_id)
 );
 CREATE INDEX IF NOT EXISTS ix_conversation_pull ON conversation (user_id, version);
+-- 墓碑回收的形状：WHERE deleted AND tombstoned_at < cutoff（见 db/maintenance.py）
+CREATE INDEX IF NOT EXISTS ix_conversation_tombstone ON conversation (tombstoned_at) WHERE deleted;
 
 CREATE TABLE IF NOT EXISTS message (
     id              VARCHAR(64) NOT NULL PRIMARY KEY,

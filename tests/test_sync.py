@@ -16,16 +16,27 @@
 4. 路由层的**认证闸门**：没登录的 push/pull 一律 401；
 5. push 的串行化是**按用户**的数据库锁，不是全进程单锁（否则一个人推大 batch 会
    让全站排队）；
-6. 拒绝与游标失效都有**指标**：这两类故障此前在服务端完全不可见。
+6. 拒绝与游标失效都有**指标**：这两类故障此前在服务端完全不可见；
+7. 发号是**按块**的（`_VersionBlocks` / `_SeqBlocks`）：200 行的批次只发生常数次往返，
+   而这正是 advisory lock（`lock_timeout=3s`）能被及时释放的前提；
+8. 墓碑的**回收判据**只认服务端时刻：客户端可控的 `created_at` 影响不到它，
+   否则填一个 1970 就能让刚写下的墓碑立刻被清掉、删除信号永久丢失。
+
+墓碑回收那几条用替身 session（把 `async_session_maker` 换掉）验语句形状：真库才会暴露的
+是「CTE 能不能跑」，而这里要锁的是「删的是哪一批行、记的是哪个版本」。
 """
 
+import asyncio
 import time
 import uuid
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 import pytest
+from sqlalchemy.dialects import postgresql
 
 from app.config import settings
+from app.db import maintenance
 from app.schemas.sync import ConversationIn, MessageIn, PushRequest, RejectedRow
 from app.services import sync_notifier, sync_service
 from app.services.metrics import metrics
@@ -238,6 +249,353 @@ async def test_stale_cursor_is_reported_as_410_and_counted(monkeypatch):
 
     assert raised.value.status_code == 410
     assert metrics.counter_value(sync_service.SYNC_CURSOR_STALE_TOTAL) == before + 1
+
+
+# ---------------------------------------------------------------------
+# 发号：按块分配（一次往返拿一段号）
+# ---------------------------------------------------------------------
+
+
+def _compiled(statement) -> str:  # noqa: ANN001
+    return str(statement.compile(dialect=postgresql.dialect()))
+
+
+def _only_int(statement) -> int:  # noqa: ANN001
+    """发号语句里那个「这一段有几个号」的整数字面量。"""
+    params = statement.compile(dialect=postgresql.dialect()).params
+    values = {value for value in params.values() if isinstance(value, int)}
+    assert len(values) == 1, f"发号语句里应恰好有一个整数增量，实际 {values}"
+    return values.pop()
+
+
+class _IssuingSession:
+    """替身 session：模拟 PG 的「一次 +N 并返回新值」，同时数出一共发了几次号。
+
+    行为与真库的 `INSERT ... ON CONFLICT DO UPDATE SET version = version + N RETURNING version`
+    一致——每条语句把计数器推进 N、返回推进后的值，块就是 `[high-N+1, high]`。有了它，
+    「200 行只发常数次号」这条不用真库也能验。
+    """
+
+    def __init__(self, start: int = 0) -> None:
+        self.value = start
+        self.queries = 0
+
+    async def execute(self, statement, parameters=None):  # noqa: ANN001, ANN201
+        self.queries += 1
+        self.value += _only_int(statement)
+        high = self.value
+        return SimpleNamespace(scalar_one=lambda: high, scalar_one_or_none=lambda: high)
+
+
+async def test_version_blocks_issue_a_200_row_batch_with_a_constant_number_of_queries():
+    """200 行批次只发 4 次号（⌈200/64⌉），而不是 200 次。
+
+    这就是缺陷本身：逐行发号时 200 行 ≈ 600 次往返，而整段代码都持着该用户的 advisory lock
+    （连接层 `lock_timeout=3s`）——同账号的第二台设备等锁一超时就是 500。
+    """
+    session = _IssuingSession()
+    versions = sync_service._VersionBlocks(session, uuid.uuid4())  # noqa: SLF001
+
+    issued = [await versions.take() for _ in range(200)]
+
+    assert session.queries == -(-200 // sync_service._ISSUE_BLOCK) == 4  # noqa: SLF001
+    assert len(issued) == 200
+
+
+async def test_version_blocks_stay_strictly_increasing_and_unique():
+    """块分配不能破坏发号语义：分配出去的值必须唯一且严格递增（游标就建在这上面）。"""
+    session = _IssuingSession()
+    versions = sync_service._VersionBlocks(session, uuid.uuid4())  # noqa: SLF001
+
+    issued = [await versions.take() for _ in range(300)]
+
+    assert issued == sorted(issued)
+    assert len(set(issued)) == len(issued)
+    # 起点是 1：版本 0 永远表示「什么都没有」，与 `parse_cursor(None) == 0` 对齐。
+    assert issued[0] == 1
+
+
+class _SeqSession:
+    """替身 session：每个会话各自的 `seq_counter` 自增，并记下发号往返次数。"""
+
+    def __init__(self) -> None:
+        self.counters: dict[str, int] = {}
+        self.queries = 0
+
+    async def execute(self, statement, parameters=None):  # noqa: ANN001, ANN201
+        params = statement.compile(dialect=postgresql.dialect()).params
+        conversation_id = next(value for value in params.values() if isinstance(value, str))
+        self.queries += 1
+        self.counters[conversation_id] = self.counters.get(conversation_id, 0) + _only_int(statement)
+        high = self.counters[conversation_id]
+        return SimpleNamespace(scalar_one_or_none=lambda: high)
+
+
+async def test_seq_blocks_are_unique_and_increasing_per_conversation():
+    """`seq` 是跨设备排序的唯一依据：同会话内必须唯一且递增，跨会话互不影响。"""
+    session = _SeqSession()
+    seqs = sync_service._SeqBlocks(session)  # noqa: SLF001
+
+    a = [await seqs.take("sess_a", want=5) for _ in range(5)]
+    b = [await seqs.take("sess_b", want=3) for _ in range(3)]
+
+    assert a == [1, 2, 3, 4, 5]
+    assert b == [1, 2, 3]
+
+
+async def test_seq_blocks_do_not_over_allocate_because_the_counter_is_also_the_quota_base():
+    """块大小跟着「本批还剩几条」走，不多占号。
+
+    `seq_counter` 不只是发号器，它同时是「这个会话已有多少条消息」的配额基数。恒取 64 的话，
+    一条一条 push 的会话每轮白占 63 个号，会在 5000 条上限的 1/64 处就报 `quota_exceeded`。
+    """
+    session = _SeqSession()
+    seqs = sync_service._SeqBlocks(session)  # noqa: SLF001
+
+    assert await seqs.take("sess_a", want=1) == 1
+    assert session.counters["sess_a"] == 1
+    assert session.queries == 1
+
+
+async def test_seq_blocks_issue_a_long_conversation_in_a_constant_number_of_queries():
+    """200 条新消息落在同一个会话里：⌈200/64⌉ = 4 次发号，而不是 200 次。"""
+    session = _SeqSession()
+    seqs = sync_service._SeqBlocks(session)  # noqa: SLF001
+
+    issued = [await seqs.take("sess_a", want=200 - taken) for taken in range(200)]
+
+    assert session.queries == 4
+    assert issued == list(range(1, 201))
+
+
+# ---------------------------------------------------------------------
+# 墓碑：服务端时刻 + 回收 + 游标失效
+# ---------------------------------------------------------------------
+
+
+def test_tombstone_clock_comes_from_the_server_not_from_the_client():
+    """客户端可控的旧 `created_at` 不能让新墓碑立刻满足回收条件。
+
+    墓碑时刻只能由服务端 `now()` 写：客户端的 `created_at/updated_at` 是可填的，填 1970 就能让
+    一条刚写下的墓碑立刻过期被回收，删除信号对其它设备永久丢失（删掉的会话在别的设备上复活）。
+    """
+    row = conversation("sess_a", deleted=True, created_at=0, updated_at=0)
+    statement = sync_service._conversation_upsert(uuid.uuid4(), row, 7)  # noqa: SLF001
+    sql = _compiled(statement)
+
+    # 插入即墓碑：取服务端 now()。
+    assert "tombstoned_at" in sql
+    assert "now()" in sql
+    # 冲突分支只在 deleted false→true 时写 now()；已是墓碑则保留原值（重复推送不能续期）。
+    assert "tombstoned_at = CASE WHEN (conversation.deleted IS false) THEN now()" in sql
+    assert "ELSE coalesce(conversation.tombstoned_at, now()) END" in sql
+    # 客户端时间戳照样只是两列展示值，不参与墓碑时刻。
+    assert statement.compile(dialect=postgresql.dialect()).params["created_at"] == 0
+
+
+def test_live_conversation_is_never_stamped_as_a_tombstone():
+    """没删的会话不许带墓碑时刻：带上了就会被回收逻辑当成一条墓碑。"""
+    row = conversation("sess_a", deleted=False, created_at=0, updated_at=0)
+
+    sql = _compiled(sync_service._conversation_upsert(uuid.uuid4(), row, 7))  # noqa: SLF001
+
+    assert "then now()" not in sql.lower()
+    assert "tombstoned_at = CASE" not in sql
+
+
+class _PurgeSession:
+    """替身 session：记下回收语句与参数，返回预设的删除条数。"""
+
+    def __init__(self, purged_rows: int = 0, users: int = 0) -> None:
+        self.purged_rows = purged_rows
+        self.users = users
+        self.statements: list[str] = []
+        self.parameters: list[dict | None] = []
+        self.committed = False
+
+    async def execute(self, statement, parameters=None):  # noqa: ANN001, ANN201
+        self.statements.append(str(statement))
+        self.parameters.append(parameters)
+        return SimpleNamespace(one=lambda: (self.purged_rows, self.users))
+
+    async def commit(self) -> None:
+        self.committed = True
+
+    async def __aenter__(self):  # noqa: ANN204
+        return self
+
+    async def __aexit__(self, *_exc) -> bool:  # noqa: ANN002
+        return False
+
+
+def _patch_session(monkeypatch, session: _PurgeSession) -> None:  # noqa: ANN001
+    monkeypatch.setattr(maintenance, "async_session_maker", lambda: session)
+
+
+async def test_cleanup_purges_only_tombstones_older_than_the_retention_window(monkeypatch):
+    """超过保留期的墓碑被删，未超过的留着。
+
+    判据只能是 `tombstoned_at`（服务端 now()）与保留期 cutoff 的比较——SQL 里出现客户端的
+    `created_at / updated_at` 就说明有人把「客户端可控的时间」当成了回收依据。
+    """
+    session = _PurgeSession(purged_rows=3, users=2)
+    _patch_session(monkeypatch, session)
+    now = datetime(2026, 11, 2, 12, 0, tzinfo=timezone.utc)
+
+    purged = await maintenance.cleanup_sync_tombstones(30, now=now)
+
+    assert purged == 3
+    assert session.committed
+    (sql,) = session.statements
+    assert "DELETE FROM conversation" in sql
+    assert "deleted AND tombstoned_at IS NOT NULL AND tombstoned_at <" in sql
+    assert "created_at" not in sql
+    assert "updated_at" not in sql
+    # 保留期裁剪出来的 cutoff 就是「现在 - 30 天」。
+    assert session.parameters[0] == {"cutoff": now - timedelta(days=30)}
+
+
+async def test_cleanup_advances_purged_before_to_the_highest_purged_version(monkeypatch):
+    """`purged_before` 要取「被清掉的墓碑里最大的 version」，且只增不减。
+
+    `GREATEST(现有, 新值)` 而不是直接赋值：两轮/两进程回收并发时，小的那个不能把大的覆盖回去
+    ——回退会让「游标已经落后于被回收的墓碑」这件事重新变得不可见，客户端就再也不全量重拉了。
+    """
+    session = _PurgeSession(purged_rows=5, users=1)
+    _patch_session(monkeypatch, session)
+
+    await maintenance.cleanup_sync_tombstones(7)
+
+    (sql,) = session.statements
+    assert "RETURNING user_id, version" in sql
+    assert "max(version)" in sql
+    assert "ON CONFLICT (user_id) DO UPDATE" in sql
+    assert "purged_before = GREATEST(sync_counter.purged_before, EXCLUDED.purged_before)" in sql
+
+
+async def test_cleanup_is_disabled_when_retention_is_zero(monkeypatch):
+    """`retention_days=0` = 永不回收：一条语句都不发（0 是合法配置，不是错误）。"""
+    session = _PurgeSession(purged_rows=99)
+    _patch_session(monkeypatch, session)
+
+    assert await maintenance.cleanup_sync_tombstones(0) == 0
+    assert session.statements == []
+
+
+async def test_cleanup_of_a_fresh_tombstone_with_an_old_client_timestamp_deletes_nothing(monkeypatch):
+    """墓碑刚写下（服务端 now()）而客户端把时间戳填成 1970：这一轮不许删它。
+
+    这条锁的是「回收判据取哪一列」。SQL 只引用 `tombstoned_at`，所以客户端填什么都影响不到它；
+    一旦有人把条件改成 `created_at < cutoff`，1970 的墓碑会在下一次回收就被清掉，
+    其它设备从此再也收不到那条删除。
+    """
+    session = _PurgeSession(purged_rows=0)
+    _patch_session(monkeypatch, session)
+    now = datetime(2026, 11, 2, 12, 0, tzinfo=timezone.utc)
+    row = conversation("sess_a", deleted=True, created_at=0, updated_at=0)
+    upsert_sql = _compiled(sync_service._conversation_upsert(uuid.uuid4(), row, 1))  # noqa: SLF001
+
+    purged = await maintenance.cleanup_sync_tombstones(30, now=now)
+
+    assert purged == 0
+    (sql,) = session.statements
+    # 客户端时间戳（0）从不出现在回收条件里；墓碑时刻是服务端 now()，与 cutoff 无关。
+    assert "created_at" not in sql
+    assert "now()" in upsert_sql
+
+
+class _CounterStateSession:
+    """替身 session：回答 `pull` 开头那次 (head, purged_before) 查询，其余查询返回空结果。"""
+
+    def __init__(self, head: int, purged_before: int) -> None:
+        self.head = head
+        self.purged_before = purged_before
+
+    async def execute(self, statement):  # noqa: ANN001, ANN201
+        if "sync_counter" in str(statement):
+            return SimpleNamespace(one_or_none=lambda: (self.head, self.purged_before))
+        return SimpleNamespace(scalars=lambda: SimpleNamespace(all=lambda: []))
+
+    async def __aenter__(self):  # noqa: ANN204
+        return self
+
+    async def __aexit__(self, *_exc) -> bool:  # noqa: ANN002
+        return False
+
+
+def _patch_counter_state(monkeypatch, head: int, purged_before: int) -> None:  # noqa: ANN001
+    monkeypatch.setattr(sync_service, "async_session_maker", lambda: _CounterStateSession(head, purged_before))
+
+
+async def test_cursor_behind_a_purged_tombstone_is_reported_as_stale(monkeypatch):
+    """游标早于「被回收的墓碑版本」→ 410 → 客户端全量重拉。
+
+    被回收的删除信号再也不会出现在任何增量结果里：不报 410 的话，那台设备会**永远**留着一条
+    服务端已经删掉的会话，没有任何后续 pull 能纠正它。
+    """
+    _patch_counter_state(monkeypatch, head=100, purged_before=10)
+
+    with pytest.raises(sync_service.StaleCursor):
+        await sync_service.pull(uuid.uuid4(), since=5)
+
+
+async def test_cursor_at_or_past_the_purge_mark_still_pulls(monkeypatch):
+    """游标正好等于（或晚于）回收标记时不算失效：它没有漏掉任何删除信号。"""
+    _patch_counter_state(monkeypatch, head=100, purged_before=10)
+
+    page = await sync_service.pull(uuid.uuid4(), since=10)
+
+    assert sync_service.parse_cursor(page.cursor) == 100
+
+
+async def test_full_resync_from_zero_is_never_reported_as_stale(monkeypatch):
+    """`since=0`（第一次同步或被 410 之后的全量重拉）永远不能报失效。
+
+    对它报 410 会让客户端在「410 → 丢游标全量拉 → 又是 410」之间原地打转（前端 cursor-reset
+    只给 3 次机会就停下来报错），而它拉到的正是回收之后的当前全量，已经是它想要的答案。
+    """
+    _patch_counter_state(monkeypatch, head=100, purged_before=42)
+
+    page = await sync_service.pull(uuid.uuid4(), since=0)
+
+    assert sync_service.parse_cursor(page.cursor) == 100
+
+
+async def test_tombstone_sweeper_keeps_running_after_a_failed_round(monkeypatch):
+    """单轮回收失败只记日志，循环不退出：否则一次数据库抖动就会永久关掉回收。"""
+    stop = asyncio.Event()
+    rounds: list[int] = []
+
+    async def _always_fails(retention_days: int) -> int:
+        rounds.append(retention_days)
+        if len(rounds) == 3:
+            stop.set()
+        raise RuntimeError("数据库被锁")
+
+    monkeypatch.setattr(maintenance, "cleanup_sync_tombstones", _always_fails)
+
+    await asyncio.wait_for(
+        maintenance.run_tombstone_sweeper(stop, retention_days=30, interval_seconds=0.01),
+        timeout=5,
+    )
+
+    assert rounds == [30, 30, 30]
+
+
+async def test_tombstone_sweeper_is_not_started_when_disabled(monkeypatch):
+    """保留期 0（永不回收）或间隔 0（只在启动时跑一次）时不该起后台循环。"""
+    calls: list[int] = []
+
+    async def _record(retention_days: int) -> int:
+        calls.append(retention_days)
+        return 0
+
+    monkeypatch.setattr(maintenance, "cleanup_sync_tombstones", _record)
+
+    await maintenance.run_tombstone_sweeper(asyncio.Event(), retention_days=0, interval_seconds=3600)
+    await maintenance.run_tombstone_sweeper(asyncio.Event(), retention_days=30, interval_seconds=0)
+
+    assert calls == []
 
 
 # ---------------------------------------------------------------------

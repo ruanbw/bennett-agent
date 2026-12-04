@@ -92,8 +92,8 @@ _PK_SIGNATURE = "PRIMARY KEY message(id)"
 _PK_DDL = "ALTER TABLE message ADD PRIMARY KEY (id);"
 _FK_SIGNATURE = "FOREIGN KEY message(conversation_id, user_id) REFERENCES conversation(id, user_id) ON DELETE CASCADE"
 _FK_DDL = (
-    'ALTER TABLE message ADD CONSTRAINT fk_message_conversation_user FOREIGN KEY (conversation_id, user_id) '
-    'REFERENCES conversation (id, user_id) ON DELETE CASCADE;'
+    "ALTER TABLE message ADD CONSTRAINT fk_message_conversation_user FOREIGN KEY (conversation_id, user_id) "
+    "REFERENCES conversation (id, user_id) ON DELETE CASCADE;"
 )
 
 
@@ -188,9 +188,7 @@ def test_init_sql_declares_the_same_ondelete_as_the_models():
             if not isinstance(constraint, ForeignKeyConstraint):
                 continue
             target_table, _, _ = constraint.elements[0].target_fullname.rpartition(".")
-            target_columns = ", ".join(
-                element.target_fullname.rpartition(".")[2] for element in constraint.elements
-            )
+            target_columns = ", ".join(element.target_fullname.rpartition(".")[2] for element in constraint.elements)
             # ondelete 归一化后才能比：`accesstoken` 的 FK 来自 fastapi-users 基表，声明是小写 `cascade`。
             expected = (
                 f'REFERENCES "?{target_table}"? \\({target_columns}\\) '
@@ -236,6 +234,50 @@ def test_init_sql_declares_no_index_the_models_do_not_know():
     declared = set(re.findall(r"CREATE (?:UNIQUE )?INDEX IF NOT EXISTS (\w+)", db_schema.init_sql_text()))
 
     assert declared - set(db_schema._expected_named_objects()) == set()
+
+
+def _create_table_block(init_sql: str, table: str) -> str:
+    """取出 `CREATE TABLE IF NOT EXISTS <table> (...)` 的列定义部分。"""
+    match = re.search(rf'CREATE TABLE IF NOT EXISTS "?{table}"? \((.*?)\n\);', init_sql, re.DOTALL)
+    assert match is not None, f"init.sql 里没有建 {table} 的语句"
+    return match.group(1)
+
+
+def test_init_sql_declares_every_model_column():
+    """模型上的每一列都必须在建库脚本里出现。
+
+    运行期的版本是 `verify_schema_at_head:_missing_columns`，但它要连真库：空库 CI 只会走
+    「建表」那条分支，永远发现不了「模型加了一列、脚本忘了加」——而那正是 `CREATE TABLE IF NOT
+    EXISTS` 对既有表是 no-op 的地方，升级中的生产会一直起不来。
+    """
+    init_sql = db_schema.init_sql_text()
+    missing = [
+        f"{table.name}.{column.name}"
+        for table in Base.metadata.sorted_tables
+        for column in table.columns
+        if not re.search(rf"^\s*{re.escape(column.name)}\s", _create_table_block(init_sql, table.name), re.MULTILINE)
+    ]
+
+    assert missing == []
+
+
+def test_tombstone_timestamp_is_a_server_side_timestamptz():
+    """墓碑时刻必须是 TIMESTAMPTZ，不能复用客户端的毫秒整数时间戳。
+
+    客户端的 `created_at / updated_at` 是 BIGINT 毫秒且**由客户端填**：把它当作回收判据，
+    填一个 1970 就能让刚写下的墓碑立刻过期被删掉，删除信号对其它设备永久丢失。
+    """
+    block = _create_table_block(db_schema.init_sql_text(), "conversation")
+
+    assert re.search(r"^\s*tombstoned_at\s+TIMESTAMPTZ,\s*$", block, re.MULTILINE)
+    # 客户端的两个时间戳仍然是毫秒整数：tombstoned_at 没有沿用它，是刻意的。
+    assert re.search(r"^\s*updated_at\s+BIGINT", block, re.MULTILINE)
+    # 回收计数器的列：漏了它，游标落后的客户端就永远不知道自己的删除信号被回收了。
+    assert re.search(
+        r"^\s*purged_before\s+BIGINT\s+NOT NULL\s+DEFAULT\s+0",
+        _create_table_block(db_schema.init_sql_text(), "sync_counter"),
+        re.MULTILINE,
+    )
 
 
 def _check_values(table, constraint_name: str) -> tuple[str, ...]:  # noqa: ANN001

@@ -25,7 +25,9 @@ from app.db.deps import get_access_token_db, get_async_session, get_user_db
 from app.db.maintenance import (
     audit_provider_key_decryption,  # noqa: F401
     cleanup_expired_access_tokens,
+    cleanup_sync_tombstones,
     delete_user_access_tokens,
+    run_tombstone_sweeper,
 )
 from app.db.models.provider import AppSetting, ModelProvider, ProviderModel
 from app.db.models.sandbox import SandboxCommand, SandboxLease  # noqa: F401
@@ -59,11 +61,13 @@ __all__ = [
     "async_session_maker",
     "build_engine",
     "cleanup_expired_access_tokens",
+    "cleanup_sync_tombstones",
     "delete_user_access_tokens",
     "engine",
     "get_access_token_db",
     "get_async_session",
     "get_user_db",
     "hash_access_token",
+    "run_tombstone_sweeper",
     "verify_schema_at_head",
 ]
