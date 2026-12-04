@@ -6,7 +6,7 @@ from typing import Literal
 
 from dotenv import dotenv_values
 from pydantic import Field, field_validator, model_validator
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic_settings import BaseSettings, PydanticBaseSettingsSource, SettingsConfigDict
 
 BASE_DIR = Path(__file__).resolve().parent.parent.parent
 
@@ -426,12 +426,27 @@ class Settings(BaseSettings):
     # 权限上限（operator 层）
     # ------------------------------------------------------------------
     permission_ceiling: str = Field(
-        default="",
+        default="read,write,network,external",
         description=(
-            "本部署允许授予的权限上限，逗号分隔（如 'read,write,network'）。留空 = 全部允许。"
+            "本部署允许授予的权限上限，逗号分隔。默认 'read,write,network,external'：保留沙箱读写与"
+            "联网，但 `execute`（跑命令）/ `manage`（重置执行环境）/ `dangerous`（不可恢复操作不再"
+            "逐次询问）默认不可由客户端声明，只能由 operator 显式写进来。"
             "客户端在请求体里声明的 `permissions` 会与它求交集：同一个源里的脚本与用户在服务端"
             "眼里是同一个 cookie，所以「用户意图」不能由客户端证明，只能由这条用户改不动的策略兜底。"
-            "面向公网或共享部署时建议去掉 `manage`（重置执行环境）与 `dangerous`。"
+            "**留空不是「全部允许」**：空串/全空白会退到最小集合 read+network；要放开全部必须把七个"
+            "键逐个写出来——一条被误删的配置不应该悄悄变成「客户想声明什么就授予什么」。"
+        ),
+    )
+    approval_token_ttl_seconds: int = Field(
+        default=900,
+        ge=60,
+        description=(
+            "审批回执（`approval_token`）的有效期（秒），默认 15 分钟，下限 60。"
+            "回执是**一次性**凭据：每次续跑都会在 Redis 里占掉它的 `jti`，所以这个值决定的是"
+            "「用户挂了审批卡多久之内回来还有效」，不是「多久之内可以重复执行」。"
+            "调大 = 用户离开更久也不用重批，但旧回执的可重放窗口同步变长（审批卡上可能是一个"
+            "几小时前的命令）；调小 = 更安全，代价是开会回来点「批准」会收到「请重新审批」。"
+            "校验侧另有 60 秒时钟偏移容忍（`approval_token.CLOCK_SKEW_SECONDS`），不占这个预算。"
         ),
     )
 
@@ -836,6 +851,25 @@ class Settings(BaseSettings):
             "多 worker 时需要用 SSE 或共享 pub/sub 才能正确唤醒。"
         ),
     )
+    sync_tombstone_retention_days: int = Field(
+        default=30,
+        ge=0,
+        description=(
+            "同步墓碑（`conversation.deleted=true` 的行）的保留天数，**0 表示永不回收**。"
+            "墓碑只是删除信号：超过保留期还没来同步的设备，服务端不再为它留着信号，而是让它的"
+            "游标失效（410）后整库重拉——否则墓碑表会无界增长，每次全量重拉都要翻完所有历史墓碑。"
+            "保留期要长于「一台设备可能连续离线的时间」，改动前先想清楚这一点。"
+        ),
+    )
+    sync_tombstone_sweep_interval_seconds: float = Field(
+        default=6 * 60 * 60,
+        ge=0,
+        description=(
+            "墓碑回收循环的间隔（秒），默认 6 小时；0 表示只在启动时回收一次、不常驻循环。"
+            "回收是一条 CTE（删行 + 推进 purged_before），成本与「已过期的墓碑数」成正比，"
+            "与总行数无关，所以间隔不必更密。"
+        ),
+    )
 
     @field_validator("database_url")
     @classmethod
@@ -1027,12 +1061,50 @@ class Settings(BaseSettings):
             return origins
         return [] if is_production_like(self.app_env) else default_origins
 
+    @classmethod
+    def settings_customise_sources(
+        cls,
+        settings_cls: type[BaseSettings],
+        init_settings: PydanticBaseSettingsSource,
+        env_settings: PydanticBaseSettingsSource,
+        dotenv_settings: PydanticBaseSettingsSource,
+        file_secret_settings: PydanticBaseSettingsSource,
+    ) -> tuple[PydanticBaseSettingsSource, ...]:
+        """钉死四个配置源的优先级：**挂载的 secret 文件压过进程环境与 `.env`**。
+
+        pydantic-settings 的默认顺序是 init → env → dotenv → secrets（越靠前越优先）。
+        把 secrets 放在最后意味着「`.env` 里残留一行旧 `AUTH_SECRET`」会盖掉
+        `/run/secrets/auth_secret`：运维把密钥挪进 secret 之后，进程**仍在用** `.env` 里
+        那个值——可能是已经泄露、正在轮换、甚至本该失效的那个。两者都「能用」，日志干净，
+        没有任何信号。而容器部署里 `.env` 恰好是最容易残留密钥的地方（它同时还要放
+        非密钥配置，没法整个删掉）。
+
+        顺序改成：
+
+            init（显式 kwargs：测试与脚本用）
+              > file_secret_settings（/run/secrets：来源单一，宿主侧可收窄到 0400）
+                > env_settings（进程环境：docker inspect / /proc/1/environ / 任意子进程可见）
+                  > dotenv_settings（.env 文件）
+
+        三条后果，都是想要的：
+
+        1. `/run/secrets` 里**存在**的文件说了算——密钥的真实来源只有一处，可审计；
+        2. 环境里留着同名变量也不会「赢」，只是残留（泄漏面仍在，靠
+           `docker-compose.secrets.yml` 把这些键置空来消除）；
+        3. 非密钥配置照旧可以从 `.env` 与环境变量来，quickstart 不受影响。
+
+        `init` 仍排第一：测试与脚本用 `Settings(auth_secret=...)` 显式传参，那是调用方
+        当场给出的值，不该被磁盘上的文件覆盖。
+        """
+        return (init_settings, file_secret_settings, env_settings, dotenv_settings)
+
     model_config = SettingsConfigDict(
         env_file=get_env_files(),
         env_file_encoding="utf-8",
         # 让 `/run/secrets` 这类挂载式密钥源可用（Docker/K8s secrets）：目录下与字段同名的文件
-        # 内容会被当作该字段的值（大小写不敏感），优先级高于 env_file。默认关闭，理由见
-        # `secrets_dir_from_env`。
+        # 内容会被当作该字段的值（大小写不敏感）。优先级**最高**（只在显式 init 参数之下），
+        # 由 `settings_customise_sources` 钉住——默认顺序里它排在 env/dotenv 之后，会被
+        # `.env` 的残留值盖掉。默认关闭，理由见 `secrets_dir_from_env`。
         secrets_dir=secrets_dir_from_env(),
         extra="ignore",
         # 校验失败时 pydantic 会把整个输入字典塞进异常/日志（含 AUTH_SECRET 与各 API Key），
