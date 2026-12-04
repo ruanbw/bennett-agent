@@ -12,7 +12,7 @@ description: 用 compose app profile 部署生产服务，覆盖配置、反向�
 `docker-compose.yml` 用 profile 表达开发与生产的差别，服务拓扑、卷、`depends_on`、健康检查只有一份真相：
 
 | 服务 | profile | 说明 |
-|---|---|---|
+| --- | --- | --- |
 | `postgres` | 默认 | 业务库（用户、会话、同步、沙箱租约与命令审计） |
 | `redis` | 默认 | 限流计数、搜索缓存、会话热缓存 |
 | `rustfs` | 默认 | S3 协议对象存储 |
@@ -23,7 +23,7 @@ description: 用 compose app profile 部署生产服务，覆盖配置、反向�
 端口与卷（`docker compose down` 不删命名卷，加 `-v` 才删）：
 
 | 服务 | 容器内端口 | 宿主映射 | 命名卷 |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | `postgres` | 5432 | `127.0.0.1:5432` | `bennett-postgres-data` |
 | `redis` | 6379 | `127.0.0.1:6379` | `bennett-redis-data` |
 | `rustfs` | 9000（S3 API）/ 9001（控制台） | `127.0.0.1:9000` / `127.0.0.1:9001` | `bennett-rustfs-data`、`bennett-rustfs-logs` |
@@ -38,7 +38,7 @@ cp .env.example .env
 必须改的项：
 
 | 变量 | 生产取值 | 原因 |
-|---|---|---|
+| --- | --- | --- |
 | `AUTH_SECRET` | 强随机串，>= 32 字符 | 占位值会让进程**拒绝启动**；它同时是 API Key 的加密密钥 |
 | `AUTH_COOKIE_SECURE` | `true` | 生产走 HTTPS；为 false 也会**拒绝启动** |
 | `S3_ACCESS_KEY` / `S3_SECRET_KEY` | 随机值，且与 compose 里 RustFS 的同名变量一致 | compose 的 RustFS 默认凭据是公开值，只在回环端口上暴露 |
@@ -130,7 +130,7 @@ location /api/chat {
 
 后端侧：
 
-```text
+```dotenv
 TRUSTED_PROXY_HEADERS=X-Forwarded-For
 TRUSTED_PROXY_IPS=127.0.0.1/32,10.0.0.0/8
 ```
@@ -150,7 +150,7 @@ proxy_set_header X-Real-IP $remote_addr;
 
 同域反代（前端与 `/api` 同一域名）时：
 
-```text
+```dotenv
 CORS_ALLOWED_ORIGINS=          # 留空即可
 CORS_ALLOW_CREDENTIALS=false
 AUTH_COOKIE_SAMESITE=lax       # 或留空自动
@@ -159,7 +159,7 @@ AUTH_COOKIE_SECURE=true
 
 跨站部署（前端在 `app.example.com`、后端在 `api.example.com`）时：
 
-```text
+```dotenv
 CORS_ALLOWED_ORIGINS=https://app.example.com
 CORS_ALLOW_CREDENTIALS=true
 AUTH_COOKIE_SAMESITE=none
@@ -188,13 +188,13 @@ ports:
 沙箱默认关闭。生产启用需要两个独立的部分：
 
 | 部分 | 谁负责 | 说明 |
-|---|---|---|
+| --- | --- | --- |
 | OpenSandbox server | 集群侧部署 | 生产用 Kubernetes 运行时 + Firecracker（独立内核）；本地用 Docker 运行时只是 cgroup 层面的自觉 |
 | 沙箱镜像 | 本仓库 `docker/sandbox.Dockerfile` | 构建后推到集群可拉取的镜像仓库，tag 要与 `SANDBOX_TEMPLATE_VERSION`（默认 `0.1`）对应 |
 
 后端侧配置：
 
-```text
+```dotenv
 SANDBOX_ENABLED=true
 SANDBOX_SERVER_URL=https://sandbox.internal.example.com
 SANDBOX_SERVER_API_KEY=<强随机>
@@ -246,7 +246,7 @@ docker compose logs -f app
 要备份的是两处：
 
 | 数据 | 位置 | 方式 |
-|---|---|---|
+| --- | --- | --- |
 | 业务数据 | Postgres 卷 `bennett-postgres-data` | `pg_dump` |
 | 沙箱产物（workspace 归档与 `manifest.txt`） | 对象存储卷 `bennett-rustfs-data` / 外部 S3 桶 | 存储侧快照或 `aws s3 sync` 类工具 |
 
@@ -273,7 +273,7 @@ Redis 不需要备份：它存的是限流计数、缓存与会话热缓存，�
 ## 健康检查
 
 | 端点 | 用途 | 语义 |
-|---|---|---|
+| --- | --- | --- |
 | `GET /health` | liveness | 不碰数据库与上游，失败即该重启；返回 `{"status":"ok","version":…}` |
 | `GET /health/ready` | readiness | 逐项探测 `database` / `redis` / `storage` / `provider_keys`，必需依赖失败返回 503 |
 | `GET /api/metrics` | Prometheus 指标 | 默认关闭（`METRICS_ENABLED=false`），关闭时返回 404 |

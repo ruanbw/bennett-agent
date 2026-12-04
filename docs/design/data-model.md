@@ -5,13 +5,24 @@ description: 十张表的职责、关键列、索引与状态机，以及 init.s
 
 # 数据模型
 
-数据层只有一个事实来源：`sql/init.sql`。整段脚本幂等，应用启动时在事务里执行一次；不维护增量迁移。改表就直接改脚本，然后重建开发库：
+数据层只有一个事实来源：`sql/init.sql`。整段脚本幂等，应用启动时在事务里执行一次。开发库改表就直接改脚本、然后重建：
 
 ```bash
 docker compose down -v && docker compose up -d postgres
 ```
 
 `CREATE TABLE IF NOT EXISTS` 对既有表不会补列，所以启动时还会逐列比对 SQLAlchemy 模型与真实库，缺列就拒绝启动并打印可复制的 `ALTER TABLE`（`app/db/schema.py:verify_schema_at_head`）。测试零基础设施、不连数据库（`tests/conftest.py`），抓不到这类漂移；这道守卫是给升级中的生产准备的。
+
+改完跑一次 `uv run pytest tests/test_schema_guard.py`：它比对 SQLAlchemy 模型的 metadata 与 `sql/init.sql`，是漂移真正的来源（CI 是空库，走不到「库已存在」那条分支）。
+
+## 生产库升级：Alembic 增量迁移
+
+生产库不能 `down -v` 重建，升级走 Alembic（`migrations/` + `alembic.ini`，`script_location` 指向前者）。它与 `init.sql` **共存而非替换**：表结构的事实来源仍是脚本，Alembic 只负责「已有库怎么从 A 挪到 B」。
+
+- 新库 / 开发库不变：启动时执行 `init.sql`，baseline（`migrations/versions/0001_baseline.py`）自动 stamp，不需要手动 `upgrade`。
+- 生产改表 = 改 `sql/init.sql` + `uv run alembic revision -m "..."` 手写一个增量脚本，两者一起提交，然后在生产跑 `uv run alembic upgrade head`。
+- 禁用 `--autogenerate` 直出：它会把「模型与库的差」全写进脚本，包括你不打算动的历史遗留。
+- baseline 幂等：业务表已经在就只建/更新 `alembic_version`，不在则报错引导先跑 `init.sql`——首建永远归启动守卫，Alembic 只管增量。`tests/test_migrations.py` 离线锁住了这四件事（单链、stamp 分支、downgrade 只删版本行、env.py 的两个绑定）。
 
 ## 表关系
 
@@ -31,7 +42,7 @@ app_setting      独立键值表（模型注册表初始化标记）
 ## 表一览
 
 | 表 | 一行是什么 | 关键约束 |
-|---|---|---|
+| --- | --- | --- |
 | `app_setting` | 极简键值配置 | `key` 主键 |
 | `model_provider` | 一个 OpenAI 兼容端点 + 凭据 | `slug` 唯一；`api_key` 加密落库 |
 | `provider_model` | 某提供商下的一个模型 | `(provider_id, model_id)` 唯一；删提供商级联删模型 |
@@ -77,7 +88,7 @@ app_setting      独立键值表（模型注册表初始化标记）
 `sandbox_lease` 是长生命周期资源，必须落库，不能只放在进程内存：
 
 | 列 | 作用 |
-|---|---|
+| --- | --- |
 | `session_id` | 最后使用这台机器的会话标识 `sess_<...>`；只用于归因，不参与寻址（身份来自服务端注入的作用域） |
 | `provider` / `provider_ref` | 换后端时旧租约该找谁回收；`provider_ref` 只在服务端流动，绝不进工具参数 |
 | `template` / `template_version` | 记录用户当时跑在哪个镜像版本，模板升级后旧机器行为不同，排查要能对上 |
@@ -106,7 +117,7 @@ CREATE UNIQUE INDEX ux_sandbox_lease_one_per_user
 ## 删除语义
 
 | 动作 | 数据库行为 |
-|---|---|
+| --- | --- |
 | 删用户 | `accesstoken` / `sync_counter` / `conversation` / `message` / `sandbox_lease` 级联删除；沙箱命令随租约级联 |
 | 删提供商 | `provider_model` 级联删除 |
 | 删会话 | 会话行写 `deleted=true` 墓碑，不物理删；该会话的 `message` 行直接删掉。服务端没有过的会话 id 推墓碑不落库（只回 accepted），否则谁都能预占 id |

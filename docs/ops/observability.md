@@ -22,10 +22,10 @@ description: 健康探针、Prometheus 指标名与标签、请求 ID 传递、�
 四项**并发**探测、共享一个 2 秒总预算：串行探测在最坏情况下（每项都卡满超时）要 8 秒，而探针自己的超时通常配在 3~5 秒，结果是「依赖真挂了」与「探针跑不完」在监控上无法区分。并发后最坏约 2 秒，总会返回明确结论。
 
 | 检查项 | 怎么判 | 失败时 |
-|---|---|---|
-| `database` | `SELECT 1`，超时 `READY_DB_TIMEOUT_SECONDS = 2.0` 秒 | `{"status": "unavailable", "reason": "timeout"｜"unavailable"}` |
-| `redis` | `redis_health_detail(timeout=2.0)`，不泄露连接串 | `{"status": "unavailable", "reason": "timeout"｜异常类名}` |
-| `storage` | 对象存储健康检查；未开沙箱时显式报 `disabled` | `{"status": "unavailable", "reason": "not_configured"｜"error"}` |
+| --- | --- | --- |
+| `database` | `SELECT 1`，超时 `READY_DB_TIMEOUT_SECONDS = 2.0` 秒 | `{"status": "unavailable", "reason": "timeout"\|"unavailable"}` |
+| `redis` | `redis_health_detail(timeout=2.0)`，不泄露连接串 | `{"status": "unavailable", "reason": "timeout"\|异常类名}` |
+| `storage` | 对象存储健康检查；未开沙箱时显式报 `disabled` | `{"status": "unavailable", "reason": "not_configured"\|"error"}` |
 | `provider_keys` | 逐条试解提供商 API Key | `{"status": "degraded", "reason": "undecryptable", "providers": [...]}`；自检抛异常时是 `{"status": "unknown", "reason": "error"}` |
 
 判定规则：
@@ -59,7 +59,7 @@ curl -s http://127.0.0.1:8000/api/metrics | head -20
 指标名常量集中在 `app/services/metrics.py`（唯一例外是 `redis_unavailable_total`，字面量写在 `app/services/redis_client.py` 的 `warn_throttled` 里）：
 
 | 指标名 | 类型 | 标签 | 含义 |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | `http_requests_total` | counter | `method`、`route`、`status` | HTTP 请求数。`route` 是路由模板不是实际路径；`status` 是分类（`2xx`/`4xx`/`5xx`/`none`），`none` 是响应前就断开。未捕获异常**记 `5xx`**（早先记成 `none`，结果是「服务在 500」在错误率上看不见）。`/health*`、`/api/metrics` 与 OPTIONS 预检不计 |
 | `http_request_duration_seconds` | histogram | `method`、`route` | 请求耗时。计时覆盖到响应发送完毕，`/api/chat` 是整条 SSE 流的时长 |
 | `chat_streams_total` | counter | `outcome` | 对话流终态数。正常收尾是 `done`/`error`/`stopped`/`timeout`/`approval_required`；没进流式循环就被拒的轮次另记 `model_unavailable`/`context_overflow`/`invalid_history`，否则错误率永远算不出来 |
@@ -141,7 +141,7 @@ tail -n 20 quality/runs/core-behavior/<run_id>/audit.jsonl
 评测/调优/安全扫描的产物固定落 `quality/runs/<suite>/<run_id>/`：
 
 | 文件 | 内容 |
-|---|---|
+| --- | --- |
 | `report.json` | 运行报告：指标、逐任务汇总、指纹、成本、耗时 |
 | `report.html` | 自包含单文件 HTML 报告，零外链，可直接分发 |
 | `verdicts.jsonl` | 逐样本轨迹与判分结果 |
@@ -158,7 +158,7 @@ tail -n 20 quality/runs/core-behavior/<run_id>/audit.jsonl
 ## 建议告警项
 
 | 告警 | 判据 | 严重级建议 |
-|---|---|---|
+| --- | --- | --- |
 | 实例不就绪 | `/health/ready` 返回 503 持续 1 分钟 | 严重 |
 | 对话错误率上升 | `chat_streams_total{outcome="error"}` 与 `{outcome="timeout"}` 占比上升 | 严重 |
 | 请求被服务端拒绝 | `http_requests_total{status="5xx"}` 上升（对话的上游失败不走 5xx，走 `chat_streams_total`） | 严重 |

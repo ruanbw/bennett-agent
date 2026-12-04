@@ -3,12 +3,14 @@ title: 账号、认证与 RBAC
 description: fastapi-users 的 HttpOnly Cookie 会话、三档 RBAC 边界、限流与封禁、超管播种脚本。
 ---
 
+# 账号、认证与 RBAC
+
 认证用 [fastapi-users](https://fastapi-users.info/) 的 Cookie 后端：会话状态存在 `accesstoken` 表（`sql/init.sql`）而不是 JWT，所以登出、改密、封禁、改角色都是立即生效——不需要等 token 自然过期。密码用 Argon2 哈希（`user.hashed_password`），会话 token 在库里只存 SHA-256 的 base64url 摘要（43 字符，正好填满 `token VARCHAR(43)`），库被读也无法直接回放。
 
 ## 路由
 
 | 方法与路径 | 作用 | 关键细节 |
-|---|---|---|
+| --- | --- | --- |
 | `POST /api/auth/register` | 注册 | **JSON 体**（邮箱 + 密码，至少 12 位、至多 128 位）；无论邮箱是否已存在都返回 202，避免变成邮箱枚举器；`REGISTRATION_ENABLED=false` 时 403；密码不合规 400 `REGISTER_INVALID_PASSWORD` |
 | `POST /api/auth/login` | 登录 | **必须表单编码**（`username` 填邮箱 + `password`），发 JSON 直接 422；成功 204 并下发会话 cookie |
 | `POST /api/auth/logout` | 登出 | 删除服务端会话行（不是「只让客户端忘掉」），幂等 |
@@ -22,7 +24,7 @@ description: fastapi-users 的 HttpOnly Cookie 会话、三档 RBAC 边界、限
 ## 会话与 Cookie
 
 | 配置 | 默认值 | 说明 |
-|---|---|---|
+| --- | --- | --- |
 | `AUTH_COOKIE_NAME` | `bennett_session` | 会话 cookie 名 |
 | `AUTH_COOKIE_SECURE` | `false` | 本地 http 调试必须保持 false，否则浏览器不回传 cookie（表现为「登录成功但下一个请求又未登录」）；生产必须 true |
 | `AUTH_COOKIE_SAMESITE` | 自动 | CORS 带凭据时取 `none`，否则 `lax`；跨站部署写死 `lax` 会让 cookie 根本不被回传 |
@@ -37,7 +39,7 @@ description: fastapi-users 的 HttpOnly Cookie 会话、三档 RBAC 边界、限
 `app/roles.py` 是 RBAC 的唯一事实来源，`Role` 是 IntEnum，值的顺序就是权限顺序。
 
 | 角色 | `role` 值 | 能力 | 边界 |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | 普通用户 | `user` | 只能对话 | 不能进管理后台 |
 | 管理员 | `admin` | 管提供商与模型、封禁/解封普通用户、搜索用户列表 | **不能改任何人的角色**；不能封禁或解封同级与更高级账号 |
 | 超级管理员 | `superadmin` | 管理员的全部能力，加上改别人的角色 | 不能改自己的角色；不能降级最后一个 superadmin |
@@ -55,7 +57,7 @@ description: fastapi-users 的 HttpOnly Cookie 会话、三档 RBAC 边界、限
 ## 限流
 
 | 端点 | 维度 | 配置项 | 默认 |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | 注册、登录 | 来源 IP | `AUTH_RATE_LIMIT_PER_MINUTE` | 10 |
 | 对话（`/api/chat`、`/api/chat/title` 共用一个桶） | 账号 | `CHAT_RATE_LIMIT_PER_MINUTE` | 30 |
 | 跨设备同步（push + pull 共用一个桶） | 账号 | `SYNC_RATE_LIMIT_PER_MINUTE` | 120 |
@@ -97,7 +99,7 @@ uv run python scripts/seed_admin.py --email admin@example.com --force-reset
 邮箱取自 `--email`，缺省时读 `SEED_ADMIN_EMAIL`。密码来源优先级：命令行 `--password` > 环境变量 `SEED_ADMIN_PASSWORD` > 交互输入（非 TTY 环境下没有可用密码就直接失败，不会卡在提示上）。
 
 | 场景 | 默认行为 | 加了什么参数 |
-|---|---|---|
+| --- | --- | --- |
 | 账号不存在 | 创建为 superadmin | — |
 | 已是 superadmin | 不做任何修改 | `--force-reset` 重置密码 |
 | 已存在但角色较低 | **报错退出（exit code 2），不升权** | `--promote` 提升为 superadmin |

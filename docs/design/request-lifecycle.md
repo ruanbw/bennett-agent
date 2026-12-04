@@ -97,7 +97,7 @@ description: 从 POST /api/chat 到 SSE 结束的一轮完整时序，含失败�
 下面三步（[6]–[8]）的任何失败都不会变成 HTTP 状态码：
 
 | 失败点 | 事件 | retryable | code |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | 目标为 `None` 且库已接管 | `error` | false | `model_unavailable` |
 | 预算解析自身抛异常（如读库失败） | `error` | true | `internal_error` |
 | 历史序列非法 | `error` | false | 无 |
@@ -184,11 +184,13 @@ with (
 事件结束，事件里带每条调用的 `tool_call_id`、入参、工具说明、风险等级与所需权限
 （`app/services/approval_flow.py` 从 `app/runtime/catalog.py` 取说明与权限）。
 
-用户决定后，客户端带同一个 `tool_call_id` 与更新后的 `permissions` 续跑。续跑时：
+用户决定后，客户端带同一个 `tool_call_id`、事件里签发的 `approval_token` 与更新后的
+`permissions` 续跑。续跑时：
 
 - `build_resume_results_for` 按历史里「有调用但没有结果」的 id 逐条取决定，
   **缺失即拒绝**（`ToolDenied`）。
-- 服务端不看客户端声明，只看历史形状（`all_deferred_ids`）。
+- 服务端不看客户端声明，只看历史形状（`all_deferred_ids`）；同时校验 `approval_token`
+  ——它把「这一组 id」绑定到「这个用户」，伪造的历史算不出签名（`verify_approvals`）。
 - 「本次会话允许」先把权限写回会话（`frontend/src/lib/permissions.ts`），
   续跑请求里的 `permissions` 就是这一轮的完整授权快照。
 - 续跑时 `current_prompt` 是 `None` 而不是空串：空串会产出一条 content 为空的 user 消息，
@@ -207,7 +209,7 @@ with (
 #### 失败与重试路径
 
 | 失败点 | 处理 | 是否重试 |
-|---|---|---|
+| --- | --- | --- |
 | 上游 5xx / 超时 / 连接错误，**且还没向客户端产出任何事件** | 退避 0.5s 后整轮重试一次（`MAX_STREAM_ATTEMPTS = 2`） | 是 |
 | 上游 5xx 等，但已经产出过事件 | 直接 `error` 事件 | 否 |
 | 4xx / 429 | 不自动重试（再打一次只会加深限流） | 否 |
@@ -240,7 +242,7 @@ with (
 ## 三处时间预算
 
 | 预算 | 值 | 位置 | 语义 |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | 总时长 | 600s | `chat_service.TOTAL_STREAM_BUDGET_SECONDS` | 一轮对话的总体上界，含 SDK 与网关的重试 |
 | 上游空闲 | 120s | `settings.MODEL_UPSTREAM_TIMEOUT` | 多久没收到数据就放弃（不是总时长，长流式不会因此被切断） |
 | 单次 ASGI send | 30s | `chat.py.SSE_SEND_TIMEOUT_SECONDS` | 半开连接下 `await send` 会无限阻塞，一直占着上游额度 |

@@ -22,11 +22,9 @@ description: 32 个 HTTP 端点的路径、鉴权、限流与请求响应模型�
 
 ### 认证
 
-会话是服务端状态，不是 JWT：登录成功后由服务端写一个 HttpOnly cookie（`AUTH_COOKIE_NAME`，默认 `bennett_session`），
-值是 `access_token` 表里某一行的凭据，登出、改密、封禁、改角色都能立刻让它失效。
+会话是服务端状态，不是 JWT：登录成功后由服务端写一个 HttpOnly cookie（`AUTH_COOKIE_NAME`，默认 `bennett_session`），值是 `access_token` 表里某一行的凭据，登出、改密、封禁、改角色都能立刻让它失效。
 
-401 表示没有有效登录态（cookie 缺失、过期或用户已停用），403 表示登录了但权限不够。前端靠这个区分
-「重新登录」与「找管理员」。用 curl 调试时要 `-c` 存 cookie、`-b` 回传：
+401 表示没有有效登录态（cookie 缺失、过期或用户已停用），403 表示登录了但权限不够。前端靠这个区分「重新登录」与「找管理员」。用 curl 调试时要 `-c` 存 cookie、`-b` 回传：
 
 ```bash
 curl -c cookie.txt ...   # 登录，把 Set-Cookie 存下来
@@ -36,7 +34,7 @@ curl -b cookie.txt ...   # 后续请求带上它
 ### 错误响应
 
 | 状态码 | 来源 | body |
-|---|---|---|
+| --- | --- | --- |
 | 400 / 403 / 404 / 409 / 410 / 429 / 502 / 503 | `HTTPException` | `{"detail": "..."}`，部分带机器可读的 `code=...` 后缀 |
 | 413 | `MaxBodySizeMiddleware` | `{"detail": "请求体过大，已拒绝"}` |
 | 403（跨站） | `OriginGuardMiddleware` | `{"detail": "跨站请求被拒绝"}` |
@@ -51,7 +49,7 @@ SSE 对话是例外：HTTP 已经返回 200，失败在流里以 `{"type":"error
 ### 限流
 
 | 桶 | 键 | 默认配额 | 端点 |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | 认证 | 来源 IP + 路径末段（login 与 register 各自分桶） | 10 / 分钟 | `POST /api/auth/login`、`POST /api/auth/register` |
 | 对话 | `user:<id>` | 30 / 分钟 | `POST /api/chat`、`POST /api/chat/title` |
 | 改密 | `user:<id>` | 5 / 分钟 | `POST /api/auth/change-password` |
@@ -78,7 +76,7 @@ X-RateLimit-Reset: 12
 ## auth（`app/api/auth.py`，prefix `/api/auth`）
 
 | 方法 | 路径 | 鉴权 | 限流 | 请求 → 响应 | 说明 |
-|---|---|---|---|---|---|
+| --- | --- | --- | --- | --- | --- |
 | POST | `/api/auth/login` | 无 | IP 桶 | 表单 → 204 | 必须发 `application/x-www-form-urlencoded`，字段 `username`（填邮箱）与 `password`；发 JSON 直接 422，凭据错误 400 |
 | POST | `/api/auth/logout` | Cookie | 无 | — → 204 | 删掉 `access_token` 表里那一行，该会话立刻失效；不带 cookie 时 401 |
 | POST | `/api/auth/register` | 无 | IP 桶 | `UserCreate` → 202 空 body | 邮箱已存在也返回 202（不做邮箱枚举）；密码不达标 400；`REGISTRATION_ENABLED=false` 时 403 |
@@ -90,7 +88,7 @@ X-RateLimit-Reset: 12
 ### `UserCreate`
 
 | 字段 | 类型 | 必填 | 含义 |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | `email` | EmailStr | 是 | 登录名，同时是账号唯一键 |
 | `password` | str | 是 | 12–128 个字符（`MIN_PASSWORD_LENGTH` / `MAX_PASSWORD_LENGTH`） |
 | `is_active` | bool \| null | 否 | 默认 `true`。落库前被 `safe=True` 的 `create_update_dict()` 剔除，传了也不生效 |
@@ -100,7 +98,7 @@ X-RateLimit-Reset: 12
 ### `UserRead`
 
 | 字段 | 类型 | 含义 |
-|---|---|---|
+| --- | --- | --- |
 | `id` | UUID | 用户主键 |
 | `email` | str | 邮箱 |
 | `is_active` | bool | `false` 即已封禁 |
@@ -111,26 +109,25 @@ X-RateLimit-Reset: 12
 ### `PasswordChangeRequest`
 
 | 字段 | 类型 | 必填 | 含义 |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | `current_password` | str（1..128） | 是 | 当前密码；错则 400 `CHANGE_PASSWORD_BAD_CREDENTIALS` |
 | `new_password` | str（1..128） | 是 | 与当前密码相同则 400 `CHANGE_PASSWORD_SAME`；长度与强度走与注册同一条校验 |
 
 ## chat（`app/api/chat.py`，prefix `/api`）
 
 | 方法 | 路径 | 鉴权 | 限流 | 请求 → 响应 | 说明 |
-|---|---|---|---|---|---|
+| --- | --- | --- | --- | --- | --- |
 | GET | `/api/models` | Cookie | 无 | — → `ModelListResponse` | 库已接管时只列启用中的模型（读库、不走缓存），否则回落到网关的模型列表 |
 | POST | `/api/chat/title` | Cookie | 账号桶 | `TitleGenerateRequest` → `TitleGenerateResponse` | 由首条提示词生成极简会话标题 |
 | POST | `/api/chat` | Cookie | 账号桶 | `ChatRequest` → SSE 流 | `text/event-stream`；模型不在白名单 400，一个模型都没启用 503 |
 
-`POST /api/chat` 的响应头固定带 `Content-Type: text/event-stream`、`Cache-Control: no-store`、
-`X-Accel-Buffering: no`，并显式去掉 `Connection: keep-alive`（HTTP/2 禁止该标头，网关会重置流）。
+`POST /api/chat` 的响应头固定带 `Content-Type: text/event-stream`、`Cache-Control: no-store`、`X-Accel-Buffering: no`，并显式去掉 `Connection: keep-alive`（HTTP/2 禁止该标头，网关会重置流）。
 每帧是一个 JSON 对象，`type` 作判别键，事件清单见 [API 与 SSE 契约](../design/api.md)。
 
 ### `ChatRequest`
 
 | 字段 | 类型 | 必填 | 含义 |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | `model` | str \| null（≤300） | 否 | 路由键 `{provider.slug}/{model_id}`；不传取后台默认，传了必须在可用模型白名单里 |
 | `reasoning_effort` | str \| null（≤32，`[A-Za-z0-9._-]`） | 否 | 思考等级；必须在该模型声明的等级内，`none` 始终放行 |
 | `messages` | `ChatMessage[]`（1..100） | 是 | 历史与当前对话，首条必须 user、严格交替、末条 user（续跑审批时可为带 `tool_calls` 的 assistant） |
@@ -144,7 +141,7 @@ X-RateLimit-Reset: 12
 ### `ChatMessage`
 
 | 字段 | 类型 | 必填 | 含义 |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | `role` | `"user"` \| `"assistant"` | 是 | 不收 `system`：那等于让调用方注入系统提示词 |
 | `content` | str（≤32000） | 是 | 正文；user 消息不能是空白，assistant 可为空串（只有思考过程的那一轮） |
 | `thinking` | str \| null（≤64000） | 否 | 思考过程原文 |
@@ -155,7 +152,7 @@ X-RateLimit-Reset: 12
 ### `ReplayedToolCall`
 
 | 字段 | 类型 | 必填 | 含义 |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | `tool_call_id` | str（1..200） | 是 | 上游生成的调用 id |
 | `tool_name` | str（1..128） | 是 | 工具名 |
 | `args` | str（≤64000，默认 `"{}"`） | 否 | 调用入参，JSON 文本；保持字符串，解析失败时原样拒绝 |
@@ -165,21 +162,21 @@ X-RateLimit-Reset: 12
 ### `ContextAnchor`
 
 | 字段 | 类型 | 必填 | 含义 |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | `message_index` | int（≥0） | 是 | 锚点在 `messages` 里的下标，必须指向 assistant 消息 |
 | `context_tokens` | int（>0） | 是 | 那一轮上游回报的 prompt token 数 |
 
 ### `ModelListResponse`
 
 | 字段 | 类型 | 含义 |
-|---|---|---|
+| --- | --- | --- |
 | `models` | `ModelItem[]` | 启用中的模型 |
 | `default_model` | str | 默认模型的路由键：后台显式设过就用它，否则取第一条启用模型；一个都没启用时是空串 |
 
 `ModelItem` 的字段：
 
 | 字段 | 类型 | 含义 |
-|---|---|---|
+| --- | --- | --- |
 | `id` | str | 路由键 `{slug}/{model_id}`，对话时填进 `ChatRequest.model` |
 | `name` | str | 展示名 |
 | `provider` | str | 提供商显示名 |
@@ -194,7 +191,7 @@ X-RateLimit-Reset: 12
 ### `TitleGenerateRequest` / `TitleGenerateResponse`
 
 | 字段 | 类型 | 必填 | 含义 |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | `model` | str \| null（≤300） | 否 | 用哪个模型生成；不传取默认 |
 | `prompt` | str（1..8000） | 是 | 首条用户提示词；纯空白会 422 |
 
@@ -203,7 +200,7 @@ X-RateLimit-Reset: 12
 ## capabilities（`app/api/capabilities.py`，prefix `/api`）
 
 | 方法 | 路径 | 鉴权 | 限流 | 请求 → 响应 | 说明 |
-|---|---|---|---|---|---|
+| --- | --- | --- | --- | --- | --- |
 | GET | `/api/capabilities` | Cookie | 无 | — → `CapabilitiesResponse` | 读 `build_tools()` 的实际装配结果与已缓存的 MCP 发现结果，端点本身不联网 |
 
 要求登录：能力清单暴露服务端装了哪些工具，属于部署信息。
@@ -211,7 +208,7 @@ X-RateLimit-Reset: 12
 ### `CapabilitiesResponse`
 
 | 字段 | 类型 | 含义 |
-|---|---|---|
+| --- | --- | --- |
 | `web_search` | bool | 联网搜索工具（`tavily_search`）是否已装配 |
 | `sandbox` | bool | 四个 `sandbox_*` 工具是否已装配 |
 | `tools` | str[] | 本轮装配给 Agent 的工具名，按注册顺序 |
@@ -226,25 +223,24 @@ X-RateLimit-Reset: 12
 ## sandbox（`app/api/sandbox.py`，prefix `/api/sandbox`）
 
 | 方法 | 路径 | 鉴权 | 限流 | 请求 → 响应 | 说明 |
-|---|---|---|---|---|---|
+| --- | --- | --- | --- | --- | --- |
 | POST | `/api/sandbox/heartbeat` | Cookie | 无 | `SandboxHeartbeatRequest` → 204 | 会话页面可见时每 30 秒一次；恒 204，机器存在性无法探测 |
 | GET | `/api/sandbox/status` | Cookie | 无 | query → `SandboxStatusResponse` | 该用户最近一条租约（含已销毁的）；从来没有过环境 404 |
 | GET | `/api/sandbox/artifacts` | Cookie | 无 | query → `SandboxArtifactsResponse` | 把 `artifact_uri` 翻成预签名直链；恒 200（沙箱关闭时 404） |
 
-没有直接 exec 的端点：执行只经由 Agent 的工具调用。两个 GET 都要求 `?session_id=sess_...`（≤64 字符，
-模式与心跳一致），但它只校验形状、不参与查询：机器按用户分，谎报别人的 id 也只能查到自己的租约。
+没有直接 exec 的端点：执行只经由 Agent 的工具调用。两个 GET 都要求 `?session_id=sess_...`（≤64 字符，模式与心跳一致），但它只校验形状、不参与查询：机器按用户分，谎报别人的 id 也只能查到自己的租约。
 `SANDBOX_ENABLED=false` 时状态与产物端点返回 404 `未启用执行环境`。
 
 ### `SandboxHeartbeatRequest`
 
 | 字段 | 类型 | 必填 | 含义 |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | `session_id` | str（`sess_...`，≤64） | 是 | 当前打开的会话标识 |
 
 ### `SandboxStatusResponse`
 
 | 字段 | 类型 | 含义 |
-|---|---|---|
+| --- | --- | --- |
 | `state` | str | `provisioning` / `ready` / `paused` / `destroying` / `destroyed` / `failed` / `destroy_failed` |
 | `expires_at` | datetime \| null | 硬 TTL 到点时间 |
 | `artifact_uri` | str \| null | 回收后产物在对象存储里的键；没有产物或还没导出时为 `null` |
@@ -252,27 +248,26 @@ X-RateLimit-Reset: 12
 ### `SandboxArtifactsResponse`
 
 | 字段 | 类型 | 含义 |
-|---|---|---|
+| --- | --- | --- |
 | `session_id` | str | 请求里带的会话标识，仅回显 |
 | `lease_id` | str \| null | 最近一条租约的 id；从未创建过为 `null` |
 | `state` | str \| null | 租约状态；从未创建过为 `null` |
 | `artifacts` | `SandboxArtifact[]` | 已导出的产物；没有产物时为空数组 |
 
-`SandboxArtifact` 四个字段：`name`（文件名，目前是 `workspace.tar.gz` 与 `manifest.txt`）、
-`size_bytes`（对象大小）、`download_url`（预签名直链，有时效，别缓存别转发）、`expires_at`（链接失效时间）。
+`SandboxArtifact` 四个字段：`name`（文件名，目前是 `workspace.tar.gz` 与 `manifest.txt`）、`size_bytes`（对象大小）、`download_url`（预签名直链，有时效，别缓存别转发）、`expires_at`（链接失效时间）。
 对象存储未配置时降级成空数组，而不是 503。
 
 ## sync（`app/api/sync.py`，prefix `/api/sync`）
 
 | 方法 | 路径 | 鉴权 | 限流 | 请求 → 响应 | 说明 |
-|---|---|---|---|---|---|
+| --- | --- | --- | --- | --- | --- |
 | POST | `/api/sync/push` | Cookie | 同步桶 | `PushRequest` → `PushResult` | 逐行接受或拒绝，整批不因某行坏掉而失败；超行数上限 400 `too_many_rows` |
 | GET | `/api/sync/pull` | Cookie | 同步桶 | query → `PullResult` | 不透明游标增量拉取；无变化时长轮询 |
 
 ### `PushRequest`
 
 | 字段 | 类型 | 必填 | 含义 |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | `conversations` | `ConversationIn[]` | 否 | 会话行，默认空数组 |
 | `messages` | `MessageIn[]` | 否 | 消息行，默认空数组 |
 
@@ -281,7 +276,7 @@ X-RateLimit-Reset: 12
 `ConversationIn` 的字段：
 
 | 字段 | 类型 | 必填 | 含义 |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | `id` | str（`[A-Za-z0-9_-]{1,64}`） | 是 | 客户端生成的会话 id |
 | `title` | str（≤2000，默认 `""`） | 否 | 标题 |
 | `model` | str \| null（≤255） | 否 | 该会话使用的模型路由键 |
@@ -295,7 +290,7 @@ X-RateLimit-Reset: 12
 `MessageIn` 的字段：
 
 | 字段 | 类型 | 必填 | 含义 |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | `id` | str（`[A-Za-z0-9_-]{1,64}`） | 是 | 客户端生成的消息 id |
 | `conversation_id` | str（同上） | 是 | 所属会话 id |
 | `role` | `"user"` \| `"assistant"` | 是 | 消息角色 |
@@ -306,7 +301,7 @@ X-RateLimit-Reset: 12
 ### `PushResult`
 
 | 字段 | 类型 | 含义 |
-|---|---|---|
+| --- | --- | --- |
 | `version` | int | 本次 push 之后该用户的同步版本；纯重放不变 |
 | `accepted` | `PushAccepted` | 接受的行数，含 `conversations` 与 `messages` 两个计数 |
 | `rejected` | `RejectedRow[]` | 逐行拒绝的原因 |
@@ -314,7 +309,7 @@ X-RateLimit-Reset: 12
 `RejectedRow` 三个字段：`kind`（`conversation` / `message`）、`id`、`reason`。`reason` 取值：
 
 | 值 | 含义 |
-|---|---|
+| --- | --- |
 | `not_owned` | 该 id 属于另一个用户 |
 | `stale` | 服务端已有更新的 `client_rev`，直接丢弃 |
 | `too_large` | payload 序列化后超过 `SYNC_PAYLOAD_MAX_BYTES`（默认 256 KiB） |
@@ -325,7 +320,7 @@ X-RateLimit-Reset: 12
 ### `PullResult`
 
 | 字段 | 类型 | 含义 |
-|---|---|---|
+| --- | --- | --- |
 | `cursor` | str | 下次请求原样回传 |
 | `has_more` | bool（默认 `false`） | 还有下一页；此时同一行可能重复返回 |
 | `conversations` | `ConversationOut[]` | 会话行 |
@@ -334,14 +329,14 @@ X-RateLimit-Reset: 12
 `ConversationOut` 比入参多一个服务端字段：
 
 | 字段 | 类型 | 含义 |
-|---|---|---|
+| --- | --- | --- |
 | `id` / `title` / `model` / `reasoning_effort` / `is_pinned` / `deleted` / `client_rev` / `created_at` / `updated_at` | 同 `ConversationIn` | 原样回显 |
 | `version` | int | 服务端同步版本号，游标比较的对象 |
 
 `MessageOut` 同理，另有两个服务端字段：
 
 | 字段 | 类型 | 含义 |
-|---|---|---|
+| --- | --- | --- |
 | `id` / `conversation_id` / `role` / `payload` / `client_rev` / `created_at` | 同 `MessageIn` | 原样回显 |
 | `seq` | int | 服务端赋的会话内顺序；客户端有它就按它排 |
 | `version` | int | 服务端同步版本号 |
@@ -349,7 +344,7 @@ X-RateLimit-Reset: 12
 ### `GET /api/sync/pull` 的查询参数
 
 | 参数 | 类型 | 默认 | 含义 |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | `cursor` | str \| null | 无 | 上次响应里的 `cursor`；首次同步不传 |
 | `limit` | int \| null（≥1） | 无 | 每个数据流最多返回多少行，服务端还会按 `SYNC_PULL_MAX_ROWS` 截断 |
 | `timeout` | float \| null（0..120） | 无 | 长轮询挂起上限（秒）；`0` 表示立即返回，不传用 `SYNC_LONG_POLL_SECONDS` |
@@ -363,7 +358,7 @@ X-RateLimit-Reset: 12
 ### 提供商
 
 | 方法 | 路径 | 鉴权 | 请求 → 响应 | 说明 |
-|---|---|---|---|---|
+| --- | --- | --- | --- | --- |
 | GET | `/api/admin/providers` | admin | — → `ProviderRead[]` | API Key 只回掩码 |
 | GET | `/api/admin/provider-presets` | admin | — → `ProviderPresetRead[]` | 内置厂商预设目录，纯静态，不查库 |
 | POST | `/api/admin/providers` | admin | `ProviderCreate` → 201 `ProviderRead` | 地址不合法或拉不到模型列表都返回 400 |
@@ -375,7 +370,7 @@ X-RateLimit-Reset: 12
 ### 模型
 
 | 方法 | 路径 | 鉴权 | 请求 → 响应 | 说明 |
-|---|---|---|---|---|
+| --- | --- | --- | --- | --- |
 | GET | `/api/admin/providers/{provider_id}/models` | admin | — → `ModelRead[]` | 某提供商下的全部模型（含停用的） |
 | POST | `/api/admin/providers/{provider_id}/models` | admin | `ModelCreate` → 201 `ModelRead` | 同提供商下重复 409；停用的模型设为默认 400；字段越界是 422 |
 | PATCH | `/api/admin/models/{model_uuid}` | admin | `ModelUpdate` → `ModelRead` | 只传要改的字段；所属提供商不存在 409 |
@@ -384,7 +379,7 @@ X-RateLimit-Reset: 12
 ### 用户
 
 | 方法 | 路径 | 鉴权 | 请求 → 响应 | 说明 |
-|---|---|---|---|---|
+| --- | --- | --- | --- | --- |
 | GET | `/api/admin/users` | admin | query → `UserPage` | 搜索 / 筛选 / 分页，见下方参数表 |
 | POST | `/api/admin/users/{user_id}/ban` | admin | — → `UserAdminRead` | 封自己、同级或超管都 400；连带删会话行并回收该用户沙箱机器 |
 | POST | `/api/admin/users/{user_id}/unban` | admin | — → `UserAdminRead` | 等级校验与封禁完全对称 |
@@ -395,7 +390,7 @@ X-RateLimit-Reset: 12
 `GET /api/admin/users` 的查询参数：
 
 | 参数 | 类型 | 默认 | 含义 |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | `query` | str \| null（≤200） | 无 | 按邮箱模糊搜索，`%` 与 `_` 按字面匹配 |
 | `status` | `all` \| `active` \| `banned` | `all` | 按账号状态筛选 |
 | `limit` | int（1..200） | 50 | 每页条数 |
@@ -404,7 +399,7 @@ X-RateLimit-Reset: 12
 ### `ProviderCreate`
 
 | 字段 | 类型 | 必填 | 含义 |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | `name` | str（1..80） | 是 | 提供商显示名，不能为空白 |
 | `base_url` | str \| null（≤500） | 否 | 必须以 `http://` 或 `https://` 开头；选了 `preset_key` 时可省 |
 | `preset_key` | str \| null（≤40） | 否 | 内置预设的 key，用来填默认地址与认证方式 |
@@ -416,7 +411,7 @@ X-RateLimit-Reset: 12
 ### `ProviderUpdate`
 
 | 字段 | 类型 | 含义 |
-|---|---|---|
+| --- | --- | --- |
 | `name` | str \| null（1..80） | 不传或显式 `null` 都表示不修改 |
 | `base_url` | str \| null（1..500） | 同上；改地址时 `api_key` 必须一起给 |
 | `api_key` | str \| null（≤1000） | 不传 = 不修改，空串 = 清空，非空 = 更新 |
@@ -425,7 +420,7 @@ X-RateLimit-Reset: 12
 ### `ProviderRead`
 
 | 字段 | 类型 | 含义 |
-|---|---|---|
+| --- | --- | --- |
 | `id` | UUID | 提供商主键 |
 | `name` | str | 显示名 |
 | `slug` | str | 路由键前缀，模型的 `key` 由它拼出 |
@@ -440,7 +435,7 @@ X-RateLimit-Reset: 12
 ### `ProviderPresetRead`
 
 | 字段 | 类型 | 含义 |
-|---|---|---|
+| --- | --- | --- |
 | `key` | str | 预设标识，新增提供商时填进 `preset_key` |
 | `name` | str | 厂商名 |
 | `base_url` | str | 该厂商的接口地址 |
@@ -453,7 +448,7 @@ X-RateLimit-Reset: 12
 ### `ModelCreate`
 
 | 字段 | 类型 | 必填 | 含义 |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | `model_id` | str（1..200） | 是 | 上游模型 ID，不能为空白 |
 | `display_name` | str \| null（≤200） | 否 | 展示名；空串由服务层回退成 `model_id` |
 | `description` | str \| null（≤1000） | 否 | 说明 |
@@ -471,7 +466,7 @@ X-RateLimit-Reset: 12
 ### `ModelRead`
 
 | 字段 | 类型 | 含义 |
-|---|---|---|
+| --- | --- | --- |
 | `id` | UUID | 模型行主键 |
 | `provider_id` | UUID | 所属提供商 |
 | `key` | str | 对外路由键 `{slug}/{model_id}`，对话时填进 `ChatRequest.model` |
@@ -489,7 +484,7 @@ X-RateLimit-Reset: 12
 ### `ProviderTestResult` / `ProviderSyncResult`
 
 | 模型 | 字段 | 含义 |
-|---|---|---|
+| --- | --- | --- |
 | `ProviderTestResult` | `ok`（bool） | 能否拉到模型列表 |
 | `ProviderTestResult` | `model_count`（int） | 拉到的模型数，失败时为 0 |
 | `ProviderTestResult` | `error`（str \| null） | 失败原因 |
@@ -506,20 +501,18 @@ X-RateLimit-Reset: 12
 ### `RoleUpdate`
 
 | 字段 | 类型 | 必填 | 含义 |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | `role` | `"user"` \| `"admin"` | 是 | 目标角色。`superadmin` 不在允许值里：最高一档只能经 `scripts/seed_admin.py` 授予 |
 
 ## ops（`app/api/ops.py`，无前缀）
 
 | 方法 | 路径 | 鉴权 | 请求 → 响应 | 说明 |
-|---|---|---|---|---|
+| --- | --- | --- | --- | --- |
 | GET | `/health` | 无 | — → `{"status": "ok", "version": "..."}` | 存活探针，不碰数据库与上游 |
 | GET | `/health/ready` | 无 | — → 逐项状态 | 就绪探针；必需依赖失败 503，其余降级为 `degraded`（仍 200） |
 | GET | `/api/metrics` | 无（默认关闭） | — → Prometheus 文本 | `METRICS_ENABLED=false` 时返回 404 |
 
-三个端点都是 `include_in_schema=False`，不出现在 OpenAPI 里。`/health/ready` 逐项探测
-`database` / `redis` / `storage` / `provider_keys`，只有 `READINESS_REQUIRED_DEPENDENCIES`（默认 `database`）
-里的依赖失败才返回 503。`/api/metrics` 用 404 而不是 403 表示关闭：少一个免登录端点就少一分侦察面。
+三个端点都是 `include_in_schema=False`，不出现在 OpenAPI 里。`/health/ready` 逐项探测`database` / `redis` / `storage` / `provider_keys`，只有 `READINESS_REQUIRED_DEPENDENCIES`（默认 `database`）里的依赖失败才返回 503。`/api/metrics` 用 404 而不是 403 表示关闭：少一个免登录端点就少一分侦察面。
 
 ## 最小 curl 走查
 
@@ -533,8 +526,7 @@ curl -i -c cookie.txt -X POST http://127.0.0.1:8000/api/auth/login \
   -d 'password=<你的密码>'
 ```
 
-期望 `204 No Content` 与一行 `Set-Cookie: bennett_session=...; HttpOnly; ...`。凭据错误是 400，
-不是 401；发 `-H 'Content-Type: application/json'` 会 422。
+期望 `204 No Content` 与一行 `Set-Cookie: bennett_session=...; HttpOnly; ...`。凭据错误是 400，不是 401；发 `-H 'Content-Type: application/json'` 会 422。
 
 ### 2. 确认登录态
 
@@ -572,8 +564,7 @@ curl -s -b cookie.txt -X POST http://127.0.0.1:8000/api/sync/push \
   -d '{"conversations":[{"id":"sess_demo","title":"第一轮","created_at":1767225600000,"updated_at":1767225600000}]}'
 ```
 
-返回形如 `{"version":1,"accepted":{"conversations":1,"messages":0},"rejected":[]}`。`id` 必须匹配
-`[A-Za-z0-9_-]{1,64}`；`created_at` 与 `updated_at` 是必填的毫秒时间戳。
+返回形如 `{"version":1,"accepted":{"conversations":1,"messages":0},"rejected":[]}`。`id` 必须匹配`[A-Za-z0-9_-]{1,64}`；`created_at` 与 `updated_at` 是必填的毫秒时间戳。
 
 ### 5. 按游标拉回增量
 

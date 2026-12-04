@@ -10,14 +10,14 @@ description: 说明两个 React 应用的分工、开发期代理、构建产物
 ## 两个应用的分工
 
 | 应用 | 目录 | dev 端口 | 面向 |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | 用户端 | `frontend/` | 5173 | 聊天、会话列表、模型选择、沙箱状态、账号设置、跨设备同步 |
 | 管理后台 | `admin-frontend/` | 5174 | 概览（统计与待处理项）、提供商与模型、用户与角色 |
 
 两者的技术差异：
 
 | 维度 | `frontend/` | `admin-frontend/` |
-|---|---|---|
+| --- | --- | --- |
 | 路由 | 单页应用，内部状态切换 | `react-router`（`BrowserRouter`），路径为 `/login`、`/overview`、`/providers`、`/users` |
 | 服务端状态 | 自研 store + hooks | TanStack Query（`QueryClientProvider`），queries 只读、写入走 mutations |
 | 本地存储 | Dexie / IndexedDB | 不存业务数据 |
@@ -55,14 +55,14 @@ server: {
 
 前端 API 基址由 Vite 在构建时内联 `import.meta.env.VITE_API_BASE_URL`（`frontend/src/lib/constants.ts`、`admin-frontend/src/lib/api.ts`）。用户端仓库里带一份值为空的 `frontend/.env`；管理后台只提交 `.env.example`，本地覆盖要自己新建 `admin-frontend/.env.local`（Vite 会加载，`.gitignore` 忽略）。
 
-```text
+```dotenv
 # 值留空即可；要覆盖时写进 frontend/.env.local 或 admin-frontend/.env.local
 VITE_API_BASE_URL=
 ```
 
 留空 = 走相对路径 `/api`，配合 dev proxy（开发）或同域反代（生产）。只有在**前后端不同源**时才需要显式配置：
 
-```text
+```dotenv
 VITE_API_BASE_URL=https://api.example.com
 ```
 
@@ -75,7 +75,7 @@ VITE_API_BASE_URL=https://api.example.com
 两个应用的脚本集完全一致：
 
 | 命令 | 作用 |
-|---|---|
+| --- | --- |
 | `npm run dev` | 启动 Vite dev server（含 HMR 与上面的 `/api` 代理） |
 | `npm run build` | `tsc --noEmit` 类型检查 + `vite build` 产出静态文件 |
 | `npm run typecheck` | 只做类型检查 |
@@ -132,7 +132,7 @@ TanStack Query 承担服务端状态：缓存、去重、失效、后台重取�
 生产托管有两种形态：
 
 | 形态 | 做法 | 取舍 |
-|---|---|---|
+| --- | --- | --- |
 | 同域反代（推荐） | 静态服务器托管 `dist/`，Nginx 把 `/api` 转发到后端 | 保持同源，cookie 与 CORS 都不用额外配置 |
 | 独立子域 | 前端挂 `app.example.com`，后端挂 `api.example.com` | 需要后端配 CORS、凭据模式与 `SameSite=None` + `Secure` |
 

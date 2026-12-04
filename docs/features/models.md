@@ -3,12 +3,14 @@ title: 模型接入与容灾
 description: 提供商与模型的两层数据模型、OpenAI 兼容端点接入、密钥加密、SSRF 防护与备用模型切换矩阵。
 ---
 
+# 模型接入与容灾
+
 模型接入只有一条路径：所有厂商都走 OpenAI 兼容端点，对外统一成 LiteLLM 路由键（`openai/gpt-4o` 形状）。厂商差异（Base URL、鉴权头、固定请求头）落在「提供商」这一层，模型差异（上下文窗口、输出上限、思考等级）落在「模型」这一层。两层数据都在数据库里，管理后台是唯一权威，改完立即生效，不需要重启进程。
 
 ## 两层数据模型
 
 | 层 | 表 | 关键列 | 谁在用 |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | 提供商 | `model_provider` | `slug`、`base_url`、`api_key`、`auth_style`、`extra_headers`、`enabled` | 一次上游寻址的全部信息 |
 | 模型 | `provider_model` | `provider_id`、`model_id`、`display_name`、`context_window`、`max_output_tokens`、`reasoning`、`supported_reasoning_levels`、`enabled`、`is_default` | 一次调用的参数与可见性 |
 
@@ -74,7 +76,7 @@ description: 提供商与模型的两层数据模型、OpenAI 兼容端点接入
 备用模型由 `FALLBACK_MODEL_NAME` 指定，**只在同一个提供商内找**：跨提供商的参数兼容性无法保证（例如思考等级词表不同），因此不做跨提供商兜底。名字为空、或与主模型同名（`configured_fallback_name`）都视为不启用——同名只会对同一个模型再打一次，还把错误变成更绕的异常组。配了却在库里找不到对应的启用模型时，会打一条 WARNING 说明原因——静默不兜底时用户只会直接看到失败。
 
 | 上游失败 | 同模型重试 | 切备用模型 |
-|---|---|---|
+| --- | --- | --- |
 | 5xx | 是 | 是 |
 | 429（限流） | 否（再打一次只会加深限流） | 是（限流可能只作用于当前模型） |
 | 超时 | 是 | 是 |

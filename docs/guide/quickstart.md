@@ -100,7 +100,7 @@ curl -s http://127.0.0.1:8000/health/ready
 `/health/ready` 的 `status` 只有三种取值，响应里 `database`、`redis`、`storage`、`provider_keys` 各自带状态：
 
 | `status` | HTTP | 含义 |
-|---|---|---|
+| --- | --- | --- |
 | `ready` | 200 | 依赖全正常 |
 | `degraded` | 200 | 有非必需依赖不可用（如 Redis 挂了，限流退回进程内计数），服务仍可用 |
 | `not_ready` | 503 | `required` 里的依赖失败；默认只有 `database`（`READINESS_REQUIRED_DEPENDENCIES`） |
@@ -121,7 +121,7 @@ uv run python scripts/seed_admin.py --email admin@example.com
 
 需要 Postgres 已在跑：脚本开头自己执行一次 `sql/init.sql`，再逐列比对模型与库（缺列会报错退出，不会带着旧结构写账号）。
 
-脚本用 `getpass` 交互提示「请输入管理员密码：」「再输入一次：」，密码至少 8 位（`MIN_PASSWORD_LENGTH`，与注册走同一条校验）。
+脚本用 `getpass` 交互提示「请输入管理员密码：」「再输入一次：」，密码至少 12 位（`MIN_PASSWORD_LENGTH`，与注册走同一条校验）。
 
 预期输出：
 
@@ -133,7 +133,7 @@ uv run python scripts/seed_admin.py --email admin@example.com
 脚本是幂等的：
 
 | 情形 | 行为 |
-|---|---|
+| --- | --- |
 | 账号不存在 | 创建为 `superadmin` |
 | 已是 `superadmin` | 不动 |
 | 已是普通用户 / `admin` | **报错退出**（码 2），要显式加 `--promote` |
@@ -165,7 +165,7 @@ npm run dev
 
 ## 步骤 9：首次登录并换模型
 
-1. 打开 `http://localhost:5173`，用注册或登录表单建账号（密码至少 8 位）。注册调 `POST /api/auth/register`，无论邮箱是否已存在都返回 202（避免变成邮箱枚举器），前端随后自动登录。新账号角色固定是普通用户，管理员身份只能由 `seed_admin.py` 播种或由超管在后台授予。
+1. 打开 `http://localhost:5173`，用注册或登录表单建账号（密码至少 12 位）。注册调 `POST /api/auth/register`，无论邮箱是否已存在都返回 202（避免变成邮箱枚举器），前端随后自动登录。新账号角色固定是普通用户，管理员身份只能由 `seed_admin.py` 播种或由超管在后台授予。
 2. 登录调 `POST /api/auth/login`，请求体是**表单编码**的 `username`（填邮箱）/ `password`，不是 JSON。成功返回 204 并下发 HttpOnly cookie，名字由 `AUTH_COOKIE_NAME` 决定（默认 `bennett_session`），有效期 `SESSION_LIFETIME_SECONDS`（默认 30 天）。凭据错误返回 400；401 专指「没有有效登录态」。前端 `apiFetch` 统一带 `credentials: 'include'`，同源下 cookie 自动回传。
 3. 登录后进入主界面。右上角的模型选择器会拉 `GET /api/models`（要求登录）：
    - 列表来自数据库里的提供商与模型记录（首次启动已从环境变量引导出一条「默认网关」）；
@@ -188,7 +188,7 @@ OPENSANDBOX_INSECURE_SERVER=YES uvx opensandbox-server --config docker/opensandb
 
 然后改 `.env`：
 
-```text
+```dotenv
 SANDBOX_ENABLED=true
 SANDBOX_SERVER_URL=http://127.0.0.1:8080
 ```
@@ -237,8 +237,8 @@ uv run python main.py --reload --host 0.0.0.0
 ## 常见失败
 
 | 现象 | 原因 | 处理 |
-|---|---|---|
-| 启动报「生产环境必须设置强随机 AUTH_SECRET」 | `APP_ENV` 被设成 `production` | 本地改回 `development`；生产见[配置手册](configuration.md) |
+| --- | --- | --- |
+| 启动报「生产环境（production/staging）必须设置强随机 AUTH_SECRET」 | `APP_ENV` 被设成 `production` | 本地改回 `development`；生产见[配置手册](configuration.md) |
 | 启动报「数据库结构已漂移」 | 代码里新增了列，而 `sql/init.sql` 的 `CREATE TABLE IF NOT EXISTS` 不会给既有表加列 | 按报错里打印的 `ALTER TABLE ... ADD COLUMN IF NOT EXISTS` 执行，或重建开发库 |
 | `确保桶 'bennett-artifacts' 存在失败（code=502）` | 宿主代理拦了容器内请求 | 配好 `no_proxy` 后重启 |
 | `Future attached to a different loop` | 起了多个进程共用自己的连接池 | 只留一个后端进程 |

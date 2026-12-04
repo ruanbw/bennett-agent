@@ -3,6 +3,8 @@ title: 沙箱执行
 description: 每用户一台执行环境：租约状态机、心跳与回收、容量、命令审计、reset 审批，以及 provider 契约。
 ---
 
+# 沙箱执行
+
 沙箱让模型能在**用户自己的**隔离环境里跑命令、读写文件。机器按用户分配：**一个用户跨所有会话共用一台**，不是一会话一台。
 
 ## 按用户一台，不是按会话
@@ -35,7 +37,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS ux_sandbox_lease_one_per_user
 状态取值与 DB 里的字符串一致，历史行不会跟着迁移。七个取值定义在 `app/services/sandbox/lease.py` 顶部，迁移只有这五条：
 
 | 迁移 | 触发 |
-|---|---|
+| --- | --- |
 | `provisioning → ready` | 建机成功，同一条条件 UPDATE 写入 `provider_ref` |
 | `provisioning → failed` | 建机失败或被取消 |
 | `ready` / `paused` / `destroy_failed → destroying` | `mark_destroying` 抢到销毁权 |
@@ -43,7 +45,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS ux_sandbox_lease_one_per_user
 | `destroying` / `provisioning → destroy_failed` | 销毁失败；或建机残留被回收循环标记 |
 
 | 状态 | 含义 | 是否占容量 |
-|---|---|---|
+| --- | --- | --- |
 | `provisioning` | 控制面在建机，`provider_ref` 还没拿到 | 是 |
 | `ready` | 可执行 | 是 |
 | `paused` | 暂时挂起，随时能恢复 | 是 |
@@ -97,7 +99,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS ux_sandbox_lease_one_per_user
 ### 两个时钟
 
 | 时钟 | 存在哪 | 记什么 |
-|---|---|---|
+| --- | --- | --- |
 | `last_activity` | PostgreSQL | 服务端观察到的工作：每次 exec 与文件读写成功后刷新一次 |
 | 心跳 | Redis TTL 键 `sbx:hb:<lease_id>` | 客户端还在看这个会话 |
 
@@ -136,7 +138,7 @@ Redis 故障时回收会保守跳过这一轮：返回 `False` 会让回收循�
 ### 两个绝对上限
 
 | 上限 | 默认 | 语义 |
-|---|---|---|
+| --- | --- | --- |
 | `sandbox_idle_seconds` | 600 秒 | 空闲回收：超过 `max(心跳, 最近活动)` 就销毁 |
 | `sandbox_hard_ttl_seconds` | 14400 秒（4 小时） | 绝对上限：到点无论有没有心跳都销毁，产物照样先导出 |
 
@@ -147,7 +149,7 @@ Redis 故障时回收会保守跳过这一轮：返回 `False` 会让回收循�
 三个端点都在 `app/api/sandbox.py`，都要求登录；**没有直接 exec 的接口**——那会多一个必须与工具层同等严格、却只服务「自己敲命令」的授权面。
 
 | 端点 | 行为 |
-|---|---|
+| --- | --- |
 | `POST /api/sandbox/heartbeat` | 永远 204。没有活动租约、Redis 写失败（只告警）、`SANDBOX_ENABLED=false` 也都是 204：有没有机器必须无法区分，心跳失败也不该在界面上冒错误 |
 | `GET /api/sandbox/status` | 返回该用户最近一条租约（含已销毁的），界面据此说「已回收，产物在这里」；404 只有两种意思：「从来没有过环境」与「未启用执行环境」 |
 | `GET /api/sandbox/artifacts` | 把 `artifact_uri` 同目录下的 `workspace.tar.gz` / `manifest.txt` 探测成预签名直链，白名单写死是为了不要 `s3:ListBucket`。启用时永远 200：没产物与对象存储未配置都返回空列表 |
@@ -159,7 +161,7 @@ Redis 故障时回收会保守跳过这一轮：返回 `False` 会让回收循�
 两个上限，都是**容量保护**而不是付费分级：
 
 | 配置 | 默认 | 检查方式 |
-|---|---|---|
+| --- | --- | --- |
 | `sandbox_max_per_user` | 1 | 数该用户 `OPEN_STATES` 的租约数 |
 | `sandbox_max_concurrent` | 12 | 数全站 `OPEN_STATES` 的租约数 |
 
@@ -201,7 +203,7 @@ stderr 阈值比 stdout 短：几万行 stderr 多是重复报错，对新信息
 每次 exec 都写一条审计（`sandbox_command` 表）：
 
 | 字段 | 内容 |
-|---|---|
+| --- | --- |
 | `seq` | 租约内的序号，靠先锁租约行再取 `max(seq)+1` 保证并发唯一 |
 | `command` | 清理后的命令原文 |
 | `exit_code` / `duration_ms` / `output_bytes` | 执行元信息 |
@@ -284,7 +286,7 @@ OpenSandbox 实现里有两个实测坑：
 ## 不可用时的降级
 
 | 情形 | 表现 |
-|---|---|
+| --- | --- |
 | `SANDBOX_ENABLED=false` | 四个工具不装配，模型看不到；提示词改写成「本轮没有隔离执行环境……不要假装跑过，也不要编造运行结果」 |
 | 沙箱服务不可达 | 工具返回「执行环境暂时不可用，请稍后再试。」，对话其余部分照常 |
 | 租约不存在或已回收 | 「执行环境不存在或已回收，请重试；下次执行会自动创建新环境。」 |

@@ -14,7 +14,7 @@ Bennett Agent 是一个长驻进程：一条 HTTP 服务 + 一条常驻后台回
 每个 HTTP 请求都会经过两层纯 ASGI 中间件：`RequestContextMiddleware` 分配请求 ID 并写进响应头与日志行，`HttpMetricsMiddleware` 记请求数与耗时。`/health*` 与 `/api/metrics` 本身不计入 HTTP 指标（`app/observability.py` 的 `_UNMETERED_PREFIXES`）：探针按固定频率打，混进来只会稀释真实流量。探针与指标端点挂在同一进程上：
 
 | 端点 | 作用 | 依赖 |
-|---|---|---|
+| --- | --- | --- |
 | `GET /health` | 存活探针，只回 `status` 与版本号 | 不碰数据库与上游 |
 | `GET /health/ready` | 就绪探针，逐项探测 | database / redis / storage / provider_keys |
 | `GET /api/metrics` | 进程内指标，Prometheus 文本格式 | 默认关闭（`METRICS_ENABLED=false`） |
@@ -23,7 +23,7 @@ Bennett Agent 是一个长驻进程：一条 HTTP 服务 + 一条常驻后台回
 
 ### 2. 沙箱回收回路
 
-`main.py` 的 `_run_all` 在**同一个事件循环**里起 `run_reaper(stop)`，每 `REAP_INTERVAL_SECONDS = 60` 秒跑一轮 `reap_once()`。一轮里的判定顺序固定：心跳 → 条件 UPDATE 抢占 `destroying` → 导出产物 → 销毁机器。
+回收任务挂在 `app.server:lifespan` 里，与 API 共用**同一个事件循环**，每 `REAP_INTERVAL_SECONDS = 60` 秒跑一轮 `reap_once()`。两条启动路径（`python main.py` 与 `uvicorn app.server:app`）都拿得到它。一轮里的判定顺序固定：心跳 → 条件 UPDATE 抢占 `destroying` → 导出产物 → 销毁机器。
 
 这条回路必须常驻。触发条件是「没人发请求了」，挂在请求路径上就永远不会触发。销毁失败不是终态：租约落成 `destroy_failed`，下一轮回收会重新抢它；只有机器真的被 provider 确认销毁才写 `destroyed`。
 
@@ -38,7 +38,7 @@ Bennett Agent 是一个长驻进程：一条 HTTP 服务 + 一条常驻后台回
 ## 症状 → 先看哪里
 
 | 症状 | 先看哪里 | 命令或日志关键字 |
-|---|---|---|
+| --- | --- | --- |
 | 服务起不来，进程直接退出 | 启动日志的第一条 ERROR | `提示词自检失败` / `数据库结构已漂移` / `生产环境必须设置强随机 AUTH_SECRET` |
 | 服务活着但一直 503 | `/health/ready` 的 `status` 与 `required` | `curl -s http://127.0.0.1:8000/health/ready` |
 | 对话流式输出卡住不推进 | 指标里的 `chat_first_event_seconds` + 该请求的日志行 | 日志里的 `[request_id]` 字段，与响应头 `X-Request-ID` 同值 |

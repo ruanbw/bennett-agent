@@ -19,13 +19,13 @@ description: 文档别处没直接回答的 15 个问题：会话镜像与回放
 
 能，只要之前推上去过。同步游标存在浏览器本地（`syncMeta` 的 `cursor`），清掉之后第一次 pull 不带游标，服务端按 `since=0` 全量返回会话与消息行，一页拉不完就按 `has_more` 继续翻。代价是从头拉一遍，受单次 500 行 / 8 MB 的响应上限约束。清掉之前没推上去的内容没有第二份，本地优先不等于服务端也有。
 
-依据：`app/services/sync_service.py:parse_cursor`（无游标即 0）与 `pull()`、`frontend/src/lib/sync/engine.ts:175`、`app/config/settings.py` 的 `sync_pull_max_rows` / `sync_pull_max_bytes`。
+依据：`app/services/sync_service.py:parse_cursor`（无游标即 0）与 `pull()`、`frontend/src/lib/sync/engine.ts:180`、`app/config/settings.py` 的 `sync_pull_max_rows` / `sync_pull_max_bytes`。
 
 ### 有没有会话与消息数量上限？
 
 有，都是容量保护而不是付费分级：单用户最多 2000 条未删除会话，单会话最多 5000 条消息。超限时 push 的对应行返回 `quota_exceeded`，同批其余行照常接受；客户端把它标成 error，等用户清理旧内容后手动重新上传。两者都改自 `sync_max_conversations_per_user` / `sync_max_messages_per_conversation`。
 
-依据：`app/config/settings.py:715-725`、`app/services/sync_service.py:388-422, 532-533`。拒绝原因表见[跨设备同步](../features/sync.md)。
+依据：`app/config/settings.py:774-782`、`app/services/sync_service.py:435, 549`。拒绝原因表见[跨设备同步](../features/sync.md)。
 
 ### 登录能同时在多台设备吗？登出会踢掉别的设备吗？
 
@@ -77,13 +77,13 @@ description: 文档别处没直接回答的 15 个问题：会话镜像与回放
 
 只有销毁前的产物导出这一条路，而且只在**回收循环**里发生：空闲回收或硬 TTL 到点时把 workspace 打包成 `workspace.tar.gz`（超过 `SANDBOX_ARTIFACT_MAX_BYTES`，默认 200 MB，就只导 `manifest.txt` 文件清单）传到对象存储，再由 `GET /api/sandbox/artifacts?session_id=...` 换成预签名直链下载。用户主动调 `sandbox_reset` 走的是另一条路径：直接销毁，不导出产物。运行中的机器没有文件下载接口；没配对象存储时这个端点返回空列表而不是报错。
 
-依据：`app/services/sandbox/reaper.py:171`、`app/tools/sandbox.py:sandbox_reset`、`app/api/sandbox.py:sandbox_artifacts`、`app/services/sandbox/artifacts.py`、`app/config/settings.py:sandbox_artifact_max_bytes`。
+依据：`app/services/sandbox/reaper.py:220-243`、`app/tools/sandbox.py:sandbox_reset`、`app/api/sandbox.py:sandbox_artifacts`、`app/services/sandbox/artifacts.py`、`app/config/settings.py:sandbox_artifact_max_bytes`。
 
 ### 关掉页面或点停止，正在跑的工具会怎样？
 
 客户端中止请求时会 cancel 响应体，服务端把这个断开当成 `CancelledError` 原样上抛，本轮就此结束，不会再有 `done` 事件——前端把这种收尾标成「回复可能不完整」。已经发出去的沙箱命令不会因为连接断开而中止，它要到自己的 `timeout_s` 才结束；机器也不会立刻回收，心跳虽然停了，但要等空闲窗口（默认 600 秒，从最后一次活动或心跳算起）才拆。
 
-依据：`app/services/chat_service.py:163, 524`、`frontend/src/lib/chat-transport.ts:parseEventStream`、`app/services/sandbox/lease_service.py:touch`、`app/config/settings.py:sandbox_idle_seconds`。
+依据：`app/services/chat_service.py:630`、`frontend/src/lib/chat-transport.ts:parseEventStream`、`app/services/sandbox/lease_service.py:touch`、`app/config/settings.py:sandbox_idle_seconds`。
 
 ## 部署与运行
 

@@ -3,6 +3,8 @@ title: 工具系统
 description: 工具注册表、内置工具清单、MCP 动态发现、审批分级、异常隔离，以及新增一个工具要改哪些文件。
 ---
 
+# 工具系统
+
 工具不是裸函数，而是**受管能力**：每个工具带分类、风险等级、标签、启用检查器与超时；写入类操作执行前必须拿到用户批准；任何工具抛出的意外异常都被隔离成一条失败结果，不会让整轮回答作废。
 
 ## 注册表：编目与装配
@@ -12,7 +14,7 @@ description: 工具注册表、内置工具清单、MCP 动态发现、审批分
 每个工具登记五项元数据：
 
 | 元数据 | 取值 | 作用 |
-|---|---|---|
+| --- | --- | --- |
 | `category` | `search` / `interaction` / `data` / `system` | 纯元数据，没有代码按它拦截 |
 | `risk_level` | `read_only` / `interactive` / `safe_write` / `dangerous` | **真正的执行闸门**，见审批一节 |
 | `tags` | 字符串列表 | 按标签筛选用 |
@@ -26,7 +28,7 @@ description: 工具注册表、内置工具清单、MCP 动态发现、审批分
 pydantic-ai 的 `anyio.fail_after` 先触发时抛 `ModelRetry`，工具内部写的中文错误文案全部不可达。所以工具级超时必须严格大于工具内部能等的最长时间：
 
 | 工具 | 工具级超时 | 内部最坏耗时 |
-|---|---|---|
+| --- | --- | --- |
 | `tavily_search` | `TAVILY_TOOL_TIMEOUT_SECONDS` = 最坏耗时 + 3.5s = 20 秒 | 2 次尝试 × 8 秒 + 1 次 0.5 秒退避 |
 | `sandbox_exec` | `MAX_EXEC_TIMEOUT_S + 60` 秒 | 模型能调的 `timeout_s` 上限 300 秒，另加建机与传输余量（整轮总预算 600 秒） |
 
@@ -35,7 +37,7 @@ pydantic-ai 的 `anyio.fail_after` 先触发时抛 `ModelRetry`，工具内部�
 八个内置工具，全部在 `app/tools/__init__.py:_register_all` 登记。工具名就是实现函数的名字（`registry.register` 不传 `name`），所以模型看到的是 `ask_user_clarification`、`get_current_time`，不是 `ask_user`、`current_time`；`clarification_tool`、`tavily_tool` 这类旧导出名只是兼容别名，不进工具清单。
 
 | 工具名 | 分类 | 风险等级 | 所需权限 | 超时 | 启用条件 | 说明 |
-|---|---|---|---|---|---|---|
+| --- | --- | --- | --- | --- | --- | --- |
 | `ask_user_clarification` | `interaction` | `interactive` | 无 | 无 | 始终 | 意图模糊时向用户提问，选项 2~10 个 |
 | `get_current_time` | `system` | `read_only` | 无 | 无 | 始终 | 当前日期、时间、星期、时区与 UTC |
 | `todo_write` | `system` | `read_only` | 无 | 无 | 始终 | 维护多步任务清单，整表替换，最多 20 项、单条 ≤ 200 字符 |
@@ -71,7 +73,7 @@ pydantic-ai 的 `anyio.fail_after` 先触发时抛 `ModelRetry`，工具内部�
 用 capability 而不是 `Tool(requires_approval=True)`，是因为工具动态装配，MCP 工具的风险等级运行时才知道。
 
 | 场景 | 结果 |
-|---|---|
+| --- | --- |
 | `read_only` / `interactive`，且所需权限已授予 | 直接执行 |
 | 只读工具，但用户取消了对应用权限（如 `network`） | 拦下，等用户批准 |
 | `safe_write` / `dangerous`，所需权限已全部授予 | 视为用户预授权，直接执行 |
@@ -104,7 +106,7 @@ MCP 工具统一标为 `safe_write`（`MCP_TOOL_RISK_LEVEL`）并声明 `externa
 两个 ContextVar 作用域在 `app/runtime/scopes.py`，都是「服务端注入、绝不出现在工具参数里」的隐式上下文：
 
 | 作用域 | 注入点 | 作用 |
-|---|---|---|
+| --- | --- | --- |
 | `cache_scope(user_id)` | `app/api/chat.py` 传 `cache_scope_key=str(user.id)` | Tavily 结果缓存按用户 id 隔离 |
 | `sandbox_scope(user_id, session_id)` | 同上，另传 `user_id` 与请求体里的 `session_id` | 决定沙箱租约归属 |
 
@@ -122,7 +124,7 @@ MCP 客户端在 `app/tools/mcp_client.py`。
 
 配置格式是分号分隔的 `名称=传输:目标`：
 
-```bash
+```dotenv
 MCP_SERVERS=filesystem=url:https://mcp.example.com/mcp;local=stdio:/usr/local/bin/my-mcp-server --port 8080
 ```
 

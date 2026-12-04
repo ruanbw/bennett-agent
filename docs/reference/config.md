@@ -1,11 +1,11 @@
 ---
 title: 配置项参考
-description: Settings 里 89 个字段的变量名、类型、默认值与作用，附启动期校验与最小可运行配置。
+description: Settings 里 93 个字段的变量名、类型、默认值与作用，附启动期校验与最小可运行配置。
 ---
 
 # 配置项参考
 
-这一页是查表用的。`app/config/settings.py` 的 `Settings` 共 89 个字段，一个字段对应一个环境变量；表里给出变量名、声明类型、代码里的默认值与它控制什么。讲原理与加载顺序的是 [配置手册](../guide/configuration.md)。
+这一页是查表用的。`app/config/settings.py` 的 `Settings` 共 93 个字段，一个字段对应一个环境变量；表里给出变量名、声明类型、代码里的默认值与它控制什么。讲原理与加载顺序的是 [配置手册](../guide/configuration.md)。
 
 ## 变量名怎么来的
 
@@ -21,7 +21,7 @@ description: Settings 里 89 个字段的变量名、类型、默认值与作用
 ## 服务与环境
 
 | 变量 | 类型 | 默认值 | 说明 |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | `APP_ENV` | str | `development` | 只接受 `development` / `production` / `staging` / `test`，首尾空格与大小写会被归一化，其余取值直接报错。决定额外加载哪个 `.env.{env}`，也决定下面所有生产守卫是否生效。 |
 | `ENABLE_API_DOCS` | bool（可空） | `None` | 是否暴露 `/docs`、`/redoc`、`/openapi.json`。`None` = 自动：production 关闭、其余环境开启（`app/server.py:205`）。 |
 | `ASSISTANT_NAME` | str | `Bennett` | 展示名。进 OpenAPI 标题（`app/server.py:330`）、系统提示词与首轮标题生成，同时是 agent 装配缓存键的一部分。 |
@@ -35,7 +35,7 @@ description: Settings 里 89 个字段的变量名、类型、默认值与作用
 ## 模型网关
 
 | 变量 | 类型 | 默认值 | 说明 |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | `LITELLM_API_BASE` | str | `http://localhost:4000` | 首次启动引导出的「默认网关」提供商的 base_url（`app/services/model_service/provider_sync.py:512`）；库里没有可用提供商时，它仍是兜底端点（`app/services/agent_factory.py:158`）。 |
 | `LITELLM_API_KEY` | str（可空） | `None` | 敏感。同上，只在引导时写进库（加密存储），运行期读库。兜底路径下为空会用 `sk-no-key` 占位发起调用。 |
 | `MODEL_NAME` | str | `openai/gpt-4o` | 引导时写入的模型标识（LiteLLM 路由格式），即默认模型。引导后模型清单以数据库为准。 |
@@ -48,7 +48,7 @@ description: Settings 里 89 个字段的变量名、类型、默认值与作用
 ## 工具与外部依赖
 
 | 变量 | 类型 | 默认值 | 说明 |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | `TAVILY_API_KEY` | str（可空） | `None` | 敏感。联网搜索工具的 Key。空白或命中占位词（`your-api-key`、`change-me`、`placeholder` 之类）时视为未配置：工具不装配、能力探针不报可联网（`app/config/settings.py:43`）。 |
 | `MCP_SERVERS` | str | `""` | 分号分隔的 MCP server 声明，每条形如 `名称=url:https://host/mcp` 或 `名称=stdio:/path/to/server arg1`。名称只能字母/数字/下划线/短横线、长度 ≤32、不可重复（`app/tools/mcp_client.py:122`）。 |
 | `MCP_TOOL_TIMEOUT_SECONDS` | float | `30.0` | 单个 MCP 工具调用的默认超时（秒，1–600）。声明语法里没有按 server 覆盖超时的写法（`McpServerConfig.timeout` 恒为 `None`），所以它就是所有 MCP 工具调用的实际超时（`app/tools/mcp_client.py:83`）。 |
@@ -58,7 +58,7 @@ description: Settings 里 89 个字段的变量名、类型、默认值与作用
 ## 上下文窗口预算
 
 | 变量 | 类型 | 默认值 | 说明 |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | `CONTEXT_GUARD_MODE` | `Literal["off","reject","compact"]` | `compact` | 历史超出模型上下文窗口时的处置：`compact` 先压缩、压完仍超才拒绝；`reject` 直接拒绝本轮；`off` 不判定。网关没报 `context_window` 的模型一律放行。 |
 | `CONTEXT_RESERVE_TOKENS` | int | `8192` | 预留给模型写回复的 token（≥0）。网关报了 `max_output_tokens` 就用上游值；两种取值都会被压在窗口的一半以内（`app/services/token_budget.py:108`）。 |
 | `CONTEXT_SAFETY_RATIO` | float | `0.9` | 安全系数（0–1，不含 0）：可用上限 =（窗口 − 预留 − 固定开销）× 本值（`app/services/token_budget.py:158`）。token 数是估算值，留一成余量避免贴着上限判断。 |
@@ -70,7 +70,7 @@ description: Settings 里 89 个字段的变量名、类型、默认值与作用
 ## 数据库
 
 | 变量 | 类型 | 默认值 | 说明 |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | `DATABASE_URL` | str | `postgresql+asyncpg://bennett:bennett@127.0.0.1:5432/bennett` | SQLAlchemy 异步连接串，只接受 `postgresql+asyncpg://` 前缀（`app/config/settings.py:738`）。密码含特殊字符时必须 URL 编码。 |
 | `DATABASE_POOL_SIZE` | int | `10` | 常驻连接数（≥1）。**总连接数 =（本值 + `DATABASE_MAX_OVERFLOW`）× worker 数**。 |
 | `DATABASE_MAX_OVERFLOW` | int | `10` | 池满后允许临时新建的连接数（≥0），超出后等待 `DATABASE_POOL_TIMEOUT` 再报错。 |
@@ -86,7 +86,7 @@ description: Settings 里 89 个字段的变量名、类型、默认值与作用
 ## Redis
 
 | 变量 | 类型 | 默认值 | 说明 |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | `REDIS_URL` | str | `redis://127.0.0.1:6379/0` | 连接串。Redis 不是可用性单点：限流、会话缓存、搜索缓存都有降级路径。 |
 | `REDIS_KEY_PREFIX` | str | `bennett` | 所有键的公共前缀（限流键、会话缓存、搜索缓存）。多套部署共用一个实例时必须各不相同。 |
 | `REDIS_CONNECT_TIMEOUT` | float | `2.0` | 建连超时（秒，>0），必须短。 |
@@ -101,7 +101,7 @@ Redis 故障时的行为由限流那两个字段决定（见下一节），缓�
 ## 对象存储
 
 | 变量 | 类型 | 默认值 | 说明 |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | `S3_ENDPOINT_URL` | str | `""` | S3 API 地址，如 `http://127.0.0.1:9000`。留空则用 boto3 的默认 AWS 端点，只在真的用 AWS S3 时成立。 |
 | `S3_REGION` | str | `us-east-1` | 签名 region。与桶实际 region 不一致会被拒为 `AuthorizationHeaderMalformed`。 |
 | `S3_ACCESS_KEY` | str | `""` | 敏感。与 secret 成对出现，必须与存储服务容器里的一致。 |
@@ -119,7 +119,7 @@ Redis 故障时的行为由限流那两个字段决定（见下一节），缓�
 ## 认证与会话
 
 | 变量 | 类型 | 默认值 | 说明 |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | `AUTH_SECRET` | str | 内置占位常量 `DEFAULT_AUTH_SECRET`（`app/config/settings.py:18`） | 敏感。重置密码/邮箱验证令牌的签名密钥，同时经 SHA-256 派生出加密提供商 API Key 的密钥。更换后已加密的 Key 解不开，需在后台重填。生产要求 ≥32 字符且不含占位词。 |
 | `AUTH_COOKIE_NAME` | str | `bennett_session` | 会话 cookie 名。只允许 RFC 6265 token 字符，不能含空格、分号、逗号或中文（`app/config/settings.py:798`）。改名等于让所有已登录用户掉线。 |
 | `AUTH_COOKIE_SECURE` | bool | `False` | cookie 是否只走 HTTPS。本地 http 调试必须保持 false，否则浏览器不回传 cookie，表现为「登录成功但下一个请求未登录」。 |
@@ -132,7 +132,7 @@ Redis 故障时的行为由限流那两个字段决定（见下一节），缓�
 ## 限流与可信代理
 
 | 变量 | 类型 | 默认值 | 说明 |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | `CHAT_RATE_LIMIT_PER_MINUTE` | int | `30` | 单个**账号**每分钟的对话/标题请求数（≥0，0 = 不限流）。 |
 | `AUTH_RATE_LIMIT_PER_MINUTE` | int | `10` | 单个**来源 IP** 每分钟的登录 / 注册请求数（≥0）。登录与注册各自一个桶（桶名取路径末段，`app/api/rate_limit.py:401`）。 |
 | `CHANGE_PASSWORD_RATE_LIMIT_PER_MINUTE` | int | `5` | 单个**账号**每分钟的改密请求数（≥0）。每次校验当前密码都是一次 Argon2 计算（`app/api/auth.py:147`）。 |
@@ -147,7 +147,7 @@ Redis 故障时的行为由限流那两个字段决定（见下一节），缓�
 ## 沙箱
 
 | 变量 | 类型 | 默认值 | 说明 |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | `SANDBOX_ENABLED` | bool | `False` | 总开关。关闭时 `capabilities.sandbox=false`，四个沙箱工具（exec / write_file / read_file / reset）不装配，`/api/sandbox/*` 返回 404，`/health/ready` 里的存储探测也跳过。 |
 | `SANDBOX_PROVIDER` | `Literal["opensandbox"]` | `opensandbox` | 沙箱后端，目前只有这一个取值。 |
 | `SANDBOX_TEMPLATE` | str | `bennett-sandbox` | 模板 / 镜像名。 |
@@ -170,7 +170,7 @@ Redis 故障时的行为由限流那两个字段决定（见下一节），缓�
 ## 跨设备同步
 
 | 变量 | 类型 | 默认值 | 说明 |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | `SYNC_RATE_LIMIT_PER_MINUTE` | int | `120` | 单个账号每分钟的同步请求数（≥0），push 与 pull 共用一个桶，与对话配额分开（`app/api/sync.py:28`）。 |
 | `SYNC_PUSH_MAX_ROWS` | int | `200` | 单次 push 最多携带的行数（1–2000，会话 + 消息合计），超出整批拒绝并返回 400（`code=too_many_rows`，`app/api/sync.py:58`）。 |
 | `SYNC_PULL_MAX_ROWS` | int | `500` | 单次 pull **每个数据流**最多返回的行数（1–5000）。两路都拉完游标才前进。 |
@@ -185,7 +185,7 @@ Redis 故障时的行为由限流那两个字段决定（见下一节），缓�
 ## 运维与可观测性
 
 | 变量 | 类型 | 默认值 | 说明 |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | `METRICS_ENABLED` | bool | `False` | 是否暴露 `/api/metrics`（Prometheus 文本格式）。关闭时返回 **404** 而非 403（`app/api/ops.py:140`），该端点不需要登录。 |
 | `READINESS_REQUIRED_DEPENDENCIES` | str | `database` | `/health/ready` 里必须可用的依赖，逗号分隔。代码认四个名字：`database`、`redis`、`storage`、`provider_keys`（`app/api/ops.py:48`）；未知名字忽略并告警，不会让启动失败。 |
 
@@ -196,7 +196,7 @@ Redis 故障时的行为由限流那两个字段决定（见下一节），缓�
 配置的合法性检查全部发生在「开始服务之前」：`settings = Settings()` 在导入时构造，`create_app()` 在导入 `app.server` 时执行，两者都在 lifespan 之前。校验失败的表现是进程带着 traceback 退出，不存在「先起来、请求时再 500」的路径。
 
 | 条件 | 结果 | 依据 |
-|---|---|---|
+| --- | --- | --- |
 | `APP_ENV` 不在白名单 | pydantic 校验失败（归一化后仍不认识就报错，提示合法取值） | `app/config/settings.py:764` |
 | 任一字段越出 `ge` / `le` / `gt` / 字面量枚举 | 校验失败，异常里只带字段名与原因，不回显输入值 | `app/config/settings.py:871`（`hide_input_in_errors=True`） |
 | `DATABASE_URL` 不以 `postgresql+asyncpg://` 开头 | 校验失败，并提示改用 Postgres | `app/config/settings.py:738` |
@@ -213,7 +213,7 @@ Redis 故障时的行为由限流那两个字段决定（见下一节），缓�
 以下几项同样是配置问题，但**只记日志、不阻止启动**（都属于「值合法、环境不配合」）：
 
 | 条件 | 行为 | 依据 |
-|---|---|---|
+| --- | --- | --- |
 | `READINESS_REQUIRED_DEPENDENCIES` 含未知名字 | 忽略该项并告警 | `app/api/ops.py:52` |
 | `TRUSTED_PROXY_HEADERS` 有值但 `TRUSTED_PROXY_IPS` 为空 | 告警，标头一概不采信 | `app/server.py:60` |
 | 反向代理部署但两项都没配 | 告警「认证限流按 client.host 计数」 | `app/server.py:49` |
@@ -223,11 +223,11 @@ Redis 故障时的行为由限流那两个字段决定（见下一节），缓�
 
 ## 最小可运行配置
 
-严格来说没有必填项：89 个字段全有默认值，其中 `DATABASE_URL` 与 `REDIS_URL` 的默认值正好对上 `docker-compose.yml` 起的 postgres（`bennett:bennett@127.0.0.1:5432`）与 redis（`6379`）。真正的门槛是**依赖服务可连**——Postgres 必须有（启动即建表并校验漂移），Redis 可缺（降级），对象存储只在 `SANDBOX_ENABLED=true` 时需要。`LITELLM_API_BASE` 默认指向本机 4000 端口的 LiteLLM 代理，那个代理不在 compose 里，需要自备；网关不可达不影响启动（引导只写库、不联网），但对话时会失败。
+严格来说没有必填项：93 个字段全有默认值，其中 `DATABASE_URL` 与 `REDIS_URL` 的默认值正好对上 `docker-compose.yml` 起的 postgres（`bennett:bennett@127.0.0.1:5432`）与 redis（`6379`）。真正的门槛是**依赖服务可连**——Postgres 必须有（启动即建表并校验漂移），Redis 可缺（降级），对象存储只在 `SANDBOX_ENABLED=true` 时需要。`LITELLM_API_BASE` 默认指向本机 4000 端口的 LiteLLM 代理，那个代理不在 compose 里，需要自备；网关不可达不影响启动（引导只写库、不联网），但对话时会失败。
 
 所以最小 `.env` 要写的是两项依赖地址、一组网关凭据和一个签名密钥：
 
-```bash
+```dotenv
 APP_ENV=development
 
 # 必须在启动前存在：库与账号，compose 里有对应的 postgres 服务
@@ -247,7 +247,7 @@ AUTH_SECRET=<上面命令的输出>
 
 上线到 `APP_ENV=production` 时，上面这份还要改一行、补三项，否则起不来或语义不对：
 
-```bash
+```dotenv
 APP_ENV=production
 AUTH_SECRET=<≥32 字符的强随机串>
 AUTH_COOKIE_SECURE=true          # 必须，前置反代要提供 HTTPS
@@ -261,7 +261,7 @@ CORS_ALLOWED_ORIGINS=https://app.example.com   # production 留空不回退本�
 以下变量由别的模块直接读环境，不受 pydantic 校验，也不会因为写错而启动失败。
 
 | 变量 | 默认值 | 说明 |
-|---|---|---|
+| --- | --- | --- |
 | `LOG_LEVEL` | `INFO` | 日志级别，只接受 `CRITICAL` / `ERROR` / `WARNING` / `INFO` / `DEBUG`（大小写不敏感），认不出退回 `INFO`（`app/config/logging_setup.py:54`）。`DEBUG` 下 httpx / openai 等第三方库仍被压在 `WARNING`。 |
 | `LOG_ACCESS` | `False` | 是否输出 uvicorn 访问日志。`true/1/yes/on` 为真，`false/0/no/off` 为假，其余退回默认（`app/config/logging_setup.py:60`）。 |
 | `LOG_JSON` | `False` | 日志格式。默认文本单行；设 `1/true/yes/on` 输出单行 JSON，traceback 整体落进 `exc_info` 单字段，采集器按行切分时不会把栈帧与它的 `request_id` 分家。根 logger 与 uvicorn 的三个 logger 同时切换（`app/config/logging_setup.py:JsonFormatter`）。 |
@@ -271,7 +271,7 @@ CORS_ALLOWED_ORIGINS=https://app.example.com   # production 留空不回退本�
 质量平台的变量由 `python -m quality` 这个独立 CLI 读取，不进服务进程，模块级读取意味着要在启动它之前设好；命令行参数可覆盖（`QUALITY_TIMEOUT_S` 是例外：拿到非数字会在导入时抛 `ValueError`）。
 
 | 变量 | 默认值 | 说明 |
-|---|---|---|
+| --- | --- | --- |
 | `QUALITY_BASE_URL` | `http://127.0.0.1:3425/v1` | 被测模型的 OpenAI 兼容端点（`quality/targets/drivers.py:22`）。 |
 | `QUALITY_API_KEY` | `magpie` | 被测端点密钥（`quality/targets/drivers.py:23`）。敏感。 |
 | `QUALITY_MODEL` | `group/deepseek-v4.1-flash` | 被测模型标识（`quality/targets/drivers.py:24`）。 |

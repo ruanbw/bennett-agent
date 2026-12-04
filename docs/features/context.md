@@ -3,6 +3,8 @@ title: 上下文预算与压缩
 description: 字符上限为什么挡不住 token 溢出；预算公式、两级压缩、摘要失败降级，以及每个参数怎么调。
 ---
 
+# 上下文预算与压缩
+
 每轮生成前先估算 token 用量，超限就压缩，压不下去才拒绝。判定与压缩都在服务端；客户端唯一能影响判定的是可选的真实用量锚点。
 
 ## 为什么字符上限挡不住 token 溢出
@@ -47,7 +49,7 @@ description: 字符上限为什么挡不住 token 溢出；预算公式、两级
 锚点来自客户端，不能无条件相信。`usable_anchor()` 有三道检查，缺一不可：
 
 | 检查 | 不通过的后果 |
-|---|---|
+| --- | --- |
 | 下标在范围内且指向 assistant 消息 | 锚点语义不成立 |
 | `context_tokens` 为正 | 填 0 就能跳过判定 |
 | 大于它声称覆盖的消息的结构性开销（4 × 条数） | 填个小值就能跳过判定 |
@@ -80,7 +82,7 @@ limit_tokens        = (context_window - reserve_tokens - 未计入 used_tokens �
 `used_tokens` 有两个来源，决定了 overhead 要不要再扣一次：
 
 | 口径 | `used_tokens` 含 overhead？ | `basis` |
-|---|---|---|
+| --- | --- | --- |
 | 锚点路径 | 含（锚点值就是完整 prompt 的 token 数） | `anchor` |
 | 估算路径 | 不含 | `estimate` |
 
@@ -93,7 +95,7 @@ limit_tokens        = (context_window - reserve_tokens - 未计入 used_tokens �
 `CONTEXT_GUARD_MODE`：
 
 | 模式 | 行为 |
-|---|---|
+| --- | --- |
 | `compact`（默认） | 先压缩，压完仍超才拒绝 |
 | `reject` | 直接拒绝本轮，并告诉用户超了多少、该做什么 |
 | `off` | 不判定，一律放行 |
@@ -125,7 +127,7 @@ limit_tokens        = (context_window - reserve_tokens - 未计入 used_tokens �
 摘要的生成输入与输出都有上限：
 
 | 项 | 值 | 原因 |
-|---|---|---|
+| --- | --- | --- |
 | 摘要调用入参 | 24000 字符 | 摘要是压缩手段，它自己的输入不能又变成一个超长请求 |
 | 摘要结果 | 4000 字符 | 它要占窗口，必须封顶 |
 | 摘要调用超时 | 20 秒 | 压缩发生在流式生成之前，用户在这里干等 |
@@ -155,7 +157,7 @@ limit_tokens        = (context_window - reserve_tokens - 未计入 used_tokens �
 服务端下发 `compaction` 事件：
 
 | 字段 | 含义 |
-|---|---|
+| --- | --- |
 | `strategy` | `truncate`（只截断了超长消息）或 `summarize`（折叠了早期轮次） |
 | `digest_kind` | `summarize` 时摘要的来源：`model`（模型真写了）或 `extractive`（摘要模型超时/失败/没预算，只保留每条开头） |
 | `dropped_messages` | 被折叠成摘要的消息条数 |
@@ -182,7 +184,7 @@ limit_tokens        = (context_window - reserve_tokens - 未计入 used_tokens �
 ## 调参
 
 | 配置 | 默认 | 调大的效果 | 调小的效果 |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | `CONTEXT_SAFETY_RATIO` | 0.9 | 判定更宽松（估算偏高时不容易误判超限），但真实溢出风险更高 | 判定更严格，更早触发压缩 |
 | `CONTEXT_RESERVE_TOKENS` | 8192 | 给模型留更多输出空间，历史可用上限更小 | 历史可用上限更大，模型输出更容易被截 |
 | `CONTEXT_COMPACT_KEEP_RECENT_TURNS` | 4 | 保留更多原文细节，能压出的空间更少 | 省更多窗口，但更容易忘掉刚才的事 |

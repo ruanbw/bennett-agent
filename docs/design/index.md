@@ -69,9 +69,9 @@ CORS → Origin 守卫 → 请求体上限。注册顺序是刻意的：请求�
 依赖只允许自上而下，同层之间靠接口而不是互相 import：
 
 | 层 | 包 | 职责 | 不允许知道 |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | 接口层 | `app/api/` | HTTP 路由、SSE 分帧、限流与认证依赖 | 工具实现细节、预算与容灾规则 |
-| 编排层 | `app/services/` | 一轮对话的编排、预算、压缩、重试、容灾 | Request/Response（`auth.py` 例外，它实现的是 FastAPI 依赖）|
+| 编排层 | `app/services/` | 一轮对话的编排、预算、压缩、重试、容灾 | Request/Response（`auth.py` 例外，它实现的是 FastAPI 依赖） |
 | 执行面 | `app/runtime/` | 工具风险闸门、异常隔离、作用域、注册表 | 数据库、上游模型 |
 | 装配层 | `app/tools/` | 工具实现与注册表，产出可挂载的 Tool 列表 | Agent 装配细节 |
 | 数据层 | `app/db/` | ORM 模型、引擎、会话缓存、结构守卫 | 业务用例 |
@@ -125,7 +125,8 @@ CORS → Origin 守卫 → 请求体上限。注册顺序是刻意的：请求�
 用户在输入框选择会话级权限（`read` / `write` / `execute` / `network` / `external` /
 `manage` / `dangerous`），工具声明的权限全部已授予时闸门跳过审批；未授予的调用仍然拦下。
 审批在无状态 SSE 上分两段实现：本轮抛 `ApprovalRequired` 变成 `DeferredToolRequests`，
-客户端把待审批的调用原样存下来，用户点完之后带同一个 `tool_call_id` 与更新后的权限续跑。
+客户端把待审批的调用原样存下来，用户点完之后带同一个 `tool_call_id`、事件里签发的
+`approval_token` 与更新后的权限续跑（回执证明这组调用确实是服务端发出去的）。
 **缺失的决定一律按拒绝处理**：关掉页面不等于同意删除。详见 [权限与审批](./permissions.md)。
 
 工具抛出的意外异常不会作废整轮，由 `app/runtime/guard.py` 降级成一条失败结果回灌给模型。
@@ -157,7 +158,7 @@ provider 层还有一道 `owner_tag`（`sha256(user_id)[:16]`）核对：库里�
 这些东西在一个进程里只有一份，原因各不相同：
 
 | 单例 | 位置 | 为什么必须是单例 |
-|---|---|---|
+| --- | --- | --- |
 | 数据库引擎 | `app/db/base.py` | 连接池绑定创建它的事件循环，换 loop 复用会抛 `Future attached to a different loop` |
 | Redis 客户端 | `app/services/redis_client.py` | 共享连接池；每请求建连会让 TLS 握手与连接数成为瓶颈 |
 | httpx 客户端 | `app/services/http_client.py` | 同上；池上限 20，防止上游挂掉时句柄堆积 |

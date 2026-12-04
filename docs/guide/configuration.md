@@ -5,7 +5,7 @@ description: 按配置组说明每个变量的作用、默认值与启动期守�
 
 # 配置手册
 
-配置全部来自环境变量与 dotenv 文件，由 `app/config/settings.py` 的 `Settings` 统一加载与校验（89 个字段）。本页按组讲「这个变量管什么、默认值是多少、改错了会怎样」，不逐条抄 `.env.example`——那份文件自带逐项中文注释，是同一份配置的另一个副本，两处对不上时以本页为准（本页对齐的是代码）。
+配置全部来自环境变量与 dotenv 文件，由 `app/config/settings.py` 的 `Settings` 统一加载与校验（93 个字段）。本页按组讲「这个变量管什么、默认值是多少、改错了会怎样」，不逐条抄 `.env.example`——那份文件自带逐项中文注释，是同一份配置的另一个副本，两处对不上时以本页为准（本页对齐的是代码）。
 
 三条贯穿全篇的规则：
 
@@ -30,7 +30,7 @@ description: 按配置组说明每个变量的作用、默认值与启动期守�
 **靠后的覆盖靠前的**，而系统环境变量始终最高。生效优先级从高到低：
 
 | 优先级 | 来源 |
-|---|---|
+| --- | --- |
 | 1 | 系统环境变量（`export AUTH_SECRET=...`） |
 | 2 | `.env.{APP_ENV}.local` |
 | 3 | `.env.{APP_ENV}` |
@@ -46,7 +46,7 @@ description: 按配置组说明每个变量的作用、默认值与启动期守�
 ## 模型网关与备用模型
 
 | 变量 | 默认 | 作用 |
-|---|---|---|
+| --- | --- | --- |
 | `LITELLM_API_BASE` | `http://localhost:4000` | OpenAI 兼容端点的基础地址 |
 | `LITELLM_API_KEY` | 空 | 网关密钥 |
 | `MODEL_NAME` | `openai/gpt-4o` | 默认模型，LiteLLM 路由格式 |
@@ -71,7 +71,7 @@ description: 按配置组说明每个变量的作用、默认值与启动期守�
 历史由客户端全量回放上来，字符数上限挡不住 token 溢出。每轮生成前按网关报的 `context_window` 粗估用量（历史 + 系统提示词 + 工具 schema），再按模式处置。
 
 | 变量 | 默认 | 作用 |
-|---|---|---|
+| --- | --- | --- |
 | `CONTEXT_GUARD_MODE` | `compact` | `compact` / `reject` / `off`，超限处置方式 |
 | `CONTEXT_RESERVE_TOKENS` | `8192` | 预留 token；网关报了 `max_output_tokens` 就用它 |
 | `CONTEXT_SAFETY_RATIO` | `0.9` | 可用上限 =（窗口 − 预留 − 固定开销）× 该值，取值 `(0, 1]` |
@@ -87,7 +87,7 @@ description: 按配置组说明每个变量的作用、默认值与启动期守�
 ## 联网搜索与 MCP
 
 | 变量 | 默认 | 作用 |
-|---|---|---|
+| --- | --- | --- |
 | `TAVILY_API_KEY` | 空 | 搜索工具的 API Key；占位值视为未配置（见「认证、会话与 Cookie」末段） |
 | `MCP_SERVERS` | 空 | MCP server 声明，分号分隔 |
 | `MCP_TOOL_TIMEOUT_SECONDS` | `30` | 单个 MCP 工具调用的超时（秒），取值 1–600 |
@@ -106,7 +106,7 @@ local=stdio:/usr/local/bin/my-mcp-server --port 8080
 ## 数据库
 
 | 变量 | 默认 | 作用 |
-|---|---|---|
+| --- | --- | --- |
 | `DATABASE_URL` | `postgresql+asyncpg://bennett:bennett@127.0.0.1:5432/bennett` | 连接串，只接受 `postgresql+asyncpg://` |
 | `DATABASE_POOL_SIZE` | `10` | 连接池常驻连接数，下限 1 |
 | `DATABASE_MAX_OVERFLOW` | `10` | 池满后允许临时新建的连接数，0 = 不允许溢出 |
@@ -129,7 +129,7 @@ local=stdio:/usr/local/bin/my-mcp-server --port 8080
 ## Redis
 
 | 变量 | 默认 | 作用 |
-|---|---|---|
+| --- | --- | --- |
 | `REDIS_URL` | `redis://127.0.0.1:6379/0` | 连接串 |
 | `REDIS_KEY_PREFIX` | `bennett` | 所有键的公共前缀 |
 | `REDIS_CONNECT_TIMEOUT` | `2` | 建连超时（秒） |
@@ -150,7 +150,7 @@ local=stdio:/usr/local/bin/my-mcp-server --port 8080
 只服务沙箱产物：机器销毁前把 workspace 打包导出到这里，再按预签名 URL 提供下载（唯一用法见 `app/services/sandbox/artifacts.py`）。没开沙箱时整段可以留空。
 
 | 变量 | 默认 | 作用 |
-|---|---|---|
+| --- | --- | --- |
 | `S3_ENDPOINT_URL` | 空 | S3 API 地址，如 `http://127.0.0.1:9000`（RustFS / MinIO）；留空 = boto3 的默认 AWS 端点 |
 | `S3_REGION` | `us-east-1` | 签名 region，与桶实际 region 不一致会被拒为 `AuthorizationHeaderMalformed` |
 | `S3_ACCESS_KEY` | 空 | access key，与 secret 成对出现 |
@@ -171,7 +171,7 @@ local=stdio:/usr/local/bin/my-mcp-server --port 8080
 ## 认证、会话与 Cookie
 
 | 变量 | 默认 | 作用 |
-|---|---|---|
+| --- | --- | --- |
 | `AUTH_SECRET` | 占位值 | 令牌签名密钥 + API Key 加密密钥 |
 | `AUTH_COOKIE_NAME` | `bennett_session` | 会话 cookie 名 |
 | `AUTH_COOKIE_SECURE` | `false` | cookie 是否只走 HTTPS |
@@ -186,7 +186,7 @@ local=stdio:/usr/local/bin/my-mcp-server --port 8080
 ### CORS 与来源白名单
 
 | 变量 | 默认 | 作用 |
-|---|---|---|
+| --- | --- | --- |
 | `CORS_ALLOWED_ORIGINS` | 空 | 逗号分隔的允许来源 |
 | `CORS_ALLOW_CREDENTIALS` | `false` | 是否允许浏览器携带 cookie |
 
@@ -211,7 +211,7 @@ python3 -c 'import secrets; print(secrets.token_urlsafe(48))'
 ## 限流与可信代理
 
 | 变量 | 默认 | 作用 |
-|---|---|---|
+| --- | --- | --- |
 | `CHAT_RATE_LIMIT_PER_MINUTE` | `30` | 单账号每分钟的对话/标题请求数 |
 | `AUTH_RATE_LIMIT_PER_MINUTE` | `10` | 单来源 IP 每分钟的登录/注册数 |
 | `CHANGE_PASSWORD_RATE_LIMIT_PER_MINUTE` | `5` | 单账号每分钟的改密请求数 |
@@ -234,7 +234,7 @@ python3 -c 'import secrets; print(secrets.token_urlsafe(48))'
 ## 沙箱
 
 | 变量 | 默认 | 作用 |
-|---|---|---|
+| --- | --- | --- |
 | `SANDBOX_ENABLED` | `false` | 总开关 |
 | `SANDBOX_PROVIDER` | `opensandbox` | 目前只有这一个取值 |
 | `SANDBOX_SERVER_URL` | `http://127.0.0.1:8080` | OpenSandbox server 地址 |
@@ -263,7 +263,7 @@ python3 -c 'import secrets; print(secrets.token_urlsafe(48))'
 ## 跨设备同步配额
 
 | 变量 | 默认 | 作用 |
-|---|---|---|
+| --- | --- | --- |
 | `SYNC_PUSH_MAX_ROWS` | `200` | 单次 push 最多携带的行数（会话 + 消息合计），上限 2000 |
 | `SYNC_PULL_MAX_ROWS` | `500` | 单次 pull **每个数据流**最多返回的行数，上限 5000 |
 | `SYNC_PULL_MAX_BYTES` | `8388608` | 单次 pull 响应里消息 payload 的累计上限（8 MB） |
@@ -292,7 +292,7 @@ python3 -c 'import secrets; print(secrets.token_urlsafe(48))'
 ## 指标、API 文档与日志
 
 | 变量 | 默认 | 作用 |
-|---|---|---|
+| --- | --- | --- |
 | `METRICS_ENABLED` | `false` | 是否暴露 `/api/metrics`（Prometheus 文本格式） |
 | `ENABLE_API_DOCS` | 空 | 是否暴露 `/docs`、`/redoc`、`/openapi.json` |
 | `LOG_LEVEL` | `INFO` | `CRITICAL`/`ERROR`/`WARNING`/`INFO`/`DEBUG`，配错退回 INFO |
@@ -315,7 +315,7 @@ python3 -c 'import secrets; print(secrets.token_urlsafe(48))'
 以下情况进程直接起不来。这些检查全部在启动期完成，不会等到第一条请求才暴露。
 
 | 触发条件 | 结果 | 依据 |
-|---|---|---|
+| --- | --- | --- |
 | `APP_ENV` 不在四个白名单值内 | 启动失败 | `settings.py:_normalise_app_env` |
 | `DATABASE_URL` 不以 `postgresql+asyncpg://` 开头 | 启动失败 | `settings.py:_require_postgres_driver` |
 | `S3_BUCKET` 不是小写 DNS 名（3–63 位） | 启动失败 | `settings.py:_validate_bucket_name` |

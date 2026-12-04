@@ -16,7 +16,7 @@ HttpOnly Cookie 会话。这页给的是接口面的契约与约定：路径、�
 ### auth（`app/api/auth.py`）
 
 | 方法 | 路径 | 认证 | 限流 | 说明 |
-|---|---|---|---|---|
+| --- | --- | --- | --- | --- |
 | POST | `/api/auth/register` | 无 | IP 桶 | 邮箱 + 密码（≥8 位）。恒返回 202，不泄露邮箱是否存在 |
 | POST | `/api/auth/login` | 无 | IP 桶 | **表单编码**（`username` / `password`），成功 204 + Set-Cookie |
 | POST | `/api/auth/logout` | Cookie | 无 | 删服务端会话行并清 cookie。需有效会话，重复调用返回 401，客户端按 401 视为已登出 |
@@ -29,7 +29,7 @@ HttpOnly Cookie 会话。这页给的是接口面的契约与约定：路径、�
 ### chat（`app/api/chat.py`）
 
 | 方法 | 路径 | 认证 | 限流 | 说明 |
-|---|---|---|---|---|
+| --- | --- | --- | --- | --- |
 | GET | `/api/models` | Cookie | 无 | 可用模型列表（含窗口、思考等级、默认项） |
 | POST | `/api/chat/title` | Cookie | 账号桶 | 由首条提示词生成会话标题，失败回退截断首行 |
 | POST | `/api/chat` | Cookie | 账号桶 | SSE 流式对话 |
@@ -37,7 +37,7 @@ HttpOnly Cookie 会话。这页给的是接口面的契约与约定：路径、�
 ### capabilities（`app/api/capabilities.py`）
 
 | 方法 | 路径 | 认证 | 限流 | 说明 |
-|---|---|---|---|---|
+| --- | --- | --- | --- | --- |
 | GET | `/api/capabilities` | Cookie | 无 | 运行时能力快照：实际装配的工具、是否可联网、是否可跑代码、MCP server 状态、权限目录与预设 |
 
 要求登录：能力清单暴露服务端装了哪些工具，属于部署信息。
@@ -45,7 +45,7 @@ HttpOnly Cookie 会话。这页给的是接口面的契约与约定：路径、�
 ### sandbox（`app/api/sandbox.py`）
 
 | 方法 | 路径 | 认证 | 限流 | 说明 |
-|---|---|---|---|---|
+| --- | --- | --- | --- | --- |
 | POST | `/api/sandbox/heartbeat` | Cookie | 无 | 刷新「客户端还在」标记，恒 204 |
 | GET | `/api/sandbox/status` | Cookie | 无 | 该用户最近一条租约的状态；没有过机器时 404 |
 | GET | `/api/sandbox/artifacts` | Cookie | 无 | 产物清单 + 预签名下载直链（没有产物时 200 + 空列表；未启用执行环境时 404） |
@@ -57,7 +57,7 @@ HttpOnly Cookie 会话。这页给的是接口面的契约与约定：路径、�
 ### sync（`app/api/sync.py`）
 
 | 方法 | 路径 | 认证 | 限流 | 说明 |
-|---|---|---|---|---|
+| --- | --- | --- | --- | --- |
 | POST | `/api/sync/push` | Cookie | 账号桶 | 批量推送会话与消息，逐行接受或拒绝，幂等 |
 | GET | `/api/sync/pull` | Cookie | 账号桶 | 按不透明游标增量拉取，无变化时长轮询 |
 
@@ -66,7 +66,7 @@ HttpOnly Cookie 会话。这页给的是接口面的契约与约定：路径、�
 整个 router 挂在 `current_admin`（未登录 401，role < admin 403）。
 
 | 方法 | 路径 | 额外权限 | 说明 |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | GET | `/api/admin/providers` | admin | 提供商列表（API Key 只回掩码） |
 | GET | `/api/admin/provider-presets` | admin | 内置厂商预设目录（静态） |
 | POST | `/api/admin/providers` | admin | 新增提供商，地址当场做 SSRF 校验 |
@@ -89,7 +89,7 @@ HttpOnly Cookie 会话。这页给的是接口面的契约与约定：路径、�
 ### ops（`app/api/ops.py`）
 
 | 方法 | 路径 | 认证 | 说明 |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | GET | `/health` | 无 | 存活探针，不碰数据库与上游 |
 | GET | `/health/ready` | 无 | 就绪探针：database / redis / storage / provider_keys 逐项 |
 | GET | `/api/metrics` | 无（默认关闭） | Prometheus 文本格式；`METRICS_ENABLED=false` 时返回 404 |
@@ -113,7 +113,7 @@ HttpOnly Cookie 会话。这页给的是接口面的契约与约定：路径、�
 ### 限流
 
 | 桶 | 键 | 默认配额 | 端点 |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | 认证 | 来源 IP + 路径末段（login 与 register 分桶） | 10 / 分钟 | `/api/auth/login`、`/register` |
 | 对话 | `user:<id>` | 30 / 分钟 | `/api/chat`、`/api/chat/title` |
 | 改密 | `user:<id>` | 5 / 分钟 | `/api/auth/change-password` |
@@ -149,7 +149,7 @@ X-RateLimit-Reset: 12
 ### `ChatRequest`（`app/schemas/chat.py`）
 
 | 字段 | 约束 | 说明 |
-|---|---|---|
+| --- | --- | --- |
 | `model` | ≤300 字符，空白视作未指定 | 必须在白名单里，否则 400 |
 | `reasoning_effort` | ≤32 字符，字符集 `[A-Za-z0-9._-]` | 必须在该模型声明的等级内，否则 400 |
 | `messages` | 1..100 条 | 首条必须 user、严格交替、末条 user（续跑时可为带 `tool_calls` 的 assistant） |
@@ -157,6 +157,7 @@ X-RateLimit-Reset: 12
 | `session_id` | `sess_` 前缀，≤64 字符 | 会话标识，不是身份 |
 | `permissions` | ≤32 个键 | 本会话授予的权限；`null`/缺失用默认 `read` + `network`，`[]` 表示不预授权；未知键 422 |
 | `approvals` | ≤50 条 | `tool_call_id → bool`；id 必须出现在历史里 |
+| `approval_token` | 可选 | 上一轮 `approval_required` 事件签发的 HMAC 回执；**带 `approvals` 时必须回落款**，否则 200 流里回 `error` 且不执行任何工具 |
 
 消息内容上限：`content` 32000 字符、`thinking` 64000 字符、历史总量 400000 字符。
 `ChatMessage.role` 只允许 `user` / `assistant`——`system` 会被插进历史，
@@ -197,13 +198,13 @@ data: {"type":"content","delta":"你"}
 ### 事件类型
 
 | `type` | 关键字段 | 何时发 |
-|---|---|---|
+| --- | --- | --- |
 | `content` | `delta` | 正文增量 |
 | `thinking` | `delta` | 思考过程增量 |
 | `tool_call` | `tool_call_id`、`tool_name`、`args`（字符串） | 工具开始调用 |
 | `tool_result` | `result`、`outcome` | 工具返回；`outcome` ∈ success/failed/denied/interrupted |
 | `clarification` | `question`、`options`、`allow_custom_input` | 模型发起澄清提问 |
-| `approval_required` | `tool_calls[]`（含 `description`、`risk_level`、`permissions`、`permission_labels`） | 有调用待批准，本轮到此结束 |
+| `approval_required` | `tool_calls[]`（含 `description`、`risk_level`、`permissions`、`permission_labels`）、`approval_token` | 有调用待批准，本轮到此结束；`approval_token` 是续跑凭据 |
 | `fallback` | `from_model`、`to_model`、`reason` | 已切到备用模型 |
 | `compaction` | `strategy`、`digest_kind`、`dropped_messages`、`truncated_messages`、`used_tokens_before/after`、`limit_tokens` | 本轮开始前做过压缩 |
 | `usage` | `context_tokens`、`context_window`、`context_limit_tokens`、`output_tokens`、`cache_read_tokens`、`timing` | 流结束前；上游没报就不发 |
@@ -235,19 +236,25 @@ X-Accel-Buffering: no
 
 审批在 SSE 上分两段。首轮以 `approval_required` 结束，客户端把 `tool_calls` 原样持久化
 （含 `tool_call_id`、`args` 与 `permissions`）。用户决定后，客户端把历史、
-`approvals: {tool_call_id: bool}` 与更新后的 `permissions: string[]` 一起回传。
+`approvals: {tool_call_id: bool}`、事件里带回来的 `approval_token` 与更新后的
+`permissions: string[]` 一起回传。
 「本次会话允许」把该调用需要的权限并入会话权限；只批准一次的调用靠
 `tool_call_approved` 放行，不改变后续调用的授权。
 
 服务端只看历史形状，不看客户端声明：历史里「有调用、无结果」的 id 才需要决定，
 **缺失的一律按拒绝处理**。权限键由服务端目录校验，未知键 422。
 
+`approval_token` 是对 `(user_id, 本次待批的 id 集合)` 的 HMAC（`app/services/approval_token.py`）：
+没有它，客户端自己拼一条含工具调用的历史 + `approvals{id: true}` 就能让闸门放行——闸门只看
+`ctx.tool_call_approved`，分辨不出那是用户点的还是编的。验不过时本轮以 `error` 结束，
+提示「审批信息已失效，请重新发起这一轮对话」，不执行任何工具。
+
 ## 错误映射
 
 ### HTTP 层
 
 | 状态码 | 何时 | `detail` 形状 |
-|---|---|---|
+| --- | --- | --- |
 | 400 | 请求不合法（模型不在白名单、思考等级不支持、游标不认识、改密凭据错） | 中文句子或 `CODE_原因` |
 | 401 | 没有有效登录态 | `Unauthorized` |
 | 403 | 权限不够、跨站请求被拒、注册已关闭 | 中文句子 |
@@ -295,7 +302,7 @@ cookie 类型的 `APIKeyCookie` 安全方案，并给除公开端点外的所有
 ## 兼容策略
 
 | 变更 | 兼容做法 |
-|---|---|
+| --- | --- |
 | SSE 事件新增字段 | 客户端按 `type` 分派，新字段忽略即可；服务端新增字段一律带默认值（`fallback.reason` 就是这样，老服务端不带时前端按「未说明的原因」处理） |
 | SSE 新增事件类型 | 老客户端落到默认分支忽略；不要复用已有 `type` 改语义 |
 | 事件字段删除 | 先废弃一个版本再删 |

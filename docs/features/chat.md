@@ -3,6 +3,8 @@ title: 对话与流式事件
 description: 一轮对话怎么跑：服务端无状态、SSE 分帧、全部事件类型、审批续跑与三段超时边界。
 ---
 
+# 对话与流式事件
+
 `POST /api/chat` 是唯一的对话入口。它返回一条 SSE 流，流里是类型化事件；服务端不留会话状态，历史每轮由客户端全量回放。
 
 ## 服务端无状态，客户端持有历史
@@ -52,7 +54,7 @@ data: {"type":"done"}
 响应头有两处特殊处理：
 
 | 头 | 原因 |
-|---|---|
+| --- | --- |
 | `X-Accel-Buffering: no` | 否则反向代理会把流式输出攒成一整块，用户看不到逐字输出 |
 | 删掉 `Connection: keep-alive` | sse-starlette 在合并响应头后仍无条件写入该头，HTTP/2 禁止它，网关会重置流 |
 
@@ -67,7 +69,7 @@ data: {"type":"done"}
 判别键是 `type`，契约在 `app/schemas/events.py`。下表按前端要做的动作排列：
 
 | `type` | 关键字段 | 前端动作 |
-|---|---|---|
+| --- | --- | --- |
 | `thinking` | `delta` | 追加到思考块；第一次收到时记思考起点 |
 | `content` | `delta` | 追加到正文；正文与思考是两块，不混排 |
 | `tool_call` | `tool_call_id`、`tool_name`、`args` | 插入一条「运行中」的工具记录；同 id 不重复插入 |
@@ -130,7 +132,7 @@ SSE 是单向的，服务端无状态，所以「等用户点批准」不能靠�
 `error` 事件的 `code` 只有三个取值，`retryable` 只决定客户端是否显示重试按钮：
 
 | `code` | 含义 | 可重试 |
-|---|---|---|
+| --- | --- | --- |
 | `context_overflow` | 上下文超限，重试必败 | false |
 | `model_unavailable` | 模型已停用或不存在 | false |
 | `internal_error` | 服务端自身出错（附错误编号） | true |
@@ -160,7 +162,7 @@ SSE 是单向的，服务端无状态，所以「等用户点批准」不能靠�
 ## 三段超时边界
 
 | 边界 | 值 | 位置 | 语义 |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | 单轮总时长 | 600 秒 | `chat_service.TOTAL_STREAM_BUDGET_SECONDS` | 本轮对话的总体上界。超时中止并提示「生成超时，请重试」 |
 | 上游空闲超时 | 120 秒 | `MODEL_UPSTREAM_TIMEOUT` | 多久没收到**数据**就放弃。不是总时长，长流式输出不会被切断 |
 | 单次 send 超时 | 30 秒 | `chat.py:SSE_SEND_TIMEOUT_SECONDS` | 半开连接的兜底，防止 `await send` 无限阻塞占着上游额度 |

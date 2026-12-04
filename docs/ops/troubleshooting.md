@@ -10,7 +10,7 @@ description: 启动自检、认证、上游、沙箱、同步、限流的真实�
 ## 启动与配置
 
 | 症状 | 原因 | 验证 | 处理 |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | 启动即退出，日志有 `提示词自检失败，服务不会启动` | `prompts/` 下的 Jinja 模板编译不过，或系统提示词渲染成空串（`PromptTemplateError`） | `grep -n "提示词自检失败" 日志`；`uv run python -c "from app.prompts import prompt_manager; print(prompt_manager.validate_templates())"` | 按错误里点名的模板与行号改 `prompts/system_prompt.jinja`；渲染成空串通常是把内容写进了 Jinja 注释 |
 | 启动即退出，日志有 `数据库结构已漂移` | 模型里有这些列、库里没有。`sql/init.sql` 的 `CREATE TABLE IF NOT EXISTS` 对既有表不会加列 | `grep -n "数据库结构已漂移" 日志`，错误里直接给了可复制的 `ALTER TABLE` | 开发库：`docker compose down -v && docker compose up -d postgres`；生产：手工执行错误里列出的 ALTER 语句 |
 | 启动即退出，`生产环境必须设置强随机 AUTH_SECRET` | `APP_ENV=production` 且 `AUTH_SECRET` 是占位值、含占位词，或长度 < 32 | `grep -n "AUTH_SECRET" 日志`；`python -c "import secrets; print(secrets.token_urlsafe(48))"` | 换成 ≥32 字符的强随机串。注意：换 `AUTH_SECRET` 会让已加密的提供商 API Key 解不开，需到管理后台重填 |
@@ -26,7 +26,7 @@ description: 启动自检、认证、上游、沙箱、同步、限流的真实�
 ## 认证、权限与跨域
 
 | 症状 | 原因 | 验证 | 处理 |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | `/api/auth/me` 返回 401 | 没有有效登录态（会话 cookie 缺失或过期） | `curl -i -s -X POST localhost:8000/api/auth/login -d 'username=a@example.com&password=...'` 看有没有 `Set-Cookie`；`curl -i -s localhost:8000/api/auth/me -b cookie.txt` | 重新登录。注意登录必须发**表单编码**，发 JSON 会 422 |
 | 登录返回 204，但下一个请求 401 | cookie 被浏览器丢弃：`SameSite=None` 没配 `Secure`；或 `AUTH_COOKIE_SECURE=true` 而本地是 http | 浏览器 devtools 看 cookie 的 `SameSite` 与 `Secure` 列 | 本地 http 调试：把 `CORS_ALLOW_CREDENTIALS` 设为 `false`（SameSite 自动回落 `lax`）或显式 `AUTH_COOKIE_SAMESITE=lax`，再设 `AUTH_COOKIE_SECURE=false`；跨站部署则开 HTTPS 并设 `AUTH_COOKIE_SECURE=true` + `CORS_ALLOW_CREDENTIALS=true` |
 | 管理后台接口返回 403，提示 `需要管理员权限` | 登录了但角色不够（`role >= admin`） | `curl -s localhost:8000/api/auth/me -b cookie.txt`，看 `role` 字段 | `uv run python scripts/seed_admin.py --email admin@example.com --promote`；或由 superadmin 在后台改角色 |
@@ -37,7 +37,7 @@ description: 启动自检、认证、上游、沙箱、同步、限流的真实�
 ## 模型与对话
 
 | 症状 | 原因 | 验证 | 处理 |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | 对话返回 503 `管理员尚未启用任何模型` | 后台一个启用模型都没有（不会回退到 `MODEL_NAME`） | `curl -s localhost:8000/api/models -b cookie.txt`，列表为空就是这个原因；这个 503 只进响应体，不进日志 | 在管理后台启用模型并设默认 |
 | 对话报 `服务暂时不可用，请重试` | 上游 5xx 或超时。`MODEL_UPSTREAM_TIMEOUT` 默认 120 秒，是**空闲**超时不是总时长 | SSE 文案末尾带错误编号；`grep -n "流式生成异常\|上游瞬时失败" 日志` 按 `error_id` 对上 | 看上游网关本身；调 `MODEL_UPSTREAM_TIMEOUT` 或换模型 |
 | 对话报 `上游认证配置问题` | 上游 401/403：key 错、没发 Authorization、或换了 `AUTH_SECRET` | `curl -s localhost:8000/health/ready` 看 `provider_keys`；管理后台看该提供商是否显示「未设置密钥」 | 重填 API Key；确认该模型在库中处于启用状态 |
@@ -50,10 +50,10 @@ description: 启动自检、认证、上游、沙箱、同步、限流的真实�
 ## 沙箱
 
 | 症状 | 原因 | 验证 | 处理 |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | 模型回复 `当前执行环境资源已满，请稍后再试。` | 全局并发到 `SANDBOX_MAX_CONCURRENT`（默认 12），或该用户已占用 `SANDBOX_MAX_PER_USER`（默认 1） | `grep -n "沙箱命令执行失败" 日志`，类型名是 `SandboxCapacityError` | 等回收；或临时调大上限。容量保护不排队，超限直接拒绝。日志只记类型名：区分「该用户已满」与「全局池满」要数 `sandbox_lease` 里未结束的行 |
 | 租约卡在 `destroying`，机器没被拆 | 回收条件 UPDATE 抢占后进程崩了；`destroying` 超过 `DESTROYING_STALE_SECONDS` 才允许重抢 | 查 `sandbox_lease` 表 `state='destroying'` 的行与 `destroying_since` | 确认回收循环在跑（`grep -n "沙箱回收一轮" 日志`）；等重试门槛到期，或手工把状态改回 `destroy_failed` 让回收接手 |
-| 回收循环不工作 | 回收任务没起：它跟 API 共用同一个事件循环，`main.py` 的 `_run_all` 一起拉起 | `grep -n "沙箱回收循环启动" 日志`；`grep -n "沙箱回收一轮" 日志` | 用 `python main.py` 启动（不要单独跑 uvicorn）；检查是否只有 API 进程没有回收进程 |
+| 回收循环不工作 | 回收任务没起：它挂在 `app.server:lifespan` 里，与 API 共用同一个事件循环，启动失败或启动被跳过时都不会有 | `grep -n "沙箱回收循环启动" 日志`；`grep -n "沙箱回收一轮" 日志` | 先看启动阶段有没有异常（回收是 lifespan 的一部分，起不来通常意味着更早的错误）；确认没有另一个进程持着 `sandbox:reaper:leader` 租约 |
 | 日志有 `回收：租约卡在 provisioning` | 建机过程未完成，控制面可能中途崩溃 | 查 `sandbox_lease` 表 `state='provisioning'` 且创建时间很早的行 | 该租约已被标记失败待人工核对；需人工确认 provider 侧是否留有机器 |
 | 日志有 `回收：销毁失败` | provider 拒绝销毁 | `grep -n "回收：销毁失败" 日志`，后面带 lease id | 查 OpenSandbox server 是否可达（`SANDBOX_SERVER_URL`）；失败不是终态，下一轮会重试 |
 | 心跳不生效，机器被提前回收 | 心跳写 Redis 失败，或用户页面已关闭 | `grep -n "沙箱心跳写入失败" 日志`；回收侧看到的是 `回收：读取心跳失败，跳过` | 修 Redis 连通性；注意心跳只证明「客户端还在」，活动（`last_activity`）证明机器还在被用 |
@@ -61,7 +61,7 @@ description: 启动自检、认证、上游、沙箱、同步、限流的真实�
 ## 同步
 
 | 症状 | 原因 | 验证 | 处理 |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | 同步 push 返回 400，`code=too_many_rows` | 单次 push 超过 `SYNC_PUSH_MAX_ROWS`（默认 200 行，会话 + 消息合计） | 响应体 `detail` 末尾带 `（code=too_many_rows）`；服务端不为此打日志 | 客户端分批推 |
 | 同步 pull 返回 400，`code=invalid_cursor` | 游标格式不对或为负 | 响应体 `detail` 末尾带 `（code=invalid_cursor）` | 客户端丢弃游标，重拉全量 |
 | 同步 pull 返回 410，`code=resync_required` | 游标版本超过服务端当前版本（服务端数据被重置过） | 响应体 `detail` 末尾带 `（code=resync_required）` | 客户端丢弃游标全量重拉。410 与 400 对客户端动作相同：丢弃游标重拉 |
@@ -72,7 +72,7 @@ description: 启动自检、认证、上游、沙箱、同步、限流的真实�
 ## 限流与依赖
 
 | 症状 | 原因 | 验证 | 处理 |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | 收到 429，响应头有 `Retry-After` | 触发限流。对话按账号（`CHAT_RATE_LIMIT_PER_MINUTE`，默认 30）、认证按来源 IP（默认 10）、同步单独一桶（默认 120）、改密单独一桶（默认 5） | `curl -i -s ...` 看 `Retry-After` 与 `X-RateLimit-Remaining` | 退避重试；配额是每分钟窗口。`0` 表示不限流 |
 | 所有用户被算成同一个来源，登录全被限流 | 部署在反代之后但没配 `TRUSTED_PROXY_IPS` | 启动日志有 `认证限流按 client.host 计数` | 同时配 `TRUSTED_PROXY_HEADERS` 与 `TRUSTED_PROXY_IPS`；只配标头不配网段等于「谁来都信」，限流器会 fail closed 不采信标头 |
 | 限流配额像是被放大 | Redis 不可用时降级成进程内计数，配额乘以实例数 | 日志有 `Redis 限流不可用，降级模式=`；`redis_unavailable_total` 增长 | 修 Redis；或改 `RATE_LIMIT_ON_REDIS_ERROR` 为 `fail_closed`（牺牲可用性换确定性）/ `fail_open` |
@@ -84,7 +84,7 @@ description: 启动自检、认证、上游、沙箱、同步、限流的真实�
 ## 前端与文档站
 
 | 症状 | 原因 | 验证 | 处理 |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | 前端页面空白，控制台报 404 | Vite dev server 没起，或 `/api` 代理打错后端端口 | `cd frontend && npm run dev`；devtools 网络面板看请求 URL | 代理目标是 `http://127.0.0.1:8000`；确认后端在跑 |
 | 前端 401 循环，登录后立刻被登出 | 同源代理没生效，前端直连了别的地址 | devtools 看请求是发到 5173 还是 8000 | 确认 `vite.config.js` 的 `server.proxy` 仍配着 `/api`；生产用反代把 `/api` 与静态资源收到同一域名 |
 | `npm run build` 报类型错误 | TypeScript 编译不过 | `cd frontend && npm run typecheck` | 修类型；`npm run build` 会先跑 `tsc --noEmit`，所以类型错误会挡住构建 |
@@ -94,7 +94,7 @@ description: 启动自检、认证、上游、沙箱、同步、限流的真实�
 ## 通用排查动作
 
 | 动作 | 命令 |
-|---|---|
+| --- | --- |
 | 看关联 ID | 响应头 `X-Request-ID`；日志行的 `[request_id]` 字段 |
 | 看当前依赖状态 | `curl -s localhost:8000/health/ready \| python -m json.tool` |
 | 看指标 | `curl -s localhost:8000/api/metrics`（需 `METRICS_ENABLED=true`） |

@@ -56,7 +56,7 @@ Bennett Agent 不是「调用一次模型返回一段文本」的演示，而是
 ## 文档地图
 
 | 你想做的事 | 从这里开始 |
-|---|---|
+| --- | --- |
 | 把项目在本地跑起来 | [环境准备](/guide/prerequisites) → [本地运行](/guide/quickstart) |
 | 了解每个功能怎么用 | [功能总览](/features/) |
 | 看一轮对话在系统里怎么流动 | [一轮对话的链路](/design/request-lifecycle) |
@@ -68,7 +68,7 @@ Bennett Agent 不是「调用一次模型返回一段文本」的演示，而是
 ## 技术栈
 
 | 层 | 技术 |
-|---|---|
+| --- | --- |
 | 后端 | Python 3.10+、FastAPI、PydanticAI、LiteLLM、SQLAlchemy (asyncpg)、uv |
 | 前端 | React 19、Vite、TypeScript、Tailwind CSS 4、zustand、Dexie (IndexedDB) |
 | 数据层 | PostgreSQL 17、Redis 7（限流计数 / 业务缓存 / 会话热缓存）、S3 协议对象存储 |

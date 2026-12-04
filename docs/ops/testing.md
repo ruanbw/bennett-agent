@@ -12,7 +12,7 @@ description: 零基础设施的后端测试怎么跑、tests/ 与 quality/tests/
 ### 原则
 
 | 原则 | 做法 | 反例（不要写） |
-|---|---|---|
+| --- | --- | --- |
 | 不连数据库 | 直接调用服务层 / 路由处理函数，把 session、provider、redis 传替身 | 起一个 TestClient 连真库跑迁移 |
 | 不连真实 Redis | `tests/conftest.py` 注入进程内 fakeredis | 依赖本机 6379 上有 Redis |
 | 不打真实模型 | 替身上游客户端或事件生成器 | 在用例里真的调一次 LiteLLM |
@@ -33,7 +33,7 @@ description: 零基础设施的后端测试怎么跑、tests/ 与 quality/tests/
 
 `pyproject.toml` 里三条 pytest 配置值得记住：
 
-- `addopts = "-q -n auto"`：默认并行（pytest-xdist）。调试单个用例或要用 `--pdb` 时加 `-n0`。
+- `addopts = "-q -n auto --cov=app --cov-report=term"`：默认并行（pytest-xdist）并打印覆盖率。调试单个用例或要用 `--pdb` 时加 `-n0`。
 - `asyncio_mode = "auto"`：异步用例直接写 `async def`，不用逐个包 `asyncio.run`。
 - `asyncio_default_*_loop_scope = "session"`：整个会话共用一个事件循环。`app/db/base.py` 的 engine 是模块级单例，连接池里的 asyncpg 连接绑在创建它的事件循环上；「每个测试一个循环」会让第二个用例拿到上一个循环的连接，报 `Future attached to a different loop`——而那个报错发生在任何断言之前，看起来像「测试框架坏了」。
 
@@ -76,7 +76,7 @@ vitest 跑的是 **node 环境的纯逻辑测试**：`environment: 'node'`，`in
 `.github/workflows/ci.yml` 有四个 job：
 
 | job | 跑什么 | 要不要服务 |
-|---|---|---|
+| --- | --- | --- |
 | `backend` | `ruff check` → `ruff format --check` → `uvx pyright` → `pytest`（含覆盖率地板） | 不需要任何 service（零基础设施） |
 | `quality` | `pytest quality/tests -q` | 不要任何服务 |
 | `frontend` | lint → typecheck → test → build | 只要 Node |
@@ -87,7 +87,7 @@ vitest 跑的是 **node 环境的纯逻辑测试**：`environment: 'node'`，`in
 ## 不测什么
 
 | 不测 | 原因 | 改用什么 |
-|---|---|---|
+| --- | --- | --- |
 | 真实模型调用 | 花钱、慢、会漂移 | `quality/` 的 `--driver openai` 是发版前的人工动作；框架自测用 `--driver scripted` |
 | 真实沙箱隔离 | 需要容器运行时 | `scripts/smoke_sandbox.py` 是端到端冒烟，不在 CI |
 | 真实 Postgres / Redis / S3 行为 | 测试基座刻意不依赖它们，避免「跑个测试还要起环境」 | 用例只测逻辑；真实 SQL 语义由建库脚本与人工冒烟覆盖 |
@@ -99,7 +99,7 @@ vitest 跑的是 **node 环境的纯逻辑测试**：`environment: 'node'`，`in
 ## 新增测试落点
 
 | 你改的东西 | 测试放哪 | 命名 |
-|---|---|---|
+| --- | --- | --- |
 | 后端服务层 / 路由 | `tests/` | `test_<单元>.py` |
 | 评测框架（判分器、执行器、调优、安全、报告） | `quality/tests/` | `test_quality_<部件>.py` |
 | 前端纯逻辑 | `frontend/src/**/` 与 `admin-frontend/src/**/` | `<模块名>.test.ts`（与源文件同目录同名） |
@@ -107,8 +107,7 @@ vitest 跑的是 **node 环境的纯逻辑测试**：`environment: 'node'`，`in
 
 后端用例用 `async def` 直接写断言；前端用例只测纯逻辑，依赖浏览器环境的部分不写。
 
-`pytest` 配置里带了 `--cov=app --cov-fail-under=70`：这不是目标值，是「别继续往下掉」的
-地板（当前实测 74%）。大量用例刻意不连库，新增模块会把比例拉低，所以门槛留了余量。
+覆盖率地板 `--cov-fail-under=70` 只在 CI 的命令里（`uv run pytest --cov-fail-under=70`），**不在** `addopts`：写进配置的话，本地跑单个测试文件覆盖不到全仓也会失败。这不是目标值，是「别继续往下掉」的地板（当前实测 74%）。大量用例刻意不连库，新增模块会把比例拉低，所以门槛留了余量。
 
 ## Lint 与格式
 

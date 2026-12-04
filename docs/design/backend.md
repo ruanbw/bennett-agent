@@ -24,7 +24,7 @@ description: 各层职责与禁止边界、抽出 runtime 的理由、启动与�
 一轮对话的完整流程在这里，但每个模块只负责一件事：
 
 | 模块 | 职责 |
-|---|---|
+| --- | --- |
 | `chat_service.py` | 一轮对话的编排：预算 → 压缩 → 装配 → 流式 → 重试 → 容灾 → 事件产出 |
 | `agent_factory.py` | 唯一的 Agent 装配点；对话 / 标题 / 摘要共用它 |
 | `context_compaction.py` | 两级压缩（截断超长单条 → 折叠早期轮次） |
@@ -32,7 +32,7 @@ description: 各层职责与禁止边界、抽出 runtime 的理由、启动与�
 | `chat_history.py` | 客户端回放历史 → pydantic-ai 消息序列 |
 | `event_translation.py` | pydantic-ai 流事件 → 聊天事件 |
 | `approval_flow.py` | 待审批请求 → 前端事件；客户端决定 → 续跑结果 |
-| `auth.py` | cookie 会话后端与 `current_active_user` / `current_admin` 依赖（唯一 import FastAPI 的服务模块）|
+| `auth.py` | cookie 会话后端与 `current_active_user` / `current_admin` 依赖（唯一 import FastAPI 的服务模块） |
 | `model_service/*` | 提供商与模型的读写、上游同步、模型解析、出站守卫 |
 | `sandbox/*` | 租约状态机、provider 适配、回收循环、产物导出 |
 | `sync_service.py` | 服务端权威版本号、push/pull |
@@ -130,7 +130,7 @@ runtime 只定义规则与最小接口（`ToolCatalog` 就是一个 `describe(na
 `add_middleware` 的**注册序与执行序相反**：最后注册的在最外层、最先看到请求。`app/server.py:384` 起按这个顺序注册，所以实际执行是自外向内：
 
 | 层 | 中间件 | 为什么在这个位置 |
-|---|---|---|
+| --- | --- | --- |
 | 1（最外） | `SecurityHeadersMiddleware` | 最后注册，因此连 CORS 与限流产生的错误响应也带安全头。HSTS 跟随 `AUTH_COOKIE_SECURE`：cookie 标了 `Secure` 才说明部署确实走 HTTPS |
 | 2 | `RequestContextMiddleware` | 生成 `request_id` 并写进 `scope["state"]`，所以第 1 层之外的 413/403/500 都能带 `X-Request-ID` |
 | 3 | `CORSMiddleware` | 在指标之外，OPTIONS 预检被它直接应答、不会进入指标 |
@@ -145,7 +145,7 @@ runtime 只定义规则与最小接口（`ToolCatalog` 就是一个 `describe(na
 `app/server.py` 的 `lifespan` 按固定顺序执行，失败的处理各不相同：
 
 | 步骤 | 失败后果 | 位置 |
-|---|---|---|
+| --- | --- | --- |
 | 1. 提示词自检（编译全部模板 + 渲染一次系统提示词） | **中止启动** | `validate_prompts()` |
 | 2. 建表（执行 `sql/init.sql` + 逐列比对） | **中止启动** | `verify_schema_at_head()` |
 | 3. 提供商引导（库里没有提供商时用环境变量建一条默认网关） | 告警，继续 | `seed_default_provider()` |

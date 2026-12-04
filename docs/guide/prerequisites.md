@@ -10,7 +10,7 @@ description: 跑起 Bennett Agent 需要的工具链、端口与服务，每项�
 ## 工具链
 
 | 组件 | 版本要求 | 用途 | 验证命令 |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | 操作系统 | Linux / macOS / Windows（WSL2） | 跑后端与 Docker | `uname -a` |
 | Python | >= 3.10；仓库用 `.python-version` 锁 3.10 | 后端运行时 | `cat .python-version` |
 | uv | 不锁版本（`Dockerfile` 用 `ghcr.io/astral-sh/uv:0.11`） | 依赖安装与虚拟环境 | `uv --version` |
@@ -31,7 +31,7 @@ Python 的 3.10 是硬下限而不是随手写的：`uv sync` 按 `.python-versi
 ## 外部依赖（可选，但对话要用）
 
 | 依赖 | 作用 | 说明 |
-|---|---|---|
+| --- | --- | --- |
 | 模型网关 | 提供模型列表与推理 | 任何 OpenAI 兼容端点 + LiteLLM 路由格式的模型名，例如 `openai/gpt-4o` |
 | Tavily API Key | 联网搜索工具 | 留空或仍是占位值时搜索工具不会被装配 |
 | PostgreSQL 17 | 业务库 | compose 已提供（`postgres:17-alpine`） |
@@ -45,7 +45,7 @@ Python 的 3.10 是硬下限而不是随手写的：`uv sync` 按 `.python-versi
 ## 端口占用
 
 | 端口 | 归属 | 出处 | 备注 |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | 8000 | 后端 HTTP | `main.py` 的 `--port` 默认值；`docker-compose.yml` 的 `app.ports` | 默认只听 `127.0.0.1` |
 | 5173 | 用户端 dev server | `frontend/vite.config.js` 的 `server.port` | Vite 把 `/api` 代理到 8000 |
 | 5174 | 管理后台 dev server | `admin-frontend/vite.config.js` 的 `server.port` | 与 5173 并存是常态 |
@@ -121,7 +121,7 @@ cp .env.example .env
 最小集合（生产环境的强制项见[生产部署](deployment.md)）：
 
 | 变量 | 必填 | 默认值（`app/config/settings.py`） | 说明 |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | `AUTH_SECRET` | 是 | 内置占位值 | 重置密码 / 邮箱验证令牌的签名密钥，同时加密库里的提供商 API Key |
 | `LITELLM_API_BASE` | 首次引导需要 | `http://localhost:4000` | 模型网关地址 |
 | `LITELLM_API_KEY` | 首次引导需要 | 空 | 网关密钥 |

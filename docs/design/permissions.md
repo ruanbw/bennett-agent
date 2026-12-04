@@ -14,7 +14,7 @@ description: 输入框里的权限选择如何落到执行闸门：权限模型�
 三类产品的取舍可以作为参照：
 
 | 产品 | 机制 | 关键取舍 |
-|---|---|---|
+| --- | --- | --- |
 | Claude Code | 会话级 permission mode（manual / acceptEdits / plan / auto / dontAsk / bypassPermissions）+ allow / ask / deny 规则 | 模式决定基线，规则叠加；deny 规则在所有模式下都生效，allow 规则不能穿透 deny |
 | Cursor | Run mode（Auto-review / Allowlist / Run Everything）+ `permissions.json` 自然语言指令 + 沙箱 | 默认让沙箱承担隔离，分类器只处理越界调用；「运行一切」明确标注为接受风险 |
 | Codex | `approval_policy`（on-request / never / granular）+ `sandbox_mode` | 审批策略与沙箱边界是两个独立维度，组合出不同自治等级 |
@@ -37,7 +37,7 @@ description: 输入框里的权限选择如何落到执行闸门：权限模型�
 七个权限键（`app/runtime/permissions.py`）：
 
 | 键 | 名称 | 覆盖的能力 | 默认 |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | `read` | 读取数据 | 读文件、搜索结果等只读内容 | 授予 |
 | `write` | 写入文件 | 创建、修改、删除工作区文件 | 逐次询问 |
 | `execute` | 执行命令 | 运行 shell、脚本、安装依赖 | 逐次询问 |
@@ -51,7 +51,7 @@ description: 输入框里的权限选择如何落到执行闸门：权限模型�
 ### 预设
 
 | 预设 | 包含 | 适用场景 |
-|---|---|---|
+| --- | --- | --- |
 | 每次询问（`ask`，默认） | `read` `network` | 审阅每一个有副作用的动作 |
 | 标准（`standard`） | `read` `write` `network` | 让 Agent 改文件，但执行命令仍要确认 |
 | 自动执行（`auto`） | `read` `write` `execute` `network` `external` | 长任务、减少打断 |
@@ -64,7 +64,7 @@ description: 输入框里的权限选择如何落到执行闸门：权限模型�
 `ManagedTool` 新增 `permissions` 元数据，登记在 `app/tools/__init__.py`：
 
 | 工具 | 权限 |
-|---|---|
+| --- | --- |
 | `tavily_search` | `network` |
 | `sandbox_read_file` | `read` |
 | `sandbox_write_file` | `write` |
@@ -110,7 +110,7 @@ class AgentRunDeps:
             → DeferredToolRequests → approval_required 事件
             → 客户端持久化待审批调用
             → 用户「批准一次」或「本次会话允许」
-            → 续跑：approvals + 更新后的 permissions
+            → 续跑：approvals + approval_token + 更新后的 permissions
 ```
 
 ### 事件契约
@@ -130,21 +130,27 @@ class AgentRunDeps:
       "permissions": ["execute"],
       "permission_labels": ["执行命令"]
     }
-  ]
+  ],
+  "approval_token": "v1.9f2c…"
 }
 ```
+
+`approval_token` 是对 `(user_id, 本次待批的 id 集合)` 的 HMAC（`app/services/approval_token.py`），
+续跑时必须原样带回。原因很直接：服务端无状态，闸门只看「这次调用被标记为已批准」，分辨不出
+那是用户点的批准还是客户端编的。没有回执时，自己拼一条含工具调用的历史 +
+`approvals{id: true}` 就能执行任意 `DANGEROUS` 工具。集合里多一个或少一个 id，签名就对不上。
 
 `permissions` 是**尚未授予**的权限（已授予的会被过滤掉）：如果拦截来自未知风险等级而非权限，
 这个列表为空，前端不会展示「本次会话允许」按钮——授了也解决不了这次拦截。
 
-前端「本次会话允许」按 `permissions` 写回 localStorage，并把同一组键放进续跑请求。服务端无状态，不保存「谁批准过什么」；续跑请求里的权限列表就是这一轮的完整授权快照。
+前端「本次会话允许」按 `permissions` 写回 localStorage，并把同一组键放进续跑请求。服务端无状态，不保存「谁批准过什么」；续跑请求里的权限列表就是这一轮的完整授权快照，而 `approval_token` 保证这份快照对应的调用确实是服务端发出来的。
 
 缺失的审批决定仍然一律按拒绝处理。**关闭页面不等于同意。**
 
 ## 失败关闭的几种情形
 
 | 情形 | 行为 |
-|---|---|
+| --- | --- |
 | 客户端不传 `permissions`（老客户端 / 脚本） | 使用默认 `read + network` |
 | 客户端传 `[]` | 明确不预授权任何能力，连只读工具也先问 |
 | 权限键拼错 | 422，并列出可选权限；静默忽略会让用户以为已授权 |
