@@ -386,6 +386,41 @@ async def test_multi_part_result_shares_one_total_quota():
     assert len(result) == 1
 
 
+def test_binary_content_occupies_a_quarter_of_its_bytes():
+    """二进制按 `ceil(字节 / 4)` 折算配额：base64 约 4/3 倍膨胀，token 与字符约 1:4，
+    两相抵消后与文本同一量级。不折算的话 N 段二进制能整份绕过总配额。"""
+    from pydantic_ai.messages import BinaryContent
+
+    assert mcp_client._content_chars(BinaryContent(data=b"\x00" * 4_000, media_type="image/png")) == 1_000
+    # 上界：1 字节也要占到 1，否则无穷多段 1 字节二进制仍然是免费的。
+    assert mcp_client._content_chars(BinaryContent(data=b"\x00", media_type="image/png")) == 1
+
+
+async def test_multi_part_binary_shares_the_total_quota():
+    """多段二进制 + 文本的结果总量必须受总配额约束，超出的段被丢弃。
+
+    单段二进制另有 `MAX_MCP_BINARY_BYTES`，但一个结果可以有很多段：不折算配额时
+    「N 段 1MB 二进制」是免费的，正是「吃掉上下文预算 → 上游 400 被误报成模型不可用」那类响应。
+    """
+    from pydantic_ai.messages import BinaryContent
+
+    config = McpServerConfig(name="demo", url="https://demo.example/mcp")
+    # 每段 16000 字节 ≈ 4000 字符配额：两段正好用光 8000，第三段（文本）应被丢弃。
+    segment = BinaryContent(data=b"\x00" * 16_000, media_type="image/png")
+    trailing = "TRAILING-TEXT-必须被丢弃"
+
+    async def call_tool(name, args):
+        return (segment, segment, trailing)
+
+    result = await make_result_processor(config)(None, call_tool, "dump", {})
+
+    assert len(result) == 2, "配额用尽后的段必须丢弃"
+    assert all(isinstance(part, BinaryContent) for part in result)
+    assert trailing not in result
+    # 总量不超配额（折算后的口径）：这是「总配额」这个词唯一的可验证含义。
+    assert sum(mcp_client._content_chars(part) for part in result) <= MAX_MCP_RESULT_CHARS
+
+
 async def test_oversized_binary_result_is_rejected():
     """二进制没法像文本那样截断：一张几 MB 的 base64 图直接吃穿窗口，只能在进上下文前拒掉。"""
     from pydantic_ai.messages import BinaryContent

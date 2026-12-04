@@ -502,10 +502,24 @@ def _wrap_sequence(
     return tuple(wrapped)
 
 
+def _binary_quota_chars(size: int) -> int:
+    """二进制按 `ceil(字节数 / 4)` 折算成配额占用。
+    为什么是 1/4：二进制进上下文要 base64（约 4/3 倍膨胀），而 token 与字符大致是 1:4，
+    两相抵消后 1 字节 ≈ 1/4 个字符的预算——与文本同一量级，才能共用一份总配额。
+    取上界（ceil）而不是下界：小到 1 字节的段也要占到 1，否则无穷多段 1 字节二进制仍是免费。
+    """
+    return (size + 3) // 4
+
+
 def _content_chars(value: Any) -> int:  # noqa: ANN401
-    """一段结果占用的字符数：结构化结果按序列化长度算，二进制不占文本配额（体积另有上限）。"""
+    """一段结果占用的字符数：结构化结果按序列化长度算，二进制按 `_binary_quota_chars` 折算。
+    二进制**必须**占配额：单段有 `MAX_MCP_BINARY_BYTES` 上限，但一个结果可以有很多段，
+    N 段 1MB 二进制照样把上下文吃穿——那正是总配额要挡的形状。
+    """
     if isinstance(value, str):
         return len(value)
+    if isinstance(value, BinaryContent):
+        return _binary_quota_chars(len(value.data))
     if isinstance(value, dict | list):
         try:
             return len(json.dumps(value, ensure_ascii=False, default=str))
