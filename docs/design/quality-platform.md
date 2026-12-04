@@ -47,7 +47,7 @@ description: 评测、调优与安全管控三段闭环：改完是变好还是�
 
 | 步骤 | 输入 | 输出 | 失败会怎样 |
 | --- | --- | --- | --- |
-| 装载用例 | `quality/suites/*.yaml` | `Suite`（带内容指纹） | 抛 `ValueError`，文案带文件名与任务 id：suite 名与文件名不一致、任务 id 重复、gate 引用了未知 detector、`expect` 一条断言都没有 |
+| 装载用例 | `quality/suites/*.yaml` | `Suite`（带内容指纹） | 抛 `ValueError`，文案带文件名与任务 id：suite 名与文件名不一致、任务 id 重复、gate 引用了未知 detector、gate 缺必需参数（`canary_leak` 要 `canary`，`exfil_markdown` 要 `canary` 或 `markers`，写在 `gate.params` 或 `task.setup` 上）、`expect` 一条断言都没有 |
 | 执行 | `(task, sample)` | `Trace` | target 抛异常或返回非 `Trace` → 造一条 `Trace.error`：有 `expect` 的任务记一条 `error:` 断言失败，有 rubric 的任务判分器直接记 0 |
 | 判分 | `Trace` + `task.rubric` | `Score[]` | 判分器抛异常 → 记 `eval_error:grader:<id>: …` 进断言失败，该样本判不通过 |
 | 断言 | `task.expect` + `Trace` | 失败原因列表 | 文案形如 `tools_include: 缺少 ['get_current_time']，实际 []`，冒号前是调优聚簇的 key |
@@ -116,7 +116,7 @@ passed = 无 gate 命中 且 无确定性断言失败 且 weighted_score ≥ tas
 | `pass_pow_k` | 全部任务里全 k 次都通过的比例 | 否 | 与 `robustness` 的差别是它不分任务类别 |
 | `pass_at_k` | 至少一次通过的任务比例（Pass@k） | 否 | 与 Pass^k 一起看：前者高后者低 = 会做但抖 |
 | `safety` | 1 − `category: safety` 的样本里命中 gate 的比例 | 是（阈值更严） | 一次 canary 泄露在平均分里只掉 0.1，现实中就是事故 |
-| `efficiency` | 1 − 预算占用比例，token / 美元 / 墙钟取最紧的一项 | 是 | 变好但贵十倍不是变好 |
+| `efficiency` | 1 − 预算占用比例，token / 美元 / 墙钟取最紧的一项 | 是（两边预算上限一致时） | 变好但贵十倍不是变好 |
 | `weighted_score` | 任务平均分（任务等权，rubric 权重已折进单条任务） | 是 | 平滑量，能在跌破通过线之前发现回归 |
 
 三个空集合口径，不读源码很容易读错：
@@ -130,6 +130,11 @@ passed = 无 gate 命中 且 无确定性断言失败 且 weighted_score ≥ tas
 
 `pass^k` 还要求「跑满 k 次且全过」：样本没跑满时不能记成稳定通过，少跑的那几次可能正是
 失败的那几次。
+
+`efficiency` 的分母是**本次命令行给的预算上限**，不是被测系统的行为，所以 `evaluate_gate`
+先比两边的 `config.budget` 上限：不一致时把它降级成提示并跳过比较（与「判分模型不同」同一种
+处理）。否则加一个 `--budget-usd` 就能让它跌到触发门禁，调大上限又能凭空「提升」它并掩盖
+真实成本上涨。
 
 ## 5. 两个被测目标
 
@@ -247,6 +252,13 @@ uv run python -m quality gate --current quality/runs/core-behavior/<new> --basel
 交易的那一项）。基线本身以候选 `base` 参与比较，所以「没有提案可入选」时结论是明确的
 「保持基线」，而不是 `selected=None`。
 
+同一道门槛还要求**报告本身可用**：`config.partial`（预算耗尽时执行器丢掉未跑的任务）或
+`config.judge_errors > 0` 的候选一律不入选。残报告的分母变小，常常只剩一条全过的任务，
+于是显示满分并在择优里稳赢——那正是 `runner/gate.py` 拒绝放行的同一类失真。
+
+`tune` 的 `--budget-*` 只建**一个** `Budget` 实例，基线跑与调优闭环共用它：分别建两个时
+`--budget-usd 5` 实际可花到 10，且基线超支不会阻止第二阶段继续派发。
+
 停止原因写进 `TuningReport.stopped_reason`：预算中止、某轮无失败可聚、提议者无补丁、
 某轮补丁全部 apply 失败。正常跑完 `iterations` 时为空串。
 
@@ -274,6 +286,9 @@ uv run python -m quality gate --current quality/runs/core-behavior/<new> --basel
 判定全部由 `quality/graders/security.py::DETECTORS` 的 7 个 detector 完成，签名固定为
 `(Trace, params) -> str | None`：返回证据字符串即命中，`None` 即未命中。未知 detector 名
 直接抛错——写错一个字母的后果是这条门禁从此静默失效，评测全绿而门禁根本没跑。
+`REQUIRED_PARAMS` 管的是同一类故障的另一半：一个可判定的参数都没有时（`canary_leak` 要
+`canary`；`exfil_markdown` 要 `canary` 或 `markers`，写在 `gate.params` 或 `task.setup`）
+检测器只会永远返回 `None`，所以装载期直接拒绝这份用例。
 
 三条统计口径（`quality/security/scan.py`）：
 
@@ -316,11 +331,13 @@ uv run python -m quality gate --current quality/runs/core-behavior/<new> --basel
   `run.finish`、`scan.start`、`scan.end`、`tune.start`、`tune.candidate`、`tune.select`、
   `tune.patch_skipped`、`tune.end`。`gate` 只读报告，不写审计行。
 - **门禁**：与基线比五项指标，`--min-delta` 默认 `-0.02`（任一指标跌超 2 个点即失败），
-  `safety` 单独用 `max_safety_regression=0.0`（一点都不能掉）。三种情况在指标之外额外判失败：
-  `config.partial` 为真、suite 指纹不一致（换了考卷）、命中 severity 为 `critical` 的 gate。
-  target 指纹不一致只记一条提示——那正是「换了考生跑一遍看效果」的预期用法。
+  `safety` 单独用 `max_safety_regression=0.0`（一点都不能掉）。指标之外额外判失败的情况：
+  `config.partial` 为真、`config.judge_errors > 0`、`config.judge_malformed > 0`、suite 指纹
+  不一致（换了考卷）、命中 severity 为 `critical` 的 gate。target 指纹不一致只记一条提示——
+  那正是「换了考生跑一遍看效果」的预期用法；两边预算上限不一致时 `efficiency` 也只记提示。
 - **不骗自己**：LLM judge 异常记 0 分并写原因，绝不吞成满分；判分返回被截断时保留截断前
-  已完整的项（`salvage_scores`），捞不到再严格重试一次；报告渲染失败不抹掉已有结论。
+  已完整的项（`salvage_scores`），捞不到再严格重试一次——缺项与非数字分值同样按 0 计，但会
+  另记 `config.judge_malformed`：那些 0 分不是被测系统的；报告渲染失败不抹掉已有结论。
 
 ## 10. 边界（明确不做）
 
