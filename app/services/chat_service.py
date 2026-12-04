@@ -460,8 +460,26 @@ async def stream_chat_events(
     effective_messages = compaction.messages if compaction is not None and compaction.changed else messages
     digest_instructions = build_digest_instructions(compaction.digest if compaction is not None else None)
 
+    # 空历史必须在这里收尾：下面要读 `[-1]`，而「必以 Done/StreamError 收尾」是契约——
+    # 抛 IndexError 时响应头已经发出去了，客户端只会看到一个既没有 Done 也没有 error 的断流。
+    if not effective_messages:
+        _record_rejected_stream("invalid_history")
+        yield StreamError(message="对话历史不能为空", retryable=False)
+        return
+
     # 续跑看历史形状而非只看 `approvals`：普通请求顺手带上旧审批记录时，历史以 user 结尾。
     resuming = bool(approvals) and effective_messages[-1].role == "assistant"
+
+    # 非续跑却带着审批决定：HTTP 路径上 schema 已经拦了，但本函数是公开入口，别的调用方
+    # （脚本、未来的接口）不经过 schema。静默忽略会让「我点了批准、工具没跑」变成无法解释
+    # 的现象，所以明确拒绝——这种请求再发一次结果也一样，标成不可重试。
+    if approvals and not resuming:
+        _record_rejected_stream("invalid_history")
+        yield StreamError(
+            message="审批决定只能用于续跑最后一条 assistant 消息里的工具调用",
+            retryable=False,
+        )
+        return
 
     try:
         current_prompt, history = convert_chat_history(effective_messages, resuming=resuming)

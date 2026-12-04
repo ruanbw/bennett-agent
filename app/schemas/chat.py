@@ -226,6 +226,23 @@ class ChatRequest(BaseModel):
             raise ValueError(
                 f"审批决定里的工具调用 {unknown[0]} 不在本次对话历史中；只有历史里出现过的工具调用才能被审批"
             )
+
+        # 审批决定只有在「续跑」时才有意义：服务层只在末条是 assistant 时才续跑，末条是
+        # user 的请求会被当成普通请求，`approvals` 就此被静默丢弃——用户点了「批准」，
+        # 工具却没跑，也收不到任何解释。所以在入口处直接拒绝，并把话说清。
+        last = self.messages[-1]
+        if last.role != "assistant":
+            raise ValueError(
+                "审批决定只能用于续跑最后一条 assistant 消息里的工具调用；"
+                "末条是 user 消息时请先不要带 approvals，等下一轮真正续跑时再带"
+            )
+        covered = {call.tool_call_id for call in last.tool_calls}
+        missing = [call_id for call_id in self.approvals if call_id not in covered]
+        if missing:
+            raise ValueError(
+                f"审批决定里的工具调用 {missing[0]} 不在最后一条 assistant 消息里；"
+                "审批决定只能用于续跑最后一条 assistant 消息里的工具调用"
+            )
         return self
 
     @model_validator(mode="after")

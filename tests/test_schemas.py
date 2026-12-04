@@ -205,6 +205,66 @@ def test_total_history_budget_counts_replayed_tool_call_args():
 
 
 # ---------------------------------------------------------------------
+# 审批决定的形状：只能用于续跑末条 assistant 里的工具调用
+#
+# 服务层只在末条是 assistant 时才续跑；末条是 user 的请求会被当成普通请求，`approvals`
+# 就此被静默丢弃——用户点了「批准」，工具却没跑，也收不到任何解释。入口处必须拒绝。
+# ---------------------------------------------------------------------
+def test_approvals_require_an_assistant_final_message():
+    """末条 user + 非空 approvals：拒绝，而不是让服务层静默忽略这些决定。"""
+    with pytest.raises(ValidationError) as exc_info:
+        ChatRequest(
+            messages=[
+                user("删掉退款政策"),
+                assistant("", tool_calls=[{"tool_call_id": "c1", "tool_name": "delete_doc", "args": "{}"}]),
+                user("算了，继续"),
+            ],
+            approvals={"c1": True},
+        )
+
+    message = exc_info.value.errors()[0]["msg"]
+    assert "审批决定只能用于续跑最后一条 assistant 消息里的工具调用" in message
+
+
+def test_approvals_must_be_covered_by_the_final_assistant_message():
+    """末条是 assistant，但审批 id 属于更早那条 assistant：同样会被丢弃，一样要拒绝。"""
+    with pytest.raises(ValidationError) as exc_info:
+        ChatRequest(
+            messages=[
+                user("删掉退款政策"),
+                assistant("", tool_calls=[{"tool_call_id": "old", "tool_name": "delete_doc", "args": "{}"}]),
+                user("再删一次"),
+                assistant("", tool_calls=[{"tool_call_id": "new", "tool_name": "delete_doc", "args": "{}"}]),
+            ],
+            approvals={"old": True, "new": True},
+        )
+
+    message = exc_info.value.errors()[0]["msg"]
+    assert "old" in message
+    assert "审批决定只能用于续跑最后一条 assistant 消息里的工具调用" in message
+
+
+def test_approvals_covering_the_final_assistant_message_are_accepted():
+    """正常的续跑形状不能被误伤：末条 assistant 的 tool_calls 覆盖全部审批 id 就放行。"""
+    request = ChatRequest(
+        messages=[
+            user("删掉退款政策"),
+            assistant(
+                "",
+                tool_calls=[
+                    {"tool_call_id": "c1", "tool_name": "delete_doc", "args": "{}"},
+                    {"tool_call_id": "c2", "tool_name": "delete_doc", "args": "{}"},
+                ],
+            ),
+        ],
+        approvals={"c1": True, "c2": False},
+    )
+
+    assert request.pending_approval_ids == {"c1", "c2"}
+    assert request.is_resuming_approval is True
+
+
+# ---------------------------------------------------------------------
 # 其余入参
 # ---------------------------------------------------------------------
 def test_model_id_over_limit_is_rejected():

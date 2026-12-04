@@ -973,6 +973,53 @@ async def test_terminal_upstream_error_is_counted_by_provider_and_class(monkeypa
     )
 
 
+async def test_empty_history_with_approvals_yields_an_error_instead_of_raising(monkeypatch):
+    """`messages` 为空且带 approvals 时不能抛 IndexError。
+
+    「必以 Done 或 StreamError 收尾」是契约：传输层此时已发完 200 响应头，抛异常只会在客户端
+    留下一个既没有 done 也没有 error 的断流，连 error_id 都没有。
+    """
+    from app.services.metrics import CHAT_STREAMS_TOTAL, metrics
+
+    before = metrics.counter_value(CHAT_STREAMS_TOTAL, outcome="invalid_history")
+
+    produced = [
+        event
+        async for event in chat_service.stream_chat_events(
+            _stream_snapshot(),
+            [],
+            approvals={"x": True},
+        )
+    ]
+
+    assert [event.type for event in produced] == ["error"]
+    assert produced[0].retryable is False
+    assert "对话历史不能为空" in produced[0].message
+    # 与 invalid_history 同口径记一笔：否则这类请求在错误率里完全看不见
+    assert metrics.counter_value(CHAT_STREAMS_TOTAL, outcome="invalid_history") == before + 1
+
+
+async def test_approvals_without_an_assistant_final_message_are_rejected(monkeypatch):
+    """末条是 user 却带着 approvals：服务层必须明确拒绝，不能静默丢掉用户的批准。
+
+    HTTP 路径上 schema 已经拦了（`ChatRequest._check_approvals`），但 `stream_chat_events`
+    是公开入口，脚本与未来的接口不经过 schema。静默忽略会让「点了批准、工具没跑」变成
+    一个无法解释的现象，所以这里补一道防御。
+    """
+    produced = [
+        event
+        async for event in chat_service.stream_chat_events(
+            _stream_snapshot(),
+            [ChatMessage(role="user", content="删掉退款政策")],
+            approvals={"c1": True},
+        )
+    ]
+
+    assert [event.type for event in produced] == ["error"]
+    assert produced[0].retryable is False
+    assert "审批决定只能用于续跑" in produced[0].message
+
+
 def test_budget_limits_take_the_smaller_fallback_window():
     """备用模型窗口更小时，预算必须按更小的那个算。
 
