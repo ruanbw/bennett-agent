@@ -93,6 +93,55 @@ describe('fetchCapabilities', () => {
     expect(capabilities.default_permissions).toEqual(['read']);
   });
 
+  it('按服务端上限收窄目录、预设与默认授权', async () => {
+    // 上限之外的键在服务端会被裁掉（声明了也等于没授予），所以选择器不该给勾——
+    // 勾了不生效比不给勾更难解释，而这里正是唯一能勾的地方。
+    stubFetch({
+      json: async () => ({
+        web_search: false,
+        tools: [],
+        permissions: [
+          { key: 'read', label: '读取数据', description: '只读', risk: 'low' },
+          { key: 'execute', label: '执行命令', description: '执行', risk: 'medium' },
+          { key: 'manage', label: '环境管理', description: '重置', risk: 'high' },
+        ],
+        permission_presets: [
+          { key: 'auto', label: '自动执行', description: '', permissions: ['read', 'execute'] },
+          { key: 'manage-only', label: '只管环境', description: '', permissions: ['manage'] },
+        ],
+        default_permissions: ['read', 'execute'],
+        permission_ceiling: ['read'],
+      }),
+    });
+
+    const capabilities = await fetchCapabilities();
+
+    expect(capabilities.permissions?.map((option) => option.key)).toEqual(['read']);
+    // 裁空的预设整档丢掉：一档什么都不含就是一个点不动的菜单项。
+    expect(capabilities.permission_presets?.map((preset) => preset.key)).toEqual(['auto']);
+    expect(capabilities.permission_presets?.[0].permissions).toEqual(['read']);
+    expect(capabilities.default_permissions).toEqual(['read']);
+  });
+
+  it('服务端不给上限时不裁（老服务端）', async () => {
+    stubFetch({
+      json: async () => ({
+        web_search: false,
+        tools: [],
+        permissions: [
+          { key: 'read', label: '读取数据', description: '只读', risk: 'low' },
+          { key: 'manage', label: '环境管理', description: '重置', risk: 'high' },
+        ],
+        default_permissions: ['read'],
+      }),
+    });
+
+    const capabilities = await fetchCapabilities();
+
+    expect(capabilities.permissions?.map((option) => option.key)).toEqual(['read', 'manage']);
+    expect(capabilities.permission_ceiling).toBeUndefined();
+  });
+
   it('响应不是对象时同样不抛，返回保守值', async () => {
     stubFetch({ json: async () => null });
 

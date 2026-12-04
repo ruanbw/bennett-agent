@@ -21,7 +21,7 @@ from pydantic_ai.messages import ModelMessage, ModelResponse, ToolCallPart
 
 from app.runtime.approval import DENIED_RESULT, all_deferred_ids
 from app.runtime.catalog import ToolCatalog, get_catalog
-from app.runtime.permissions import missing_permissions, permission_label
+from app.runtime.permissions import configured_ceiling, missing_permissions, permission_label
 from app.schemas.events import ApprovalRequiredEvent, ApprovalToolCall
 from app.services.approval_token import CallClaim, sign_approvals
 from app.services.event_translation import _serialize_tool_args
@@ -84,6 +84,11 @@ def build_approval_event(
             if granted_permissions is None
             else list(missing_permissions(required_keys, granted_permissions))
         )
+        # 本部署不允许授予的权限不能出现在卡片上：用户点「本次会话允许」把它加进来也没用，
+        # 服务端与上限求交后会照样裁掉，于是同一个工具每次调用都弹一次——比不给按钮更糟。
+        # 裁空时前端本来就不显示那个按钮（见 `docs/design/permissions.md`），用户要的是管理员。
+        ceiling = configured_ceiling()
+        permission_keys = [key for key in permission_keys if key in ceiling]
         calls.append(
             ApprovalToolCall(
                 tool_call_id=tool_call_id,

@@ -8,8 +8,9 @@
  */
 
 import type { Capabilities, McpServerStatus } from '../types';
+import { FALLBACK_DEFAULT_PERMISSIONS as FALLBACK_DEFAULT_PERMISSION_KEYS } from './permissions';
 import { apiFetch } from './api';
-import { normalizeCatalog, normalizePresets, sanitizePermissionList } from './permissions';
+import { applyPermissionCeiling, normalizeCatalog, normalizePresets, sanitizePermissionList } from './permissions';
 
 /**
  * 能力探测的超时。
@@ -40,6 +41,10 @@ export async function fetchCapabilities(): Promise<Capabilities> {
       : [],
     mcp_servers: sanitizeMcpServers(record.mcp_servers),
     mcp_error: typeof record.mcp_error === 'string' && record.mcp_error ? record.mcp_error : null,
+    // 上限与目录分开解析：老服务端两者都不返回，新服务端可能只给了上限（目录走内置兜底）。
+    permission_ceiling: Array.isArray(record.permission_ceiling)
+      ? record.permission_ceiling.filter((key): key is string => typeof key === 'string' && key.length > 0)
+      : undefined,
   };
 
   // 老服务端不返回权限目录：保持响应原形状，不凭空注入一堆字段；权限选择器自己会
@@ -47,12 +52,19 @@ export async function fetchCapabilities(): Promise<Capabilities> {
   if (!Array.isArray(record.permissions) || record.permissions.length === 0) return base;
   const permissions = normalizeCatalog(record.permissions);
   const defaultPermissions = sanitizePermissionList(record.default_permissions, permissions);
+  // 上限在这里收窄一次，下游（选择器、请求体、审批授权）全都拿到同一份，不必各裁一遍。
+  // 服务端也会裁（它才是权威），这里裁只是为了让界面说得准：勾了不生效比不给勾更难解释。
+  const narrowed = applyPermissionCeiling(
+    permissions,
+    normalizePresets(record.permission_presets, permissions),
+    defaultPermissions.length > 0 ? defaultPermissions : FALLBACK_DEFAULT_PERMISSION_KEYS,
+    base.permission_ceiling,
+  );
   return {
     ...base,
-    permissions,
-    permission_presets: normalizePresets(record.permission_presets, permissions),
-    default_permissions:
-      defaultPermissions.length > 0 ? defaultPermissions : ['read', 'network'],
+    permissions: [...narrowed.catalog],
+    permission_presets: narrowed.presets.map((preset) => ({ ...preset, permissions: [...preset.permissions] })),
+    default_permissions: [...narrowed.defaults],
   };
 }
 

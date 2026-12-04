@@ -214,6 +214,46 @@ export function defaultSelection(defaultPermissions: readonly string[] = FALLBAC
   };
 }
 
+/**
+ * 把权限目录、预设与默认值裁到本部署的权限上限。
+ *
+ * 服务端已经会裁（`PERMISSION_CEILING`），这里裁是为了让界面说真话：勾了不生效比根本不给勾
+ * 更难解释，而 `<PermissionSelector>` 的「自定义」一栏正是唯一能勾的地方。
+ *
+ * 裁目录同时解决三件事，因为它们都走 `sanitizePermissionList(values, catalog)`：
+ * 已存在 localStorage 里的旧选择、`togglePermission`、以及预设反推。
+ * `ceiling` 为 `undefined` 表示服务端没给（老服务端），一律不裁。
+ */
+export function applyPermissionCeiling(
+  catalog: readonly PermissionOption[],
+  presets: readonly PermissionPreset[],
+  defaults: readonly string[],
+  ceiling: readonly string[] | undefined,
+): {
+  catalog: readonly PermissionOption[];
+  presets: readonly PermissionPreset[];
+  defaults: readonly string[];
+  /** 被上限拿掉的键：界面上要能解释「为什么少了这几项」。 */
+  restricted: readonly string[];
+} {
+  if (!ceiling) {
+    return { catalog, presets, defaults, restricted: [] };
+  }
+  const allowed = new Set(ceiling);
+  const keptCatalog = catalog.filter((option) => allowed.has(option.key));
+  const restricted = catalog.filter((option) => !allowed.has(option.key)).map((option) => option.key);
+  return {
+    catalog: keptCatalog,
+    // 预设也跟着窄：留着会得到一个「选了 auto 却拿不到 execute」的档位，描述还是旧的。
+    // 裁空的预设整档丢掉——一档什么都不含就是一个点不动的菜单项。
+    presets: presets
+      .map((preset) => ({ ...preset, permissions: preset.permissions.filter((key) => allowed.has(key)) }))
+      .filter((preset) => preset.permissions.length > 0),
+    defaults: defaults.filter((key) => allowed.has(key)),
+    restricted,
+  };
+}
+
 /** 当前权限集合等于哪个预设；不等于任何预设时返回 null（即自定义）。 */
 export function matchingPreset(
   permissions: readonly string[],

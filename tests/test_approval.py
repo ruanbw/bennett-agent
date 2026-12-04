@@ -531,6 +531,58 @@ def test_approval_event_carries_required_permissions():
     assert call.permission_labels == ["执行命令"]
 
 
+def test_approval_event_hides_permissions_the_deployment_cannot_grant(monkeypatch):
+    """上限不允许授予的权限不能出现在卡片上。
+
+    出现了会怎样：用户点「本次会话允许」把它加进来，服务端与上限求交后又裁掉，于是同一个工具
+    每调用一次就弹一次审批——比不给按钮更糟，而且没人说得清为什么点了没用。
+    """
+    from app.config import settings
+    from app.runtime.permissions import reset_ceiling_cache
+
+    monkeypatch.setattr(settings, "permission_ceiling", "read,network")
+    reset_ceiling_cache()
+
+    requests = DeferredToolRequests(approvals=[ToolCallPart("sandbox_reset", {}, tool_call_id="c4")])
+
+    class _Catalog:
+        def describe(self, name: str) -> tuple[str, RiskLevel | None]:
+            return ("重置执行环境", RiskLevel.SAFE_WRITE)
+
+        def describe_permissions(self, name: str) -> tuple[list[str], list[str]]:
+            return (["manage"], ["环境管理"])
+
+    event = build_approval_event(requests, catalog=_Catalog())
+
+    call = event.tool_calls[0]
+    assert call.permissions == [], "上限里没有 manage，就不该给用户一个勾了无效的选项"
+    assert call.permission_labels == []
+    reset_ceiling_cache()
+
+
+def test_approval_event_keeps_permissions_within_the_ceiling(monkeypatch):
+    """对照组：上限允许时照常展示，否则这条过滤会悄悄把正常的审批卡也掏空。"""
+    from app.config import settings
+    from app.runtime.permissions import reset_ceiling_cache
+
+    monkeypatch.setattr(settings, "permission_ceiling", "read,network,manage")
+    reset_ceiling_cache()
+
+    requests = DeferredToolRequests(approvals=[ToolCallPart("sandbox_reset", {}, tool_call_id="c5")])
+
+    class _Catalog:
+        def describe(self, name: str) -> tuple[str, RiskLevel | None]:
+            return ("重置执行环境", RiskLevel.SAFE_WRITE)
+
+        def describe_permissions(self, name: str) -> tuple[list[str], list[str]]:
+            return (["manage"], ["环境管理"])
+
+    event = build_approval_event(requests, catalog=_Catalog())
+
+    assert event.tool_calls[0].permissions == ["manage"]
+    reset_ceiling_cache()
+
+
 # ---------------------------------------------------------------------
 # 请求契约
 # ---------------------------------------------------------------------

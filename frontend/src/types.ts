@@ -88,6 +88,12 @@ export interface Capabilities {
    */
   mcp_servers?: McpServerStatus[];
   /**
+   * 本部署允许授予的权限上限（服务端 `PERMISSION_CEILING`）。声明超出上限的键会被服务端
+   * 当成未授予，所以选择器应当根本不给勾——勾了不生效比不给勾更难解释。
+   * 老服务端不返回这个字段时按「不限制」处理。
+   */
+  permission_ceiling?: string[];
+  /**
    * MCP 配了但没连上的原因；全部连通或未配置时为 null。
    *
    * 单独给出这个字段，是为了让「配了但不通」可被调用方解释：只让工具从列表里消失，
