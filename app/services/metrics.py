@@ -132,6 +132,17 @@ class MetricsRegistry:
         with self._lock:
             return self._counters.get(name, {}).get(_label_key(labels), 0.0)
 
+    def dropped_counts(self) -> dict[str, int]:
+        """各指标因标签组合超限被丢弃的样本数（只读副本）。
+
+        必须导出：`_dropped` 原先只在内存里累加、从不外露，于是「指标突然少了一截」
+        在监控上完全看不出来，只能靠猜。返回副本而不是内部字典——调用方（导出端点）
+        在锁外遍历，并发写入时遍历一个正在变的 dict 会抛
+        `RuntimeError: dictionary changed size during iteration`。
+        """
+        with self._lock:
+            return dict(self._dropped)
+
     def reset(self) -> None:
         """清空全部指标。只用于测试：线上清空会让「错误率突增」这个信号消失。"""
         with self._lock:
@@ -198,6 +209,11 @@ TOOL_EXECUTIONS_TOTAL = "tool_executions_total"
 #: 备用模型切换。标签：`from`、`to`。
 FALLBACKS_TOTAL = "model_fallbacks_total"
 
+#: 因标签组合超限被丢弃的样本数。标签：`metric`（被丢弃样本所属的指标名）。
+#: 它由导出端点直接从注册表的 `_dropped` 渲染，**不经过 `increment`**：走 `increment`
+#: 自己也要占一条序列，满额时它自己就会被丢掉，等于「报警器跟着一起静默」。
+METRICS_SERIES_DROPPED_TOTAL = "metrics_series_dropped_total"
+
 
 __all__ = [
     "CHAT_FIRST_EVENT_DURATION",
@@ -208,6 +224,7 @@ __all__ = [
     "HTTP_REQUESTS_TOTAL",
     "HTTP_REQUEST_DURATION",
     "MAX_SERIES_PER_METRIC",
+    "METRICS_SERIES_DROPPED_TOTAL",
     "MetricSample",
     "MetricsRegistry",
     "TOOL_EXECUTIONS_TOTAL",

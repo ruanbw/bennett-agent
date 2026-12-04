@@ -115,6 +115,24 @@ _UNMETERED_PREFIXES: tuple[str, ...] = ("/health", "/api/metrics")
 #: 路由模板找不到时的兜底标签；标签必须用模板，实际路径会让每个 id 吃光 `MAX_SERIES_PER_METRIC`。
 _UNMATCHED_ROUTE = "<unmatched>"
 
+#: 计入指标的方法白名单。h11 只要求请求行里是一个 token，不校验它是不是已知方法：免登录
+#: 打约 `MAX_SERIES_PER_METRIC` 个不同 method 就能吃满额度，之后真实流量的样本被静默丢弃，
+#: 「错误率突然变成 0」比「错误率升高」危险得多。白名单让标签基数与方法集合一起封顶。
+_ALLOWED_METHODS = frozenset({"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"})
+
+#: 白名单外的方法统一记成这个值。是固定串而不是原始 token，才谈得上基数有界。
+_OTHER_METHOD = "<other>"
+
+
+def _method_label(scope: dict[str, Any]) -> str:
+    """取 `method` 标签：白名单外的值归为 `<other>`，绝不让请求行里的原始 token 变成标签。"""
+    method = scope.get("method")
+    if not isinstance(method, str) or not method:
+        return _OTHER_METHOD
+    # 大写归一：`get` 与 `GET` 是同一个方法，不该各占一条序列（否则大小写变体也能刷基数）
+    normalised = method.upper()
+    return normalised if normalised in _ALLOWED_METHODS else _OTHER_METHOD
+
 
 def _route_label(scope: dict[str, Any]) -> str:
     """取 FastAPI 解析出的路由模板；`scope["route"]` 只在匹配成功后才有，故必须在 finally 里调。"""
@@ -145,7 +163,7 @@ class HttpMetricsMiddleware:
             await self.app(scope, receive, send)
             return
 
-        method = scope.get("method", "?")
+        method = _method_label(scope)
         status_holder: dict[str, int] = {"status": 0}
 
         async def send_wrapper(message: dict[str, Any]) -> None:

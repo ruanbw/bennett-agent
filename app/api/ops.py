@@ -15,7 +15,7 @@ from sqlalchemy import text
 
 from app.config import settings
 from app.db import audit_provider_key_decryption, engine
-from app.services.metrics import metrics
+from app.services.metrics import METRICS_SERIES_DROPPED_TOTAL, metrics
 from app.services.redis_client import redis_health_detail
 from app.services.storage import StorageNotConfigured, get_object_store
 
@@ -170,21 +170,42 @@ async def metrics_endpoint() -> Response:
         return Response(status_code=status.HTTP_404_NOT_FOUND)
 
     lines: list[str] = []
+    # `# TYPE` 每个指标名只能出现一次，且必须在它的全部样本之前：同名指标有多个标签组合时，
+    # 逐条样本各写一行 TYPE 会让 Prometheus 直接判整份 exposition 无效（dup TYPE）。
+    # `snapshot()` 已按 name 排序，所以「name 变了」就等于「换了一个指标」。
+    current_name: str | None = None
     for sample in metrics.snapshot():
+        if sample.name != current_name:
+            current_name = sample.name
+            lines.append(f"# TYPE {sample.name} {_metric_kind(sample)}")
         lines.extend(_render_sample(sample))
+
+    # 被丢弃的样本数直接从这里渲染，不走 `metrics.increment`：那条计数器自己也要占一条序列，
+    # 满额时它连「自己被丢了」都记不下来。只输出非零项——全零的条目会让看板充满噪声。
+    dropped = metrics.dropped_counts()
+    if dropped:
+        lines.append(f"# TYPE {METRICS_SERIES_DROPPED_TOTAL} counter")
+        for metric_name, count in sorted(dropped.items()):
+            lines.append(
+                f'{METRICS_SERIES_DROPPED_TOTAL}{{metric="{_escape_label_value(metric_name)}"}} '
+                f"{_format_float(float(count))}"
+            )
 
     body = "\n".join(lines) + "\n" if lines else ""
     return PlainTextResponse(content=body, media_type="text/plain; version=0.0.4; charset=utf-8")
 
 
+def _metric_kind(sample) -> str:  # noqa: ANN001 - MetricSample
+    """指标类型：带桶的是直方图，其余是计数器（注册表里一个名字只可能是其中一种）。"""
+    return "histogram" if sample.buckets is not None else "counter"
+
+
 def _render_sample(sample) -> list[str]:  # noqa: ANN001 - MetricSample
-    """把一条样本渲染成 Prometheus 文本格式。"""
+    """把一条样本渲染成样本行（不含 `# TYPE`：那由调用方按指标名输出一次）。"""
     label_text = _format_labels(sample.labels)
 
     if sample.buckets is not None:
-        lines = [
-            f"# TYPE {sample.name} histogram",
-        ]
+        lines = []
         for bound, count in sample.buckets:
             bound_text = "+Inf" if bound == float("inf") else _format_float(bound)
             lines.append(f"{sample.name}_bucket{_format_labels({**sample.labels, 'le': bound_text})} {count}")
@@ -192,10 +213,7 @@ def _render_sample(sample) -> list[str]:  # noqa: ANN001 - MetricSample
         lines.append(f"{sample.name}_sum{label_text} {_format_float(sample.sum_seconds)}")
         return lines
 
-    return [
-        f"# TYPE {sample.name} counter",
-        f"{sample.name}{label_text} {_format_float(sample.value or 0.0)}",
-    ]
+    return [f"{sample.name}{label_text} {_format_float(sample.value or 0.0)}"]
 
 
 def _format_labels(labels: dict[str, str]) -> str:

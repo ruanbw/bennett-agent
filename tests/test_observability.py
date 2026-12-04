@@ -176,6 +176,29 @@ def test_series_cardinality_is_capped():
     assert len(registry.snapshot()) == MAX_SERIES_PER_METRIC
 
 
+def test_dropped_samples_are_counted_per_metric():
+    """丢弃必须留痕：`_dropped` 原先只在内存里累加、从不外露，于是「指标少了一截」
+    在监控上完全看不出来。这里锁住「能读到数量」这个前提。"""
+    registry = MetricsRegistry()
+    for index in range(MAX_SERIES_PER_METRIC + 7):
+        registry.increment("t_total", id=str(index))
+    registry.observe("d_seconds", 0.1, id="only-one")
+
+    assert registry.dropped_counts() == {"t_total": 7}
+
+
+def test_dropped_counts_returns_a_copy():
+    """返回副本：导出端点在锁外遍历，遍历一个正在被写入的内部 dict 会抛 RuntimeError。"""
+    registry = MetricsRegistry()
+    for index in range(MAX_SERIES_PER_METRIC + 1):
+        registry.increment("t_total", id=str(index))
+
+    snapshot = registry.dropped_counts()
+    snapshot["t_total"] = 999
+
+    assert registry.dropped_counts() == {"t_total": 1}
+
+
 def test_reset_clears_everything():
     registry = MetricsRegistry()
     registry.increment("t_total", a="1")
@@ -193,6 +216,90 @@ def test_snapshot_is_sorted_for_stable_output():
     registry.increment("a_total", x="1")
 
     assert [sample.name for sample in registry.snapshot()] == ["a_total", "b_total"]
+
+
+# ---------------------------------------------------------------------
+# HTTP 指标的方法标签
+# ---------------------------------------------------------------------
+def _metrics_client() -> TestClient:
+    """带 `HttpMetricsMiddleware` 的最小应用：方法标签的行为只有过一遍中间件才能断言。"""
+    from app.observability import HttpMetricsMiddleware
+
+    app = FastAPI()
+    app.add_middleware(HttpMetricsMiddleware)
+
+    @app.api_route(
+        "/api/thing",
+        methods=["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"],
+    )
+    async def thing() -> dict[str, str]:
+        return {"ok": "1"}
+
+    return TestClient(app)
+
+
+@pytest.mark.parametrize(
+    "raw,expected",
+    [
+        ("GET", "GET"),
+        ("get", "GET"),
+        ("PROPFIND", "<other>"),  # 合法 token，但不是本服务的方法
+        ("X-FLOOD-001", "<other>"),
+        ("", "<other>"),
+        (None, "<other>"),
+    ],
+)
+def test_method_label_is_whitelisted(raw, expected):
+    """请求行里的 method 由客户端随便填（h11 只要求它是一个 token），所以标签必须过白名单。"""
+    from app.observability import _method_label
+
+    scope = {} if raw is None else {"method": raw}
+
+    assert _method_label(scope) == expected
+
+
+@pytest.mark.parametrize("method", ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"])
+def test_standard_methods_keep_their_own_label(method):
+    """白名单内的标准方法必须原样保留：看板按 method 拆分口径不能变。"""
+    from app.services.metrics import HTTP_REQUESTS_TOTAL, metrics
+
+    metrics.reset()
+    try:
+        _metrics_client().request(method, "/api/thing")
+
+        assert metrics.counter_value(HTTP_REQUESTS_TOTAL, method=method, route="/api/thing", status="2xx") == 1.0
+    finally:
+        metrics.reset()
+
+
+def test_nonstandard_methods_are_folded_into_one_label():
+    """免登录发约 `MAX_SERIES_PER_METRIC` 个不同 method 就能吃满额度，此后真实流量的样本
+    被永久静默丢弃（「错误率突然归零」比「错误率升高」难发现得多）。归一成一个固定标签
+    之后，标签基数与方法集合一起封顶。"""
+    from app.observability import _OTHER_METHOD
+    from app.services.metrics import HTTP_REQUEST_DURATION, HTTP_REQUESTS_TOTAL, metrics
+
+    metrics.reset()
+    try:
+        client = _metrics_client()
+        for index in range(MAX_SERIES_PER_METRIC + 20):
+            client.request(f"X-FLOOD-{index:03d}", "/api/thing")
+
+        http_samples = [
+            sample for sample in metrics.snapshot() if sample.name in {HTTP_REQUESTS_TOTAL, HTTP_REQUEST_DURATION}
+        ]
+        # 无论打多少种 method，方法标签只有一个取值，且序列数远小于上限
+        assert {sample.labels.get("method") for sample in http_samples} == {_OTHER_METHOD}
+        assert len(http_samples) <= 2
+
+        counted = sum(
+            sample.value or 0.0
+            for sample in http_samples
+            if sample.name == HTTP_REQUESTS_TOTAL and sample.labels.get("method") == _OTHER_METHOD
+        )
+        assert counted == float(MAX_SERIES_PER_METRIC + 20), "归一后的样本必须照常计数，不能连真实流量一起丢"
+    finally:
+        metrics.reset()
 
 
 # ---------------------------------------------------------------------
@@ -287,6 +394,86 @@ def test_metrics_output_has_no_labels_suffix_for_empty_labels(monkeypatch, ops_c
 
     assert "bare_total 1" in body
     assert "bare_total{}" not in body
+    metrics.reset()
+
+
+def test_metrics_type_line_is_emitted_once_per_metric_name(monkeypatch, ops_client):
+    """同名指标有多个标签组合时，`# TYPE` 只能有一行且在所有样本之前。
+
+    exposition 规范里 `# TYPE` 是**指标级**元数据；逐条样本各写一行，Prometheus 抓取时
+    会报 `duplicate metrics` 并丢弃整份响应——也就是「监控看起来配好了，其实一条都没入库」。
+    默认指标里 `http_requests_total` 天生就有 method×route×status 多个组合，这不是边角情况。
+    """
+    from app.services.metrics import metrics
+
+    monkeypatch.setattr(settings, "metrics_enabled", True)
+    metrics.reset()
+    metrics.increment("dup_total", route="/api/a")
+    metrics.increment("dup_total", route="/api/b")
+
+    body = ops_client.get("/api/metrics").text
+    lines = body.splitlines()
+
+    type_lines = [line for line in lines if line.startswith("# TYPE dup_total ")]
+    assert type_lines == ["# TYPE dup_total counter"]
+
+    type_index = lines.index(type_lines[0])
+    sample_indexes = [index for index, line in enumerate(lines) if line.startswith("dup_total{")]
+    assert len(sample_indexes) == 2
+    assert all(type_index < index for index in sample_indexes)
+    metrics.reset()
+
+
+def test_metrics_endpoint_exports_dropped_series_count(monkeypatch, ops_client):
+    """额度打满后必须能看出「丢了多少」：`_dropped` 原先从不外露，指标永久变少却没有任何信号。
+
+    这条计数器直接由注册表渲染、不走 `increment`——否则它自己也要占一条序列，满额时
+    它连「自己被丢了」都记不下来。
+    """
+    from app.services.metrics import METRICS_SERIES_DROPPED_TOTAL, metrics
+
+    monkeypatch.setattr(settings, "metrics_enabled", True)
+    metrics.reset()
+    for index in range(MAX_SERIES_PER_METRIC + 3):
+        metrics.increment("flooded_total", id=str(index))
+
+    body = ops_client.get("/api/metrics").text
+
+    assert f"# TYPE {METRICS_SERIES_DROPPED_TOTAL} counter" in body
+    assert f'{METRICS_SERIES_DROPPED_TOTAL}{{metric="flooded_total"}} 3' in body
+    metrics.reset()
+
+
+def test_metrics_endpoint_omits_dropped_series_when_nothing_was_dropped(monkeypatch, ops_client):
+    """只输出非零项：一堆 `... 0` 会让看板与 grep 都变成噪声。"""
+    from app.services.metrics import metrics
+
+    monkeypatch.setattr(settings, "metrics_enabled", True)
+    metrics.reset()
+    metrics.increment("fine_total")
+
+    body = ops_client.get("/api/metrics").text
+
+    assert "metrics_series_dropped_total" not in body
+    metrics.reset()
+
+
+def test_metrics_histogram_type_line_is_emitted_once_per_metric_name(monkeypatch, ops_client):
+    """直方图同理：多标签组合下 TYPE 只有一行，且先于 `_bucket` 样本。"""
+    from app.services.metrics import metrics
+
+    monkeypatch.setattr(settings, "metrics_enabled", True)
+    metrics.reset()
+    metrics.observe("dup_seconds", 0.3, route="/api/a")
+    metrics.observe("dup_seconds", 0.7, route="/api/b")
+
+    lines = ops_client.get("/api/metrics").text.splitlines()
+
+    type_lines = [line for line in lines if line.startswith("# TYPE dup_seconds ")]
+    assert type_lines == ["# TYPE dup_seconds histogram"]
+    assert lines.index(type_lines[0]) < next(
+        index for index, line in enumerate(lines) if line.startswith("dup_seconds_bucket")
+    )
     metrics.reset()
 
 
