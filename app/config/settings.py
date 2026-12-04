@@ -1,3 +1,4 @@
+import logging
 import os
 import re
 from pathlib import Path
@@ -23,6 +24,13 @@ PRODUCTION_LIKE_APP_ENVS = frozenset({"production", "staging"})
 def is_production_like(app_env: str) -> bool:
     """该环境是否按生产标准校验（守卫条件与 /docs 开关共用，避免各处各写一份字面量比较）。"""
     return app_env in PRODUCTION_LIKE_APP_ENVS
+
+
+logger = logging.getLogger(__name__)
+
+#: 开放注册的告警是否已经打过。`Settings` 会被构造多次（测试、`--reload` 的子进程重导入），
+#: 每次都打就成了噪声日志，而噪声日志会被过滤掉——那等于没告警。
+_registration_warning_emitted = False
 
 
 #: 认证密钥的占位默认值。生产环境若仍是这个值，启动时直接报错而不是静默放行。
@@ -346,6 +354,9 @@ class Settings(BaseSettings):
         description=(
             "是否允许公开注册。默认开启（开箱即用）；私有/内部部署建议设为 false，"
             "并用 scripts/seed_admin.py 建号，避免任何人批量注册 + 绕过按账号限流。"
+            "**生产环境（production/staging）保持 true 会在启动时打一条告警**：本服务用的是"
+            "服务端统一配置的模型 key，公开注册等于「任何人都能注册一个账号、直接用你的模型额度烧钱」"
+            "（还能绕过按账号限流）。默认值刻意不改，以免破坏现有部署的预期行为。"
         ),
     )
     change_password_rate_limit_per_minute: int = Field(
@@ -901,6 +912,32 @@ class Settings(BaseSettings):
                 "不设该字段时会回退 AUTH_SECRET（也可接受）；生成方式："
                 "python -c 'import secrets; print(secrets.token_urlsafe(48))'"
             )
+        return self
+
+    @model_validator(mode="after")
+    def _warn_open_registration_in_production(self) -> "Settings":
+        """生产级环境开放公开注册只告警、不报错。
+
+        为什么不报错：`registration_enabled` 默认就是 True，改成启动失败等于让所有现存部署
+        升级后直接起不来；而它也不像占位密钥那样「必然被接管」，有些部署确实靠公开注册获客。
+        为什么不静默：本服务用服务端统一配置的模型 key，注册即可用——任何人都能用你的模型额度
+        烧钱，还能绕过按账号限流。这条告警就是唯一的信号，所以文案必须把后果说白。
+
+        只打一次：`Settings` 在测试与 `--reload` 里会被反复构造，每次一条就成了被过滤掉的噪声。
+        """
+        global _registration_warning_emitted
+        if not is_production_like(self.app_env) or not self.registration_enabled:
+            return self
+        if _registration_warning_emitted:
+            return self
+        _registration_warning_emitted = True
+        logger.warning(
+            "生产环境（APP_ENV=%s）开放了公开注册（REGISTRATION_ENABLED=true）："
+            "本服务用的是服务端统一配置的模型 key，任何人注册后都能直接消耗你的模型额度，"
+            "也会绕过按账号限流。对外服务请设 REGISTRATION_ENABLED=false，"
+            "并用 scripts/seed_admin.py 建号。",
+            self.app_env,
+        )
         return self
 
     @model_validator(mode="after")

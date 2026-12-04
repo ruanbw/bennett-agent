@@ -14,6 +14,9 @@ pydantic-settings 尚未加载任何 dotenv 文件。后果有两层——
 不把密钥输入打进异常文本。
 """
 
+import importlib
+import logging
+
 import pytest
 from pydantic import ValidationError
 
@@ -26,6 +29,10 @@ from app.config.settings import (
     resolve_app_env,
     secrets_dir_from_env,
 )
+
+#: 告警去重标志挂在**模块**上（不是实例上），而 `app.config.settings` 这个属性名已经被包
+#: `__init__` 里的 Settings 实例占用，所以用 `importlib` 直接取模块对象。
+settings_module = importlib.import_module("app.config.settings")
 
 
 @pytest.fixture
@@ -642,6 +649,81 @@ def test_staging_accepts_a_hardened_config():
     )
 
     assert config.app_env == "staging"
+
+
+# ---------------------------------------------------------------------
+# 生产环境开放注册：告警而不是启动失败
+# ---------------------------------------------------------------------
+@pytest.mark.parametrize("app_env", ["production", "staging"])
+def test_production_like_envs_warn_when_open_registration_is_enabled(caplog, monkeypatch, app_env):
+    """默认值刻意不改（改成默认关闭会让现有部署的预期行为突变），但必须留一条说得清后果的告警。
+
+    本服务用的是服务端统一配置的模型 key：公开注册等于「任何人注册一个账号就能烧你的额度」，
+    而且没有任何其它信号——没有报错、没有指标、日志里也没有痕迹。
+    """
+    monkeypatch.setattr(settings_module, "_registration_warning_emitted", False)
+
+    with caplog.at_level(logging.WARNING, logger=settings_module.__name__):
+        Settings(
+            app_env=app_env,
+            auth_secret=STRONG_TEST_SECRET,
+            auth_cookie_secure=True,
+            registration_enabled=True,
+            _env_file=None,
+        )
+
+    warnings = [record for record in caplog.records if "公开注册" in record.getMessage()]
+    assert len(warnings) == 1
+    message = warnings[0].getMessage()
+    assert "模型额度" in message, "文案必须说清后果，否则运维会当成又一条无关的噪声"
+    assert "REGISTRATION_ENABLED=false" in message, "告警要给出怎么关掉"
+
+
+def test_open_registration_warning_is_emitted_only_once(caplog, monkeypatch):
+    """`Settings` 会被构造多次（测试、`--reload` 的子进程重导入）：每次都打就变成噪声，
+    而噪声日志会被过滤掉——那等于没告警。"""
+    monkeypatch.setattr(settings_module, "_registration_warning_emitted", False)
+
+    with caplog.at_level(logging.WARNING, logger=settings_module.__name__):
+        for _ in range(3):
+            Settings(
+                app_env="production",
+                auth_secret=STRONG_TEST_SECRET,
+                auth_cookie_secure=True,
+                registration_enabled=True,
+                _env_file=None,
+            )
+
+    assert len([record for record in caplog.records if "公开注册" in record.getMessage()]) == 1
+
+
+@pytest.mark.parametrize("app_env", ["production", "staging"])
+def test_closed_registration_does_not_warn(caplog, monkeypatch, app_env):
+    """对照组：显式关掉注册是正确配置，不该告警（否则「有告警 = 有问题」这个前提就废了）。"""
+    monkeypatch.setattr(settings_module, "_registration_warning_emitted", False)
+
+    with caplog.at_level(logging.WARNING, logger=settings_module.__name__):
+        config = Settings(
+            app_env=app_env,
+            auth_secret=STRONG_TEST_SECRET,
+            auth_cookie_secure=True,
+            registration_enabled=False,
+            _env_file=None,
+        )
+
+    assert config.registration_enabled is False
+    assert not [record for record in caplog.records if "公开注册" in record.getMessage()]
+
+
+def test_development_open_registration_does_not_warn(caplog, monkeypatch):
+    """本地开发默认就开着注册：那不是风险，告警只会训练人忽略告警。"""
+    monkeypatch.setattr(settings_module, "_registration_warning_emitted", False)
+
+    with caplog.at_level(logging.WARNING, logger=settings_module.__name__):
+        config = Settings(app_env="development", registration_enabled=True, _env_file=None)
+
+    assert config.registration_enabled is True
+    assert not [record for record in caplog.records if "公开注册" in record.getMessage()]
 
 
 @pytest.mark.parametrize("app_env", ["development", "test"])
