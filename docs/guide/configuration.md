@@ -190,7 +190,7 @@ local=stdio:/usr/local/bin/my-mcp-server --port 8080
 | `CORS_ALLOWED_ORIGINS` | 空 | 逗号分隔的允许来源 |
 | `CORS_ALLOW_CREDENTIALS` | `false` | 是否允许浏览器携带 cookie |
 
-留空时只有非 production 环境回退到四个本地前端来源（`http://localhost:5173`、`http://127.0.0.1:5173`、`http://localhost:5174`、`http://127.0.0.1:5174`）；production 留空**不回退**，跨域部署必须显式配置。配置项会去掉尾斜杠、去重、丢掉只剩协议的坏值。
+留空时只有非生产级环境（`production` / `staging` 之外）回退到四个本地前端来源（`http://localhost:5173`、`http://127.0.0.1:5173`、`http://localhost:5174`、`http://127.0.0.1:5174`）；`production` 与 `staging` 留空**不回退**，跨域部署必须显式配置。配置项会去掉尾斜杠、去重、丢掉只剩协议的坏值。
 
 `*` 允许任意来源，但**不能与 `CORS_ALLOW_CREDENTIALS=true` 同开**：浏览器一律拒绝该组合，所以 `app/server.py:create_app` 在启动时直接抛错，而不是静默降级。
 

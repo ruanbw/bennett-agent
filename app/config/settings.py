@@ -913,7 +913,10 @@ class Settings(BaseSettings):
         return self
 
     def get_cors_origins(self) -> list[str]:
-        """解析 CORS 来源列表；留空时只有非 production 回退本地前端端口（5173 / 5174）。
+        """解析 CORS 来源列表；留空时只有非生产级环境回退本地前端端口（5173 / 5174）。
+
+        “生产级”按 `is_production_like` 算，`staging` 与 `production` 同等：staging 常连着
+        生产数据的一份拷贝、又没生产那套 WAF，给它默认信任 localhost 是错的。
         顺带收掉尾斜杠、重复项与只剩协议的坏值，保留 `*`。
         """
         default_origins = [
@@ -924,7 +927,7 @@ class Settings(BaseSettings):
         ]
         raw = (self.cors_allowed_origins or "").strip()
         if not raw:
-            return default_origins if self.app_env != "production" else []
+            return [] if is_production_like(self.app_env) else default_origins
 
         origins: list[str] = []
         for item in raw.split(","):
@@ -937,7 +940,7 @@ class Settings(BaseSettings):
 
         if origins:
             return origins
-        return default_origins if self.app_env != "production" else []
+        return [] if is_production_like(self.app_env) else default_origins
 
     model_config = SettingsConfigDict(
         env_file=get_env_files(),

@@ -208,11 +208,16 @@ def test_reload_delegates_to_supervisor_without_starting_uvicorn(monkeypatch, st
     assert stub_uvicorn_run == [], "热重启模式下不应直接起 uvicorn（会丢掉启动动作）"
 
 
-def test_reload_is_rejected_in_production(monkeypatch, stub_uvicorn_run):
-    """生产环境直接拒绝：那里任何一次重启都会掐断在飞请求，且原因不该是「文件变了」。"""
+@pytest.mark.parametrize("app_env", ["production", "staging"])
+def test_reload_is_rejected_in_production_like(monkeypatch, stub_uvicorn_run, app_env):
+    """生产级环境直接拒绝：那里任何一次重启都会掐断在飞请求，且原因不该是「文件变了」。
+
+    `staging` 一并拒绝：它承接入网测试流量，同样有在飞请求；判据与 CORS 回退、
+    `Secure` cookie、`/docs` 关闭共用 `is_production_like`，不再各写一份字面比较。
+    """
     from app.config import settings
 
-    monkeypatch.setattr(settings, "app_env", "production")
+    monkeypatch.setattr(settings, "app_env", app_env)
     monkeypatch.setattr(sys, "argv", ["main.py", "--reload"])
 
     with pytest.raises(SystemExit) as excinfo:

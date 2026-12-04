@@ -10,6 +10,7 @@ import logging
 from app.config import settings
 from app.config.logging_setup import configure_logging
 from app.config.proxy_env import sanitize_no_proxy_env
+from app.config.settings import is_production_like
 
 logger = logging.getLogger(__name__)
 
@@ -46,9 +47,11 @@ def main() -> None:
 
     if args.reload:
         # 生产环境直接拒绝：热重启会在文件变化时反复重启，每次都掐断在飞请求（预算 600s，优雅关闭只等 5s）。
-        if settings.app_env == "production":
+        # 判据用 `is_production_like` 而不是字面比较：staging 承接入网测试流量、同样有在飞请求，
+        # 与 CORS 回退、Secure cookie、/docs 关闭共用同一份环境集合。
+        if is_production_like(settings.app_env):
             parser.error(
-                "--reload 是开发期功能，禁止在 APP_ENV=production 下使用；"
+                "--reload 是开发期功能，禁止在 APP_ENV=production/staging 下使用；"
                 "生产环境改配置请走重启/重建镜像，并接受在飞请求会被中断。"
             )
         _run_dev_reload(host=args.host, port=args.port)

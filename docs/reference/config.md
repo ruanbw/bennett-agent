@@ -25,8 +25,8 @@ description: Settings 里 93 个字段的变量名、类型、默认值与作用
 | `APP_ENV` | str | `development` | 只接受 `development` / `production` / `staging` / `test`，首尾空格与大小写会被归一化，其余取值直接报错。决定额外加载哪个 `.env.{env}`，也决定下面所有生产守卫是否生效。 |
 | `ENABLE_API_DOCS` | bool（可空） | `None` | 是否暴露 `/docs`、`/redoc`、`/openapi.json`。`None` = 自动：production 关闭、其余环境开启（`app/server.py:205`）。 |
 | `ASSISTANT_NAME` | str | `Bennett` | 展示名。进 OpenAPI 标题（`app/server.py:330`）、系统提示词与首轮标题生成，同时是 agent 装配缓存键的一部分。 |
-| `CORS_ALLOWED_ORIGINS` | str | `""` | 逗号分隔的来源白名单。留空时 development 回退 `localhost:5173/5174` 与 `127.0.0.1:5173/5174`，production 不回退（`app/config/settings.py:844`）。尾斜杠、重复项、只剩协议的坏值会被清掉，`*` 保留。 |
-| `CSRF_ALLOW_ANY_ORIGIN` | bool | `False` | **危险开关**：允许任意 Origin 的 `/api/*` 状态变更请求通过跨站守卫，等于关掉 CSRF 防护。`CORS_ALLOWED_ORIGINS=*` 只决定 CORS 响应头，**不再**连带放行写请求——否则配了 `*` 的部署里，跨站顶层表单 POST 能把受害者静默登入攻击者账号。被拒时按原因累加 `csrf_rejected_total{reason=origin\|referer\|sec-fetch-site}`。 |
+| `CORS_ALLOWED_ORIGINS` | str | `""` | 逗号分隔的来源白名单。留空时 development 回退 `localhost:5173/5174` 与 `127.0.0.1:5173/5174`，`production` / `staging` 不回退（`app/config/settings.py:915-943`）。尾斜杠、重复项、只剩协议的坏值会被清掉，`*` 保留。 |
+| `CSRF_ALLOW_ANY_ORIGIN` | bool | `False` | **危险开关**：允许任意 Origin 的 `/api/*` 状态变更请求通过跨站守卫，等于关掉 CSRF 防护。`CORS_ALLOWED_ORIGINS=*` 只决定 CORS 响应头，**不再**连带放行写请求——否则配了 `*` 的部署里，跨站顶层表单 POST 能把受害者静默登入攻击者账号。被拒时按原因累加 `csrf_rejected_total{reason=origin_not_allowed\|referer_not_allowed\|sec_fetch_site_cross_site}`。 |
 | `CORS_ALLOW_CREDENTIALS` | bool | `False` | 允许浏览器携带 cookie。设为 true 后生效的 SameSite 会变成 `none`（见 `AUTH_COOKIE_SAMESITE`），且来源列表不能含 `*`。 |
 | `MAX_REQUEST_BODY_BYTES` | int | `33554432` | 单个请求体的硬上限（字节，下限 1024），默认 32 MiB。超限返回 413 且不会把 body 读进内存（`app/middleware.py:45`）。 |
 
@@ -251,7 +251,7 @@ AUTH_SECRET=<上面命令的输出>
 APP_ENV=production
 AUTH_SECRET=<≥32 字符的强随机串>
 AUTH_COOKIE_SECURE=true          # 必须，前置反代要提供 HTTPS
-CORS_ALLOWED_ORIGINS=https://app.example.com   # production 留空不回退本地端口
+CORS_ALLOWED_ORIGINS=https://app.example.com   # production/staging 留空不回退本地端口
 ```
 
 `AUTH_SECRET` 的取值不要自己编占位词：`change-me`、`replace-with`、`your-`、`example`、`placeholder`、`insecure` 这六个词按大小写不敏感匹配，命中任何一个都会被生产守卫拒绝，`your-secret-here` 这种「看起来很随机」的值同样不通过。`.env.example` 里的密钥值也都是占位，不能直接上生产。

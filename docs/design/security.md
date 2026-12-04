@@ -266,9 +266,7 @@ MCP 工具的风险等级默认 `safe_write`，并统一声明 `external` 权限
 
 `staging` 必须与前缀一致：它承接入网测试流量、常常连着生产数据的一份拷贝，但**没有**生产那套 WAF 与访问控制。把 `staging` 当开发环境处理，等于在「有真实数据、没有真实防护」的环境里关掉弱密钥检查、`Secure` cookie 与 `/docs` 关闭——这正是最容易被忽略的一档。
 
-散落的 `app_env == "production"` 字面比较是这一档最容易漏的地方：新增一处就漏一处。安全相关的判定都走这一个函数，新增检查项时不会漏掉 `staging`。
-
-仍有两处按字面比较，属已知偏差（改之前先确认语义）：`main.py` 的 `--reload` 拒绝只看 `production`（`staging` 可以开热重启），以及 `app/config/settings.py` 的 CORS 本地回退按 `!= "production"` 判断。
+散落的 `app_env == "production"` 字面比较是这一档最容易漏的地方：新增一处就漏一处。生产级相关的判定都走这一个函数，新增检查项时不会漏掉 `staging`。目前全仓没有残留的字面比较——弱密钥、`Secure` cookie、`/docs` 开关、`--reload` 拒绝与 CORS 本地回退五处都读它。
 
 ## CORS、跨站守卫、安全头与请求体上限
 

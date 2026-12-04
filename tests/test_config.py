@@ -369,10 +369,15 @@ def test_cors_origins_blank_falls_back_to_defaults(raw):
     ]
 
 
-def test_cors_origins_blank_in_production_does_not_fall_back_to_localhost():
-    """生产环境留空就是「不开放跨域」：悄悄放行 localhost 会让本地页面带凭据读生产 API。"""
+@pytest.mark.parametrize("app_env", ["production", "staging"])
+def test_cors_origins_blank_in_production_like_does_not_fall_back_to_localhost(app_env):
+    """生产级环境留空就是「不开放跨域」：悄悄放行 localhost 会让本地页面带凭据读生产 API。
+
+    `staging` 与 `production` 同档：它承接入网测试流量、常连着生产数据的一份拷贝，却没有
+    生产那套 WAF——把这一档当成开发环境，恰好是最容易被忽略的漏法。
+    """
     config = Settings(
-        app_env="production",
+        app_env=app_env,
         auth_secret="x" * 40,
         auth_cookie_secure=True,
         cors_allowed_origins="",
