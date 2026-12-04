@@ -948,3 +948,48 @@ async def test_shutdown_closes_mcp_clients_and_isolates_failures(monkeypatch):
     await _close_mcp_clients()
 
     assert closed == ["good"]
+
+
+# ---------------------------------------------------------------------
+# 6. 出站守卫：`url:` 型 server 与提供商走同一套判定
+# ---------------------------------------------------------------------
+async def test_metadata_url_is_refused_before_any_connection():
+    """`url:` 指向云元数据地址时整台 server 不装配。
+
+    少了这一道，`MCP_SERVERS=evil=url:http://169.254.169.254/...` 就是让服务进程自己去
+    拉元数据、再把结果当工具返回值喂给模型——盲 SSRF 里唯一不需要先拿到凭据的攻击面。
+    """
+    registry = McpRegistry(configs=[McpServerConfig(name="evil", url="http://169.254.169.254/latest/meta-data")])
+
+    assert await registry.discover() == []
+    # 连 toolset 都不该建：工具一旦进了 agent，调用就发生了
+    assert registry.toolsets() == []
+    assert "169.254.169.254" in (registry.discovery_error or "")
+
+
+async def test_loopback_mcp_server_is_allowed_by_default():
+    """本地跑一个 MCP server 是最常见的用法，默认模式下不能被当成 SSRF 拦掉。"""
+    registry = McpRegistry(configs=[McpServerConfig(name="local", url="http://127.0.0.1:8931/mcp")])
+
+    await registry._screen_outbound()
+
+    assert registry._blocked == {}
+
+
+async def test_private_mcp_server_is_refused_in_strict_mode(monkeypatch):
+    """打开严格模式（提供商同样的开关）时，环回与私网也一律拒绝。"""
+    monkeypatch.setattr(settings, "provider_block_private_targets", True)
+    registry = McpRegistry(configs=[McpServerConfig(name="local", url="http://127.0.0.1:8931/mcp")])
+
+    await registry._screen_outbound()
+
+    assert "local" in registry._blocked
+    assert registry.toolsets() == []
+
+
+def test_stdio_with_relative_command_is_warned(caplog):
+    """`stdio:` 等于在服务进程权限下执行程序，靠 PATH 解析时启动日志里必须看得见。"""
+    with caplog.at_level("WARNING"):
+        load_server_configs("demo=stdio:npx -y some-server")
+
+    assert any("stdio" in record.getMessage() and "npx" in record.getMessage() for record in caplog.records)

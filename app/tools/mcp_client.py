@@ -24,6 +24,7 @@ from app.config import settings
 from app.runtime.approval import RISK_METADATA_KEY
 from app.runtime.permissions import PERMISSIONS_METADATA_KEY, Permission
 from app.services.metrics import metrics
+from app.services.network_guard import UnsafeOutboundTargetError, reject_unsafe_target
 from app.services.sandbox.base import MAX_OUTPUT_HEAD_CHARS, MAX_OUTPUT_TAIL_CHARS
 
 logger = logging.getLogger(__name__)
@@ -202,6 +203,16 @@ def load_server_configs(raw: str | None = None) -> list[McpServerConfig]:
         seen.add(validated_name)
 
         parsed = parse_server_spec(spec)
+        if parsed.command is not None and not parsed.command.startswith("/"):
+            # 不拦（`npx` / `uvx` 这类靠 PATH 解析的用法是合法的），但要在启动日志里看得见：
+            # `stdio:` 等于在服务进程的权限下执行任意程序，而这一行由运维手写，写错时
+            # 唯一的现象是「工具不见了」或「服务器上多了个进程」。
+            logger.warning(
+                "MCP server %s 用 stdio 启动非绝对路径的命令 %r：它会在服务进程权限下执行，"
+                "且不走任何出站守卫；请确认这是有意的",
+                validated_name,
+                parsed.command,
+            )
         configs.append(
             McpServerConfig(
                 name=validated_name,
@@ -515,12 +526,36 @@ class McpRegistry:
     #: 发现之后才出现的故障（server 断连、工具名越界），按 server 去重保留最新一条：
     #: 不去重的话每轮对话都会追加一次，`discovery_error` 会长成一条几十行的串。
     _runtime_errors: dict[str, str] = field(default_factory=dict)
+    #: 出站守卫拦下的 server（名字 → 原因）。发现期算一次，`toolsets()` 据此不再装配。
+    _blocked: dict[str, str] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         self._toolsets = None
         self._discovered = None
         self._discovery_error = None
         self._runtime_errors = {}
+        self._blocked = {}
+
+    async def _screen_outbound(self) -> None:
+        """用提供商同一套出站守卫检查 `url:` 型 server，命中则整台 server 不装配。
+
+        少了这一道，`MCP_SERVERS=evil=url:http://169.254.169.254/...` 就能让服务进程
+        自己去拉云元数据，结果再作为工具返回值喂给模型——同仓库认定的「盲 SSRF 里唯一
+        不需要先拿到凭据的攻击面」。`provider_block_private_targets` 关闭时（默认）
+        只有元数据族被拦，本机或内网的 MCP server 照常用。
+
+        `stdio:` 不用查：它根本不是网络出站，但会在服务进程权限下执行程序，所以
+        `load_server_configs` 对非绝对路径的命令留 WARNING。
+        这里必须自己处理异常：一个 server 被拦不能拖垮其他 server 的发现。
+        """
+        for config in self.configs:
+            if not config.url or config.name in self._blocked:
+                continue
+            try:
+                await reject_unsafe_target(config.url)
+            except UnsafeOutboundTargetError as exc:
+                self._blocked[config.name] = f"{config.name}: 出站地址被拒绝（{exc}）"
+                logger.error("MCP server %s 的出站地址被守卫拦下，本次启动不装配：%s", config.name, exc)
 
     def toolsets(self) -> list[AbstractToolset[None]]:
         """取惰性构造并缓存的 toolset 列表。
@@ -531,6 +566,9 @@ class McpRegistry:
 
         built: list[McpToolsetBinding] = []
         for config in self.configs:
+            if config.name in self._blocked:
+                # 被守卫拦下的 server 连 toolset 都不建：它的工具一旦进了 agent，调用就发生了。
+                continue
             try:
                 # `on_error` 把**运行期**故障也写回同一个地方：发现成功不代表之后一直可用。
                 built.append(build_toolset(config, on_error=self._note_runtime_failure))
@@ -558,8 +596,11 @@ class McpRegistry:
         if self._discovered is not None:
             return self._discovered
 
+        # 必须先筛再建：`bindings()` 会惰性构造 toolset，被拦下的 server 不该构造出来。
+        await self._screen_outbound()
+
         found: list[McpToolInfo] = []
-        errors: list[str] = []
+        errors: list[str] = list(self._blocked.values())
         for tools, error in await asyncio.gather(*(self._discover_one(b) for b in self.bindings())):
             found.extend(tools)
             if error:
@@ -615,6 +656,7 @@ class McpRegistry:
         self._discovered = None
         self._discovery_error = None
         self._runtime_errors = {}
+        self._blocked = {}
 
 
 async def _list_server_tools(toolset: MCPToolset) -> list[tuple[str, str]]:
