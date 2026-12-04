@@ -63,17 +63,26 @@ class _RecordingBind:
 
 
 def test_upgrade_stamps_when_business_tables_exist():
-    """表已在（init.sql 已跑过）：创建版本表并 stamp，不抛错、不产出任何业务 DDL。"""
+    """表已在（init.sql 已跑过）：创建版本表并 stamp，不抛错、不产出任何业务 DDL。
+
+    探针 + CREATE + INSERT 必须是**三条**独立语句：asyncpg 走扩展查询协议时一个 statement
+    只接受一条命令，两条 SQL 拼在一起在生产上是 `cannot insert multiple commands into a
+    prepared statement`（而 psycopg2 驱动的本地环境照样跑通，所以离线用例要盯住条数）。
+    """
     baseline = importlib.import_module("migrations.versions.0001_baseline")
     recorded = _RecordingBind(True)
 
     with patch.object(baseline.op, "get_bind", return_value=recorded):
         baseline.upgrade()
 
-    assert len(recorded.statements) == 2
+    assert len(recorded.statements) == 3
     assert "to_regclass" in recorded.statements[0]
     assert "CREATE TABLE IF NOT EXISTS alembic_version" in recorded.statements[1]
-    assert "0001_baseline" in recorded.statements[1]
+    assert "INSERT INTO alembic_version" in recorded.statements[2]
+    assert "0001_baseline" in recorded.statements[2]
+    # 单条语句里不许再出现分号分隔的第二条命令。
+    for statement in recorded.statements[1:]:
+        assert statement.count(";") == 0
 
 
 def test_upgrade_raises_and_points_to_init_sql_when_tables_absent():

@@ -29,14 +29,21 @@ depends_on: str | Sequence[str] | None = None
 #: 判断「库是否已由 init.sql 建过」的探针表：init.sql 的第一张业务表。
 PROBE_TABLE = "app_setting"
 
-#: 打版本戳的 DDL。`CREATE TABLE IF NOT EXISTS` + `ON CONFLICT DO UPDATE`：重复 stamp 幂等。
-STAMP_SQL = f"""\
+#: 建版本表的 DDL。`CREATE TABLE IF NOT EXISTS`：重复 stamp 幂等。
+#: 与下面的 INSERT 必须分成两条常量、两次 `execute`：asyncpg 走扩展查询协议时一个 statement
+#: 只允许一条命令（`cannot insert multiple commands into a prepared statement`），把两条 SQL
+#: 拼进同一个字符串在生产上（asyncpg）是语法错，而在 psycopg2 驱动的本地/CI 里却跑得通。
+CREATE_VERSION_TABLE_SQL = """\
 CREATE TABLE IF NOT EXISTS alembic_version (
     version_num VARCHAR(32) NOT NULL, PRIMARY KEY (version_num)
-);
+)
+"""
+
+#: 打版本戳的 DML。`ON CONFLICT DO UPDATE`：同一版本重复 stamp 幂等。
+STAMP_INSERT_SQL = f"""\
 INSERT INTO alembic_version (version_num)
 VALUES ('{revision}')
-ON CONFLICT (version_num) DO UPDATE SET version_num = EXCLUDED.version_num;
+ON CONFLICT (version_num) DO UPDATE SET version_num = EXCLUDED.version_num
 """
 
 
@@ -50,7 +57,9 @@ def upgrade() -> None:
             "（新库：docker compose up -d postgres 后 `uv run uvicorn app.server:app` 启动一次），"
             "再运行 alembic stamp head / alembic upgrade head。"
         )
-    connection.execute(text(STAMP_SQL))
+    # 必须两次 execute：一条 statement 里放多条命令在 asyncpg 的扩展协议下会被拒。
+    connection.execute(text(CREATE_VERSION_TABLE_SQL))
+    connection.execute(text(STAMP_INSERT_SQL))
 
 
 def downgrade() -> None:
