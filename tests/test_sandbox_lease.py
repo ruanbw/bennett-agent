@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 import uuid
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
@@ -52,6 +53,8 @@ from app.services.sandbox.lease import (
     OPEN_STATES,
     STATE_DESTROY_FAILED,
     STATE_DESTROYED,
+    STATE_DESTROYING,
+    STATE_PROVISIONING,
     STATE_READY,
     DestroyCandidate,
     LeaseView,
@@ -358,6 +361,146 @@ async def test_mark_destroying_keeps_the_old_semantics_without_idle_before():
 
     assert await lease_repo.mark_destroying(cast(Any, session), "sbx_now", now=moment) is True
     assert "last_activity" not in _sql(session.statements[0])
+
+
+# ---------------------------------------------------------------------
+# 1c. provisioning 窗口的销毁逃逸：销毁请求必须能抢进 destroying，建机方不得 claim 成 ready
+# ---------------------------------------------------------------------
+async def test_mark_destroying_accepts_provisioning():
+    """封禁/重置在建机窗口到来时，`mark_destroying` 必须认 provisioning（迁到 destroying）。
+
+    只认 ready/paused 时，销毁方抢不到便静默跳过，建机方随后 claim 成 ready，机器逃逸到空闲回收。
+    """
+    session = _RecordingSession(counts=[1])
+
+    assert await lease_repo.mark_destroying(cast(Any, session), "sbx_building") is True
+    assert f"'{STATE_PROVISIONING}'" in _sql(session.statements[0])
+
+
+class _NestedTx:
+    async def __aenter__(self) -> None:
+        return None
+
+    async def __aexit__(self, *exc_info: object) -> bool:
+        return False
+
+
+class _ProvisioningSession:
+    """`ensure_lease` 的最小有状态替身：按语句字面 SQL 复刻条件 UPDATE 的 claim 语义。
+
+    只覆盖本文件这组用例走到的会话方法；建机期间的并发动作由假 `create` 直接改 `row` 模拟
+    （销毁方抢成 destroying / 删号级联删行），与真实并发的落点一致。
+    """
+
+    def __init__(self) -> None:
+        self.row: SandboxLease | None = None
+        self.statements: list[object] = []
+        self.commits = 0
+
+    def begin_nested(self) -> _NestedTx:
+        return _NestedTx()
+
+    def add(self, row: SandboxLease) -> None:
+        self.row = row
+
+    async def flush(self) -> None:
+        return None
+
+    async def commit(self) -> None:
+        self.commits += 1
+
+    async def execute(self, statement: object) -> None:
+        self.statements.append(statement)
+        return None
+
+    async def scalar(self, statement: object) -> object:
+        self.statements.append(statement)
+        sql = _sql(statement)
+        if sql.startswith("UPDATE"):
+            # provisioning -> ready 的 claim：状态已离开 provisioning 就改不到行（返回 None）。
+            if self.row is not None and self.row.state == STATE_PROVISIONING:
+                matched = re.search(r"provider_ref='([^']*)'", sql)
+                self.row.state = STATE_READY
+                self.row.provider_ref = matched.group(1) if matched else None
+                return self.row.id
+            return None
+        if "count" in sql:
+            return 0
+        if self.row is not None and self.row.state in LIVE_STATES:
+            return self.row
+        return None
+
+
+async def test_builder_destroys_its_handle_when_destroy_claimed_the_lease_during_provisioning():
+    """封禁路径在建机窗口抢成 destroying 后，建机方不得 claim 成 ready，必须销毁自己刚建出的句柄。
+
+    异常语义不变：仍按既有契约抛 `SandboxError`（工具层译成统一失败文案），只是抛之前机器已销毁、
+    不再是「需要人工回收」。
+    """
+    session = _ProvisioningSession()
+    provider = FakeProvider()
+
+    async def create(spec: SandboxSpec) -> SandboxHandle:
+        assert session.row is not None
+        session.row.state = STATE_DESTROYING  # 模拟 `mark_destroying` 在建机窗口抢到销毁权
+        return SandboxHandle(ref="fake-1", ready_ms=1)
+
+    async def destroy(ref: str) -> None:
+        await provider.destroy(ref)
+
+    with pytest.raises(SandboxError):
+        await lease_repo.ensure_lease(
+            cast(Any, session), user_id=uuid.uuid4(), session_id="sess_x", create=create, destroy=destroy
+        )
+
+    assert provider.destroyed == ["fake-1"], "刚建出的句柄必须由建机方销毁"
+    assert session.row is not None
+    assert session.row.state == STATE_DESTROYING, "不得 claim 成 ready"
+    assert session.row.provider_ref is None
+
+
+async def test_builder_destroys_its_handle_when_the_lease_row_vanishes_during_provisioning():
+    """删号级联删掉租约行时，建机方同样销毁自建句柄（同一条 claim 失败路径），不留无主机器。"""
+    session = _ProvisioningSession()
+    provider = FakeProvider()
+
+    async def create(spec: SandboxSpec) -> SandboxHandle:
+        session.row = None  # 模拟用户行被删后租约行级联消失
+        return SandboxHandle(ref="fake-1", ready_ms=1)
+
+    async def destroy(ref: str) -> None:
+        await provider.destroy(ref)
+
+    with pytest.raises(SandboxError):
+        await lease_repo.ensure_lease(
+            cast(Any, session), user_id=uuid.uuid4(), session_id="sess_x", create=create, destroy=destroy
+        )
+
+    assert provider.destroyed == ["fake-1"]
+
+
+async def test_normal_provisioning_still_claims_ready_without_a_destroy_request():
+    """回归：没有销毁请求时 provisioning -> ready 且 provider_ref 回填，行为逐字不变。"""
+    session = _ProvisioningSession()
+    provider = FakeProvider()
+
+    async def create(spec: SandboxSpec) -> SandboxHandle:
+        return SandboxHandle(ref="fake-1", ready_ms=1)
+
+    async def destroy(ref: str) -> None:
+        await provider.destroy(ref)
+
+    lease, created = await lease_repo.ensure_lease(
+        cast(Any, session), user_id=uuid.uuid4(), session_id="sess_x", create=create, destroy=destroy
+    )
+
+    assert created is True
+    assert lease.state == STATE_READY
+    assert lease.provider_ref == "fake-1"
+    assert provider.destroyed == []
+    assert session.row is not None
+    assert session.row.state == STATE_READY
+    assert session.row.provider_ref == "fake-1"
 
 
 # ---------------------------------------------------------------------

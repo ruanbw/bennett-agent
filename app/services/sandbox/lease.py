@@ -452,6 +452,7 @@ async def ensure_lease(
     user_id: uuid.UUID,
     session_id: str,
     create: Callable[[SandboxSpec], Awaitable[SandboxHandle]],
+    destroy: Callable[[str], Awaitable[None]] | None = None,
     now: datetime | None = None,
 ) -> tuple[LeaseView, bool]:
     """取或建这个用户的机器，返回 `(租约, 是否本次新建)`；寻址只看 `user_id`，会话共享一台。
@@ -516,10 +517,22 @@ async def ensure_lease(
     )
     await session.commit()
     if claimed is None:
-        # 只可能发生在「有人在我们建机期间把这行从 provisioning 挪走」：不猜着自愈而是
-        # 响亮地失败，因为这台机器的 ref 只在这里出现过，静默吞掉就永远查不到它。
+        # 建机期间租约离开了 provisioning：要么被销毁路径抢成 destroying，要么行已被级联删除。
+        # 刚建出的这台机器只有本函数手里有 ref（销毁方在 provisioning 快照上看不到 ref），
+        # 所以由建机方自己销毁句柄，绝不 claim 成 ready 留下无主机器；销毁失败只告警留 ref 待人工
+        # 回收。随后仍按既有契约抛 SandboxError，让调用方把本次执行收尾为失败。
+        if destroy is not None:
+            try:
+                await destroy(handle.ref)
+                logger.warning(
+                    "建机期间租约已被销毁请求接管，已销毁刚建出的句柄: lease_id=%s ref=%s", lease_id, handle.ref
+                )
+            except Exception:  # noqa: BLE001 - 销毁失败不吞 ref，靠日志人工回收
+                logger.warning(
+                    "建机期间销毁刚建出的句柄失败，需人工回收: lease_id=%s ref=%s", lease_id, handle.ref, exc_info=True
+                )
         raise SandboxError(
-            f"租约在建机期间离开了 provisioning（lease_id={lease_id}, ref={handle.ref}）：机器需要人工回收。"
+            f"租约在建机期间离开了 provisioning（lease_id={lease_id}, ref={handle.ref}）：本次执行环境不可用。"
         )
 
     return (
@@ -587,8 +600,9 @@ async def mark_destroying(
     conditions = [
         SandboxLease.id == lease_id,
         or_(
-            # 正常入口：三种「可以开始销毁」的状态
-            SandboxLease.state.in_((STATE_READY, STATE_PAUSED, STATE_DESTROY_FAILED)),
+            # 正常入口：四种「可以开始销毁」的状态。provisioning 也在内：建机窗口里来封禁/重置时
+            # 必须先把租约抢进 destroying，否则建机方 claim 成 ready 后这台机器就逃逸了（ref 只有它知道）。
+            SandboxLease.state.in_((STATE_PROVISIONING, STATE_READY, STATE_PAUSED, STATE_DESTROY_FAILED)),
             # 重入入口：`destroying` 只在那次销毁真的卡住后才允许重抢——无条件的
             # `state='destroying'` 会让两个并发回收者都满足条件各自提交。
             and_(

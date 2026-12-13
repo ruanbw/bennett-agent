@@ -225,6 +225,7 @@ async def _destroy_many(leases: list[LeaseView], *, reason: str, provider: Sandb
         try:
             async with async_session_maker() as session:
                 if not await mark_destroying(session, lease.id):
+                    logger.warning("强制销毁：抢不到销毁权，跳过这一台 (lease=%s state=%s)", lease.id, lease.state)
                     continue
             if await _destroy_lease(lease, reason=reason, provider=provider):
                 destroyed += 1

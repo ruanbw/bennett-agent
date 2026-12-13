@@ -12,7 +12,7 @@ import uuid
 from app.db import async_session_maker
 from app.services.sandbox import get_provider
 from app.services.sandbox import lease as lease_repo
-from app.services.sandbox.base import ExecResult
+from app.services.sandbox.base import ExecResult, owner_tag
 from app.services.sandbox.lease import DESTROY_USER_RESET, LeaseView
 
 logger = logging.getLogger(__name__)
@@ -23,12 +23,19 @@ async def ensure_for_scope(*, user_id: uuid.UUID, session_id: str) -> LeaseView:
     幂等点在 `sandbox_lease` 的部分唯一索引（`ensure_lease`）；会话何时开、何时提交留在这里，
     工具层不必知道。
     """
+    provider = get_provider()
+
+    async def _destroy(ref: str) -> None:
+        # 建机期间租约被销毁请求接管时，由建机方销毁自己刚建出的句柄（见 `lease.ensure_lease`）。
+        await provider.destroy(ref, owner_tag=owner_tag(user_id))
+
     async with async_session_maker() as session:
         lease, _created = await lease_repo.ensure_lease(
             session,
             user_id=user_id,
             session_id=session_id,
-            create=get_provider().create,
+            create=provider.create,
+            destroy=_destroy,
         )
     return lease
 
