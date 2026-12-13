@@ -47,4 +47,3 @@ export function FontProvider({ children }: { children: React.ReactNode }) {
     <FontContext value={{ font, setFont, resetFont }}>{children}</FontContext>
   )
 }
-

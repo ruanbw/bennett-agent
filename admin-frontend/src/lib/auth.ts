@@ -8,9 +8,8 @@
  * 后端对应实现：`app/api/auth.py`。会话是 HttpOnly cookie（默认 `bennett_session`），
  * 与用户端**共享同一个会话**：在用户端登录过且角色够，打开管理后台就是已登录状态。
  */
-
-import { apiFetch, readErrorDetail } from './api';
-import { ROLE_LABELS } from './admin';
+import { ROLE_LABELS } from './admin'
+import { apiFetch, readErrorDetail } from './api'
 
 /** 「当前登录用户」的查询键：路由守卫、登录页和登出共用同一份。 */
 export const authKeys = {
@@ -19,16 +18,16 @@ export const authKeys = {
 
 /** 当前登录用户。字段与后端 `UserRead` 对齐（snake_case 是线上契约）。 */
 export interface AuthUser {
-  id: string;
-  email: string;
-  is_active: boolean;
-  is_superuser: boolean;
-  is_verified: boolean;
+  id: string
+  email: string
+  is_active: boolean
+  is_superuser: boolean
+  is_verified: boolean
   /**
    * 角色：`user` / `admin` / `superadmin`（见后端 `app/roles.py`），是能否使用管理后台的
    * 唯一依据；`is_superuser` 只是它 `>= admin` 的派生镜像，后端鉴权也只读 role。
    */
-  role: string;
+  role: string
 }
 
 /**
@@ -37,11 +36,11 @@ export interface AuthUser {
  * 用集合而不是 `role === 'admin'`：`superadmin` 权限严格包含 `admin` 的全部能力，
  * 写成等号会把最高一档漏掉（表现为「超管登录后被挡在门外」）。
  */
-const ADMIN_ROLES = new Set(['admin', 'superadmin']);
+const ADMIN_ROLES = new Set(['admin', 'superadmin'])
 
 /** 能否使用管理后台。权限的最终裁决在后端（403），这里只决定界面走向。 */
 export function canAccessAdmin(user: AuthUser | null): boolean {
-  return user !== null && ADMIN_ROLES.has(user.role);
+  return user !== null && ADMIN_ROLES.has(user.role)
 }
 
 /**
@@ -51,16 +50,16 @@ export function canAccessAdmin(user: AuthUser | null): boolean {
  * 用户表说管理员」——同一个人在同一个页面上有两种叫法。
  */
 export function roleLabelOf(user: AuthUser | null): string {
-  if (!user) return '未登录';
-  return ROLE_LABELS[user.role] ?? user.role;
+  if (!user) return '未登录'
+  return ROLE_LABELS[user.role] ?? user.role
 }
 
 /** 是否是最高一档（决定「用户管理」里能否改角色）。 */
 export function isSuperadmin(user: AuthUser | null): boolean {
-  return user?.role === 'superadmin';
+  return user?.role === 'superadmin'
 }
 
-export type AuthResult = { ok: true } | { ok: false; message: string };
+export type AuthResult = { ok: true } | { ok: false; message: string }
 
 /**
  * 认证请求超时。
@@ -68,18 +67,18 @@ export type AuthResult = { ok: true } | { ok: false; message: string };
  * 没有超时的话：启动探测挂在半路会让登录页永远停在 loading，登录请求挂起会让按钮
  * 永远禁用（连重试的入口都没有）。15s 够慢网络下的表单提交，又不至于像卡死。
  */
-const AUTH_TIMEOUT_MS = 15_000;
+const AUTH_TIMEOUT_MS = 15_000
 
 /** 服务器不可达（网络故障、5xx、超时）时的统一提示：与「未登录」是两回事。 */
-const SERVER_UNREACHABLE_MESSAGE = '无法连接服务器，请检查网络后重试';
+const SERVER_UNREACHABLE_MESSAGE = '无法连接服务器，请检查网络后重试'
 
 /** 请求超时（AbortSignal.timeout 触发）时的提示。 */
-const REQUEST_TIMEOUT_MESSAGE = '请求超时，请检查网络后重试';
+const REQUEST_TIMEOUT_MESSAGE = '请求超时，请检查网络后重试'
 
 /** 判断一个错误是不是「中断/超时」：AbortSignal.timeout 抛的 name 是 TimeoutError。 */
 function isAbortError(err: unknown): boolean {
-  const name = (err as { name?: unknown } | null)?.name;
-  return name === 'AbortError' || name === 'TimeoutError';
+  const name = (err as { name?: unknown } | null)?.name
+  return name === 'AbortError' || name === 'TimeoutError'
 }
 
 /**
@@ -89,7 +88,9 @@ function isAbortError(err: unknown): boolean {
  * 但说清是哪一种能省掉一轮「我网络没问题啊」的困惑。
  */
 export function describeConnectionError(err: unknown): string {
-  return isAbortError(err) ? REQUEST_TIMEOUT_MESSAGE : SERVER_UNREACHABLE_MESSAGE;
+  return isAbortError(err)
+    ? REQUEST_TIMEOUT_MESSAGE
+    : SERVER_UNREACHABLE_MESSAGE
 }
 
 /**
@@ -99,10 +100,11 @@ export function describeConnectionError(err: unknown): string {
  * 中文 detail（后端的 reason 字段）原样透出，其余兜底保留原文便于诊断。
  */
 function describeAuthError(detail: string, status?: number): string {
-  if (!detail) return status ? `请求失败（HTTP ${status}）` : '请求失败，请稍后重试';
-  if (detail === 'LOGIN_BAD_CREDENTIALS') return '邮箱或密码错误';
-  if (/[\u4e00-\u9fff]/.test(detail)) return detail;
-  return `认证请求失败：${detail}`;
+  if (!detail)
+    return status ? `请求失败（HTTP ${status}）` : '请求失败，请稍后重试'
+  if (detail === 'LOGIN_BAD_CREDENTIALS') return '邮箱或密码错误'
+  if (/[\u4e00-\u9fff]/.test(detail)) return detail
+  return `认证请求失败：${detail}`
 }
 
 /**
@@ -112,12 +114,14 @@ function describeAuthError(detail: string, status?: number): string {
  * 所以调用方不应把它当异常打日志。
  */
 export async function fetchCurrentUser(): Promise<AuthUser | null> {
-  const response = await apiFetch('/api/auth/me', { timeoutMs: AUTH_TIMEOUT_MS });
+  const response = await apiFetch('/api/auth/me', {
+    timeoutMs: AUTH_TIMEOUT_MS,
+  })
 
-  if (response.status === 401) return null;
-  if (!response.ok) throw new Error(`HTTP ${response.status}`);
+  if (response.status === 401) return null
+  if (!response.ok) throw new Error(`HTTP ${response.status}`)
 
-  return (await response.json()) as AuthUser;
+  return (await response.json()) as AuthUser
 }
 
 export type LoginAttempt =
@@ -127,7 +131,7 @@ export type LoginAttempt =
    *   - `credentials`：登录请求本身失败，用户还没建立起任何会话；
    *   - `session`：POST 成功但会话没建立（cookie 没被接受、探测网络失败）。
    */
-  | { ok: false; stage: 'credentials' | 'session'; message: string };
+  | { ok: false; stage: 'credentials' | 'session'; message: string }
 
 /**
  * 登录的完整流程：POST 之后还要探测一次 `/me`。
@@ -139,39 +143,57 @@ export type LoginAttempt =
  * 两步必须包在同一个 pending 窗口里（见 `App.tsx`），否则连点会发出第二次登录——
  * 后端每次登录都新建一条会话记录。
  */
-export async function login(email: string, password: string): Promise<LoginAttempt> {
-  let response: Response;
+export async function login(
+  email: string,
+  password: string
+): Promise<LoginAttempt> {
+  let response: Response
   try {
     response = await apiFetch('/api/auth/login', {
       method: 'POST',
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
       body: new URLSearchParams({ username: email, password }),
       timeoutMs: AUTH_TIMEOUT_MS,
-    });
+    })
   } catch (err) {
     // 失败原因由登录页展示，这里不再打日志（eslint no-console，且日志对管理员不可见）
-    return { ok: false, stage: 'credentials', message: describeConnectionError(err) };
+    return {
+      ok: false,
+      stage: 'credentials',
+      message: describeConnectionError(err),
+    }
   }
 
   if (!response.ok) {
     return {
       ok: false,
       stage: 'credentials',
-      message: describeAuthError(await readErrorDetail(response), response.status),
-    };
+      message: describeAuthError(
+        await readErrorDetail(response),
+        response.status
+      ),
+    }
   }
 
   try {
-    const user = await fetchCurrentUser();
+    const user = await fetchCurrentUser()
     if (!user) {
       // 登录接口说成功、但探测说未登录：cookie 没被浏览器接受（例如
       // AUTH_COOKIE_SECURE=true 却在 http 下访问）。宁可让用户重试，
       // 也不要进到「已登录但不知道是谁」的半残状态。
-      return { ok: false, stage: 'session', message: '登录未生效，请检查浏览器是否接受 cookie' };
+      return {
+        ok: false,
+        stage: 'session',
+        message: '登录未生效，请检查浏览器是否接受 cookie',
+      }
     }
-    return { ok: true, user };
+    return { ok: true, user }
   } catch (err) {
-    return { ok: false, stage: 'session', message: describeConnectionError(err) };
+    return {
+      ok: false,
+      stage: 'session',
+      message: describeConnectionError(err),
+    }
   }
 }
 
@@ -184,24 +206,29 @@ export async function login(email: string, password: string): Promise<LoginAttem
  */
 export async function logout(): Promise<AuthResult> {
   const attempt = async (): Promise<void> => {
-    const response = await apiFetch('/api/auth/logout', { timeoutMs: AUTH_TIMEOUT_MS });
+    const response = await apiFetch('/api/auth/logout', {
+      timeoutMs: AUTH_TIMEOUT_MS,
+    })
     // 非 2xx 也算失败：服务端 500（会话没删）被当成登出成功，用户会以为已经退出。
     // 401 是例外——服务端会话已经不存在，这正是登出想要的结果。
     if (!response.ok && response.status !== 401) {
-      throw new Error(`HTTP ${response.status}`);
-    }
-  };
-
-  try {
-    await attempt();
-  } catch {
-    // 第一次失败重试一次；两次都失败时返回未确认结果，由界面明确提示
-    try {
-      await attempt();
-    } catch {
-      return { ok: false, message: '登出未确认：服务端会话可能仍有效，请关闭浏览器后重试' };
+      throw new Error(`HTTP ${response.status}`)
     }
   }
 
-  return { ok: true };
+  try {
+    await attempt()
+  } catch {
+    // 第一次失败重试一次；两次都失败时返回未确认结果，由界面明确提示
+    try {
+      await attempt()
+    } catch {
+      return {
+        ok: false,
+        message: '登出未确认：服务端会话可能仍有效，请关闭浏览器后重试',
+      }
+    }
+  }
+
+  return { ok: true }
 }

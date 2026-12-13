@@ -1,8 +1,21 @@
 import { useMemo, useState } from 'react'
-import { zodResolver } from '@hookform/resolvers/zod'
 import { type Resolver, useForm } from 'react-hook-form'
+import { zodResolver } from '@hookform/resolvers/zod'
 import { AlertTriangle, Loader2 } from 'lucide-react'
-
+import {
+  buildModelPayload,
+  createProviderModel,
+  describeFailure,
+  ROLE_LABELS,
+  updateModel,
+  type AdminModel,
+  type AdminProvider,
+  type ModelRole,
+} from '@/lib/admin'
+import {
+  MAX_MODEL_DISPLAY_NAME_CHARS,
+  type ModelFormValues,
+} from '@/lib/schemas'
 import { Alert, AlertDescription } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
 import {
@@ -31,17 +44,6 @@ import {
   SelectValue,
 } from '@/components/ui/select'
 import { Switch } from '@/components/ui/switch'
-import {
-  buildModelPayload,
-  createProviderModel,
-  describeFailure,
-  ROLE_LABELS,
-  updateModel,
-  type AdminModel,
-  type AdminProvider,
-  type ModelRole,
-} from '@/lib/admin'
-import { MAX_MODEL_DISPLAY_NAME_CHARS, type ModelFormValues } from '@/lib/schemas'
 import { modelFormSchema } from '../lib/model-form'
 
 /** 弹窗要作用的对象：新增时 `model` 为 `null`，编辑时是被编辑的那一行。 */
@@ -66,7 +68,9 @@ function draftFromModel(model: AdminModel | null): ModelFormValues {
     reasoning: Boolean(model?.reasoning),
     // 老后端/存量行读不到合法门槛时按存量默认 `user`（全员可用），不让表单因脏值卡死。
     minRole:
-      model?.min_role === 'admin' || model?.min_role === 'superadmin' ? model.min_role : 'user',
+      model?.min_role === 'admin' || model?.min_role === 'superadmin'
+        ? model.min_role
+        : 'user',
     // 未知就保留未知（null）：布尔开关会把「未知」与「明确不支持」都画成关，保存时误写 false。
     supportsVision: model?.supports_vision ?? null,
   }
@@ -106,7 +110,11 @@ function visionFromSelect(value: string): boolean | null {
  * 新增时多一个「上游模型 ID」输入：它是路由键的组成部分，没有默认值可猜。展示名可以留空，
  * 后端会回退成 `model_id` 的最后一段（见 `lib/model-form.ts` 的说明）。
  */
-export function ModelDialog({ target, onOpenChange, onSaved }: ModelDialogProps) {
+export function ModelDialog({
+  target,
+  onOpenChange,
+  onSaved,
+}: ModelDialogProps) {
   const open = target !== null
   const model = target?.model ?? null
   const isCreate = target !== null && target.model === null
@@ -160,7 +168,7 @@ function ModelForm({
   // `ModelFormValues` 上，否则 react-hook-form 会把表单值推导成 `FieldValues`
   const resolver = useMemo<Resolver<ModelFormValues>>(
     () => zodResolver(modelFormSchema(isCreate ? 'create' : 'edit')),
-    [isCreate],
+    [isCreate]
   )
 
   const form = useForm<ModelFormValues>({
@@ -212,13 +220,19 @@ function ModelForm({
               }}
               placeholder='如 deepseek-chat'
               aria-invalid={modelIdError ? true : undefined}
-              aria-describedby={modelIdError ? 'admin-model-id-error' : undefined}
+              aria-describedby={
+                modelIdError ? 'admin-model-id-error' : undefined
+              }
               spellCheck={false}
               autoComplete='off'
               disabled={pending}
             />
             {modelIdError ? (
-              <p id='admin-model-id-error' role='alert' className='text-sm text-destructive'>
+              <p
+                id='admin-model-id-error'
+                role='alert'
+                className='text-sm text-destructive'
+              >
                 {modelIdError}
               </p>
             ) : (
@@ -238,7 +252,9 @@ function ModelForm({
               <FormControl>
                 <Input
                   maxLength={MAX_MODEL_DISPLAY_NAME_CHARS}
-                  placeholder={isCreate ? '留空则用模型 ID 的最后一段' : undefined}
+                  placeholder={
+                    isCreate ? '留空则用模型 ID 的最后一段' : undefined
+                  }
                   disabled={pending}
                   {...field}
                 />
@@ -256,7 +272,12 @@ function ModelForm({
               <FormItem>
                 <FormLabel>上下文窗口</FormLabel>
                 <FormControl>
-                  <Input inputMode='numeric' placeholder='如 128000' disabled={pending} {...field} />
+                  <Input
+                    inputMode='numeric'
+                    placeholder='如 128000'
+                    disabled={pending}
+                    {...field}
+                  />
                 </FormControl>
                 <FormMessage />
               </FormItem>
@@ -269,7 +290,12 @@ function ModelForm({
               <FormItem>
                 <FormLabel>最大输出 tokens</FormLabel>
                 <FormControl>
-                  <Input inputMode='numeric' placeholder='如 8192' disabled={pending} {...field} />
+                  <Input
+                    inputMode='numeric'
+                    placeholder='如 8192'
+                    disabled={pending}
+                    {...field}
+                  />
                 </FormControl>
                 <FormMessage />
               </FormItem>
@@ -287,12 +313,16 @@ function ModelForm({
             <div className='flex items-center justify-between gap-3 rounded-lg border px-3 py-2'>
               <div className='min-w-0 space-y-0.5'>
                 <div className='text-sm font-medium'>推理模型</div>
-                <p className='text-xs text-muted-foreground'>决定对话里是否展示思考等级选择器。</p>
+                <p className='text-xs text-muted-foreground'>
+                  决定对话里是否展示思考等级选择器。
+                </p>
               </div>
               <Switch
                 checked={field.value}
                 onCheckedChange={field.onChange}
-                aria-label={model ? `推理能力 ${model.display_name}` : '该模型支持思考'}
+                aria-label={
+                  model ? `推理能力 ${model.display_name}` : '该模型支持思考'
+                }
                 disabled={pending}
               />
             </div>
@@ -306,7 +336,11 @@ function ModelForm({
             render={({ field }) => (
               <FormItem>
                 <FormLabel>可用角色</FormLabel>
-                <Select value={field.value} onValueChange={field.onChange} disabled={pending}>
+                <Select
+                  value={field.value}
+                  onValueChange={field.onChange}
+                  disabled={pending}
+                >
                   <FormControl>
                     <SelectTrigger className='w-full' aria-label='可用角色'>
                       <SelectValue />
@@ -335,7 +369,9 @@ function ModelForm({
                 <FormLabel>图片支持</FormLabel>
                 <Select
                   value={visionSelectValue(field.value)}
-                  onValueChange={(value) => field.onChange(visionFromSelect(value))}
+                  onValueChange={(value) =>
+                    field.onChange(visionFromSelect(value))
+                  }
                   disabled={pending}
                 >
                   <FormControl>
@@ -368,11 +404,24 @@ function ModelForm({
         )}
 
         <DialogFooter>
-          <Button type='button' variant='outline' size='sm' onClick={onClose} disabled={pending}>
+          <Button
+            type='button'
+            variant='outline'
+            size='sm'
+            onClick={onClose}
+            disabled={pending}
+          >
             取消
           </Button>
-          <Button type='submit' size='sm' disabled={pending} className='gap-1.5'>
-            {pending && <Loader2 className='size-3.5 animate-spin' aria-hidden='true' />}
+          <Button
+            type='submit'
+            size='sm'
+            disabled={pending}
+            className='gap-1.5'
+          >
+            {pending && (
+              <Loader2 className='size-3.5 animate-spin' aria-hidden='true' />
+            )}
             {isCreate ? '添加' : '保存'}
           </Button>
         </DialogFooter>

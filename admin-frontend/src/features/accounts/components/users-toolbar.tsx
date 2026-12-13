@@ -1,9 +1,8 @@
 import { useEffect, useRef, useState } from 'react'
 import { Loader2, Search as SearchIcon, X } from 'lucide-react'
-
+import { type UserStatusFilter } from '@/lib/admin'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
-import { type UserStatusFilter } from '@/lib/admin'
 
 /** 输入防抖时长：够短（改一个字不用等），够长（连续敲字只发一次请求）。 */
 const SEARCH_DEBOUNCE_MS = 350
@@ -126,7 +125,11 @@ export function UsersToolbar({
       </Button>
 
       {/* 状态分段：账号一多，「有哪些被封了」不能靠翻页找人 */}
-      <div role='group' aria-label='按账号状态筛选' className='ms-auto flex items-center gap-1'>
+      <div
+        role='group'
+        aria-label='按账号状态筛选'
+        className='ms-auto flex items-center gap-1'
+      >
         {STATUS_OPTIONS.map(({ value, label }) => (
           <Button
             key={value}

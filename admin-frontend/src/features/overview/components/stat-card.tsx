@@ -1,6 +1,5 @@
 import { Link } from '@tanstack/react-router'
 import { ArrowRight, type LucideIcon } from 'lucide-react'
-
 import { Card, CardContent } from '@/components/ui/card'
 
 type StatCardProps = {
@@ -18,7 +17,14 @@ type StatCardProps = {
 }
 
 /** 概览统计卡：有 `to` 时整张卡是去对应管理页的链接，否则纯展示。 */
-export function StatCard({ icon: Icon, label, value, hint, to, loading }: StatCardProps) {
+export function StatCard({
+  icon: Icon,
+  label,
+  value,
+  hint,
+  to,
+  loading,
+}: StatCardProps) {
   const card = (
     <Card
       className={
@@ -36,7 +42,9 @@ export function StatCard({ icon: Icon, label, value, hint, to, loading }: StatCa
           <span className='mt-0.5 block truncate text-2xl font-semibold tabular-nums'>
             {loading ? <span className='text-muted-foreground'>—</span> : value}
           </span>
-          <span className='mt-0.5 block truncate text-xs text-muted-foreground'>{hint}</span>
+          <span className='mt-0.5 block truncate text-xs text-muted-foreground'>
+            {hint}
+          </span>
         </span>
         {to ? (
           <ArrowRight className='mt-1 size-3.5 shrink-0 text-muted-foreground opacity-0 transition-opacity group-hover:opacity-100' />

@@ -1,6 +1,9 @@
 import { useQuery } from '@tanstack/react-query'
-
-import { listProviderModels, type AdminModel, type AdminProvider } from '@/lib/admin'
+import {
+  listProviderModels,
+  type AdminModel,
+  type AdminProvider,
+} from '@/lib/admin'
 import { queryKeys } from '@/lib/query-keys'
 import { ModelsArea } from './models-area'
 

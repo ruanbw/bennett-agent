@@ -4,16 +4,21 @@
  * 单独一个文件（而不是跟 Provider 放一起）：组件文件只导出组件，Fast Refresh 才不会
  * 因为「混着导出常量」而整页重挂。
  */
-import type { AdminAuditParams, ToolAuditParams } from './admin';
+import type { AdminAuditParams, ToolAuditParams } from './admin'
 
 export const queryKeys = {
   providers: ['admin', 'providers'] as const,
   // 刻意**不**以 `providers` 为前缀：react-query 的 `invalidateQueries` 默认按前缀匹配，
   // 改一个提供商名称会把所有提供商的模型清单一起判失效并重取（1 次写 = 1+2N 次请求）。
-  providerModels: (providerId: string) => ['admin', 'provider-models', providerId] as const,
+  providerModels: (providerId: string) =>
+    ['admin', 'provider-models', providerId] as const,
   providerPresets: ['admin', 'provider-presets'] as const,
-  users: (params: { query: string; status: string; limit: number; offset: number }) =>
-    ['admin', 'users', params] as const,
+  users: (params: {
+    query: string
+    status: string
+    limit: number
+    offset: number
+  }) => ['admin', 'users', params] as const,
   /**
    * 系统配置目录（整份，六组一起）。
    *
@@ -27,5 +32,6 @@ export const queryKeys = {
   /** 管理动作审计分页：参数对象整体进键，筛选/翻页变化即换键重取。 */
   adminAudit: (params: AdminAuditParams) => ['admin', 'audit', params] as const,
   /** 工具审计分页：参数对象整体进键，与管理审计互不相干，故前缀分开。 */
-  toolAudit: (params: ToolAuditParams) => ['admin', 'tool-audit', params] as const,
-};
+  toolAudit: (params: ToolAuditParams) =>
+    ['admin', 'tool-audit', params] as const,
+}

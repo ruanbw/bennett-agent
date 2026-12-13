@@ -11,16 +11,15 @@
  * - **与后端对齐**：`base_url` 的协议判断与后端同样是大小写敏感的 `startswith`——
  *   本地放行一个服务端必拒的值（`HTTPS://…`）会让管理员在提交后才看到英文 422。
  */
-
-import { z } from 'zod';
+import { z } from 'zod'
 
 /** 与后端 `MAX_NAME_CHARS` / `MAX_MODEL_ID_CHARS` 对齐的上限。 */
-export const MAX_MODEL_DISPLAY_NAME_CHARS = 200;
+export const MAX_MODEL_DISPLAY_NAME_CHARS = 200
 
 /** 与后端 `MAX_NAME_CHARS` / `MAX_URL_CHARS` / `MAX_API_KEY_CHARS` 对齐的上限。 */
-export const MAX_PROVIDER_NAME_CHARS = 80;
-export const MAX_PROVIDER_URL_CHARS = 500;
-export const MAX_PROVIDER_API_KEY_CHARS = 1000;
+export const MAX_PROVIDER_NAME_CHARS = 80
+export const MAX_PROVIDER_URL_CHARS = 500
+export const MAX_PROVIDER_API_KEY_CHARS = 1000
 
 /**
  * 提供商草稿。
@@ -39,34 +38,45 @@ export const providerDraftSchema = z
       .trim()
       .min(1, '请填写名称')
       .max(MAX_PROVIDER_NAME_CHARS, `名称最多 ${MAX_PROVIDER_NAME_CHARS} 字`),
-    baseUrl: z.string().max(MAX_PROVIDER_URL_CHARS, `接口地址最多 ${MAX_PROVIDER_URL_CHARS} 字`),
+    baseUrl: z
+      .string()
+      .max(MAX_PROVIDER_URL_CHARS, `接口地址最多 ${MAX_PROVIDER_URL_CHARS} 字`),
     presetKey: z.string(),
-    apiKey: z.string().max(MAX_PROVIDER_API_KEY_CHARS, `API Key 最多 ${MAX_PROVIDER_API_KEY_CHARS} 字`),
+    apiKey: z
+      .string()
+      .max(
+        MAX_PROVIDER_API_KEY_CHARS,
+        `API Key 最多 ${MAX_PROVIDER_API_KEY_CHARS} 字`
+      ),
     enabled: z.boolean(),
     clearApiKey: z.boolean(),
   })
   .superRefine((draft, ctx) => {
-    const usingPreset = draft.presetKey !== 'custom' && draft.presetKey !== '';
-    const baseUrl = draft.baseUrl.trim();
+    const usingPreset = draft.presetKey !== 'custom' && draft.presetKey !== ''
+    const baseUrl = draft.baseUrl.trim()
 
     if (!baseUrl && !usingPreset) {
       ctx.addIssue({
         code: 'custom',
         path: ['baseUrl'],
         message: '请填写接口地址，或选择一个厂商预设',
-      });
-      return;
+      })
+      return
     }
-    if (baseUrl && !baseUrl.startsWith('http://') && !baseUrl.startsWith('https://')) {
+    if (
+      baseUrl &&
+      !baseUrl.startsWith('http://') &&
+      !baseUrl.startsWith('https://')
+    ) {
       ctx.addIssue({
         code: 'custom',
         path: ['baseUrl'],
         message: '接口地址必须以 http:// 或 https:// 开头',
-      });
+      })
     }
-  });
+  })
 
-export type ProviderFormValues = z.infer<typeof providerDraftSchema>;
+export type ProviderFormValues = z.infer<typeof providerDraftSchema>
 
 /**
  * 模型元数据草稿。
@@ -80,15 +90,22 @@ export const modelDraftSchema = z.object({
     .string()
     .trim()
     .min(1, '请填写显示名称')
-    .max(MAX_MODEL_DISPLAY_NAME_CHARS, `名称最多 ${MAX_MODEL_DISPLAY_NAME_CHARS} 字`),
+    .max(
+      MAX_MODEL_DISPLAY_NAME_CHARS,
+      `名称最多 ${MAX_MODEL_DISPLAY_NAME_CHARS} 字`
+    ),
   // 边界与后端 `ModelCreate/ModelUpdate` 一致（`ge=1024, le=10_000_000`）：本地放行一个
   // 服务端必拒的值，管理员会在提交后才拿到一条 pydantic 的英文报错。
-  contextWindow: z.string().refine((value) => isOptionalIntInRange(value, 1024, 10_000_000), {
-    message: '上下文窗口必须是 1024–10 000 000 之间的整数，或留空',
-  }),
-  maxOutputTokens: z.string().refine((value) => isOptionalIntInRange(value, 1024, 10_000_000), {
-    message: '最大输出 tokens 必须是 1024–10 000 000 之间的整数，或留空',
-  }),
+  contextWindow: z
+    .string()
+    .refine((value) => isOptionalIntInRange(value, 1024, 10_000_000), {
+      message: '上下文窗口必须是 1024–10 000 000 之间的整数，或留空',
+    }),
+  maxOutputTokens: z
+    .string()
+    .refine((value) => isOptionalIntInRange(value, 1024, 10_000_000), {
+      message: '最大输出 tokens 必须是 1024–10 000 000 之间的整数，或留空',
+    }),
   reasoning: z.boolean(),
   // 与后端 `app.roles.ALL_ROLES` 三档一致：谁能用这个模型（等级下限）。
   minRole: z.enum(['user', 'admin', 'superadmin'], {
@@ -98,16 +115,20 @@ export const modelDraftSchema = z.object({
   // 不能做成普通布尔开关：null 与 false 在界面上同为「关」，一次无关的保存就会把「未知」写成
   // 「明确不支持」，之后所有带图请求开始被拒——排查时看起来像模型突然不能发图了。
   supportsVision: z.boolean().nullable(),
-});
+})
 
-export type ModelFormValues = z.infer<typeof modelDraftSchema>;
+export type ModelFormValues = z.infer<typeof modelDraftSchema>
 
-function isOptionalIntInRange(value: string, min: number, max: number): boolean {
-  const trimmed = value.trim();
-  if (!trimmed) return true;
-  if (!/^\d+$/.test(trimmed)) return false;
-  const parsed = Number(trimmed);
-  return parsed >= min && parsed <= max;
+function isOptionalIntInRange(
+  value: string,
+  min: number,
+  max: number
+): boolean {
+  const trimmed = value.trim()
+  if (!trimmed) return true
+  if (!/^\d+$/.test(trimmed)) return false
+  const parsed = Number(trimmed)
+  return parsed >= min && parsed <= max
 }
 
 /**
@@ -118,23 +139,27 @@ function isOptionalIntInRange(value: string, min: number, max: number): boolean 
  */
 export function validate<T>(
   schema: z.ZodType<T>,
-  value: unknown,
+  value: unknown
 ): { field: string; message: string } | null {
-  const result = schema.safeParse(value);
-  if (result.success) return null;
-  const issue = result.error.issues[0];
+  const result = schema.safeParse(value)
+  if (result.success) return null
+  const issue = result.error.issues[0]
   return {
     field: String(issue?.path[0] ?? ''),
     message: issue?.message ?? '填写有误',
-  };
+  }
 }
 
 /** 提供商草稿 → 第一个校验问题（`field` 与表单字段同名）。 */
-export function validateProviderDraft(draft: unknown): { field: string; message: string } | null {
-  return validate(providerDraftSchema, draft);
+export function validateProviderDraft(
+  draft: unknown
+): { field: string; message: string } | null {
+  return validate(providerDraftSchema, draft)
 }
 
 /** 模型草稿 → 第一个校验问题。 */
-export function validateModelDraft(draft: unknown): { field: string; message: string } | null {
-  return validate(modelDraftSchema, draft);
+export function validateModelDraft(
+  draft: unknown
+): { field: string; message: string } | null {
+  return validate(modelDraftSchema, draft)
 }

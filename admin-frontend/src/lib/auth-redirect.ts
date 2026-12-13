@@ -16,7 +16,8 @@ export function safeRedirectPath(from: unknown): string {
   if (typeof from !== 'string') return REDIRECT_FALLBACK_PATH
   if (!from.startsWith('/')) return REDIRECT_FALLBACK_PATH
   // `//host` 与 `/\host`（浏览器把反斜杠当路径分隔符）都会跳出本站
-  if (from.startsWith('//') || from.startsWith('/\\')) return REDIRECT_FALLBACK_PATH
+  if (from.startsWith('//') || from.startsWith('/\\'))
+    return REDIRECT_FALLBACK_PATH
   // 控制字符（含 TAB/LF/CR）会被 URL 解析器剔掉，`/\t/evil.com` 同样变成 `//evil.com`。
   for (const char of from) {
     const code = char.codePointAt(0) ?? 0

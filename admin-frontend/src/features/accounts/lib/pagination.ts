@@ -10,7 +10,11 @@ export const PAGE_SIZE_OPTIONS = [20, 50, 100] as const
 /** 默认每页条数：与路由 schema 里的默认值保持一致。 */
 export const DEFAULT_PAGE_SIZE = 20
 
-export function pageWindow(page: number, pageCount: number, span = 2): number[] {
+export function pageWindow(
+  page: number,
+  pageCount: number,
+  span = 2
+): number[] {
   if (pageCount <= 0) return []
   if (pageCount <= 5 + span * 2) {
     return Array.from({ length: pageCount }, (_, i) => i + 1)
@@ -27,7 +31,11 @@ export function pageWindow(page: number, pageCount: number, span = 2): number[] 
 /** 页码窗口里断档处用省略号占位，渲染层不用自己算差值。 */
 export type PageItem = number | 'ellipsis'
 
-export function pageItems(page: number, pageCount: number, span = 2): PageItem[] {
+export function pageItems(
+  page: number,
+  pageCount: number,
+  span = 2
+): PageItem[] {
   const window = pageWindow(page, pageCount, span)
   const items: PageItem[] = []
   window.forEach((value, index) => {
@@ -48,7 +56,11 @@ export function pageCountOf(total: number, pageSize: number): number {
 }
 
 /** 当前页覆盖的区间文案：「第 6–10 条 / 共 21 条」。空列表不编造区间。 */
-export function pageRangeText(page: number, pageSize: number, total: number): string {
+export function pageRangeText(
+  page: number,
+  pageSize: number,
+  total: number
+): string {
   if (total <= 0) return '共 0 条'
   const from = (page - 1) * pageSize + 1
   if (from > total) return `共 ${total} 条`

@@ -1,7 +1,7 @@
 import { getRouteApi } from '@tanstack/react-router'
 import { BadgeCheck, LogOut } from 'lucide-react'
-import useDialogState from '@/hooks/use-dialog-state'
 import { roleLabelOf } from '@/lib/auth'
+import useDialogState from '@/hooks/use-dialog-state'
 import { Avatar, AvatarFallback } from '@/components/ui/avatar'
 import { Button } from '@/components/ui/button'
 import {
@@ -39,7 +39,9 @@ export function ProfileDropdown() {
           <DropdownMenuLabel className='font-normal'>
             <div className='flex flex-col gap-1.5'>
               <p className='text-sm leading-none font-medium'>{name}</p>
-              <p className='text-xs leading-none text-muted-foreground'>{user.email}</p>
+              <p className='text-xs leading-none text-muted-foreground'>
+                {user.email}
+              </p>
             </div>
           </DropdownMenuLabel>
           <DropdownMenuSeparator />

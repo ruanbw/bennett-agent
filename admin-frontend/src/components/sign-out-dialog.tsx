@@ -1,5 +1,4 @@
 import { useState } from 'react'
-
 import { useSignOut } from '@/lib/use-sign-out'
 import { ConfirmDialog } from '@/components/confirm-dialog'
 

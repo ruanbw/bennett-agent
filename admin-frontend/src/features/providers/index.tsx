@@ -1,4 +1,5 @@
 import { Fragment, useCallback, useMemo, useState } from 'react'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   type ColumnDef,
   type ExpandedState,
@@ -7,7 +8,6 @@ import {
   getExpandedRowModel,
   useReactTable,
 } from '@tanstack/react-table'
-import { useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   AlertTriangle,
   ChevronDown,
@@ -23,26 +23,6 @@ import {
   X,
 } from 'lucide-react'
 import { toast } from 'sonner'
-
-import { ConfirmDialog } from '@/components/confirm-dialog'
-import { Header } from '@/components/layout/header'
-import { Main } from '@/components/layout/main'
-import { ProfileDropdown } from '@/components/profile-dropdown'
-import { Search } from '@/components/search'
-import { ThemeSwitch } from '@/components/theme-switch'
-import { Alert, AlertDescription } from '@/components/ui/alert'
-import { Badge } from '@/components/ui/badge'
-import { Button } from '@/components/ui/button'
-import { Card, CardContent, CardHeader } from '@/components/ui/card'
-import { Input } from '@/components/ui/input'
-import {
-  Table,
-  TableBody,
-  TableCell,
-  TableHead,
-  TableHeader,
-  TableRow,
-} from '@/components/ui/table'
 import {
   deleteModel,
   deleteProvider,
@@ -58,6 +38,25 @@ import {
 } from '@/lib/admin'
 import { queryKeys } from '@/lib/query-keys'
 import { cn } from '@/lib/utils'
+import { Alert, AlertDescription } from '@/components/ui/alert'
+import { Badge } from '@/components/ui/badge'
+import { Button } from '@/components/ui/button'
+import { Card, CardContent, CardHeader } from '@/components/ui/card'
+import { Input } from '@/components/ui/input'
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from '@/components/ui/table'
+import { ConfirmDialog } from '@/components/confirm-dialog'
+import { Header } from '@/components/layout/header'
+import { Main } from '@/components/layout/main'
+import { ProfileDropdown } from '@/components/profile-dropdown'
+import { Search } from '@/components/search'
+import { ThemeSwitch } from '@/components/theme-switch'
 import { ModelDetailDialog } from './components/model-detail-dialog'
 import { ModelDialog, type ModelDialogTarget } from './components/model-dialog'
 import { ModelsPanel } from './components/models-panel'
@@ -111,15 +110,26 @@ export function Providers() {
   const [actionResult, setActionResult] = useState<ActionResult | null>(null)
 
   const [providerDialogOpen, setProviderDialogOpen] = useState(false)
-  const [editingProvider, setEditingProvider] = useState<AdminProvider | null>(null)
-  const [modelDialogTarget, setModelDialogTarget] = useState<ModelDialogTarget | null>(null)
+  const [editingProvider, setEditingProvider] = useState<AdminProvider | null>(
+    null
+  )
+  const [modelDialogTarget, setModelDialogTarget] =
+    useState<ModelDialogTarget | null>(null)
   const [detailModel, setDetailModel] = useState<AdminModel | null>(null)
-  const [pendingDeleteProvider, setPendingDeleteProvider] = useState<AdminProvider | null>(null)
-  const [pendingDeleteModel, setPendingDeleteModel] = useState<AdminModel | null>(null)
+  const [pendingDeleteProvider, setPendingDeleteProvider] =
+    useState<AdminProvider | null>(null)
+  const [pendingDeleteModel, setPendingDeleteModel] =
+    useState<AdminModel | null>(null)
   const [pendingBulk, setPendingBulk] = useState<PendingBulk | null>(null)
 
-  const providersQuery = useQuery({ queryKey: queryKeys.providers, queryFn: listProviders })
-  const providers = useMemo(() => providersQuery.data ?? [], [providersQuery.data])
+  const providersQuery = useQuery({
+    queryKey: queryKeys.providers,
+    queryFn: listProviders,
+  })
+  const providers = useMemo(
+    () => providersQuery.data ?? [],
+    [providersQuery.data]
+  )
 
   /**
    * 写操作后的失效：模型清单与提供商列表一起打掉。
@@ -131,11 +141,13 @@ export function Providers() {
   const refreshProvider = useCallback(
     async (providerId: string) => {
       await Promise.all([
-        queryClient.invalidateQueries({ queryKey: queryKeys.providerModels(providerId) }),
+        queryClient.invalidateQueries({
+          queryKey: queryKeys.providerModels(providerId),
+        }),
         queryClient.invalidateQueries({ queryKey: queryKeys.providers }),
       ])
     },
-    [queryClient],
+    [queryClient]
   )
 
   /**
@@ -145,7 +157,11 @@ export function Providers() {
    * 翻译；调用方只决定成功后要不要刷新。
    */
   const run = useCallback(
-    async (key: string, providerId: string, action: () => Promise<void>): Promise<boolean> => {
+    async (
+      key: string,
+      providerId: string,
+      action: () => Promise<void>
+    ): Promise<boolean> => {
       setBusy(key)
       try {
         await action()
@@ -159,7 +175,7 @@ export function Providers() {
         setBusy(null)
       }
     },
-    [],
+    []
   )
 
   const handleTest = useCallback(
@@ -171,13 +187,17 @@ export function Providers() {
           const message = result.ok
             ? `${provider.name} 连接正常，上游返回 ${result.model_count} 个模型`
             : (result.error ?? `${provider.name} 连接失败，上游未返回原因`)
-          setActionResult({ providerId: provider.id, tone: result.ok ? 'success' : 'error', message })
+          setActionResult({
+            providerId: provider.id,
+            tone: result.ok ? 'success' : 'error',
+            message,
+          })
           if (result.ok) toast.success(message)
           else toast.error(message)
         })
       })()
     },
-    [run],
+    [run]
   )
 
   const handleSync = useCallback(
@@ -192,7 +212,7 @@ export function Providers() {
         if (ok) await refreshProvider(provider.id)
       })()
     },
-    [refreshProvider, run],
+    [refreshProvider, run]
   )
 
   const handleBulkEnabled = useCallback(
@@ -212,66 +232,92 @@ export function Providers() {
         if (ok) await refreshProvider(provider.id)
       })()
     },
-    [refreshProvider, run],
+    [refreshProvider, run]
   )
 
   const handleToggleModel = useCallback(
     (model: AdminModel) => {
       void (async () => {
         // 停用默认模型时后端会自动取消默认，局部点改会让星标残留 → 统一重取
-        const ok = await run(`model-toggle:${model.id}`, model.provider_id, async () => {
-          await updateModel(model.id, { enabled: !model.enabled })
-        })
+        const ok = await run(
+          `model-toggle:${model.id}`,
+          model.provider_id,
+          async () => {
+            await updateModel(model.id, { enabled: !model.enabled })
+          }
+        )
         if (ok) await refreshProvider(model.provider_id)
       })()
     },
-    [refreshProvider, run],
+    [refreshProvider, run]
   )
 
   const handleSetDefault = useCallback(
     (model: AdminModel) => {
       void (async () => {
-        const ok = await run(`model-default:${model.id}`, model.provider_id, async () => {
-          await updateModel(model.id, { is_default: true })
-          const message = `已把 ${model.display_name} 设为默认模型`
-          setActionResult({ providerId: model.provider_id, tone: 'success', message })
-          toast.success(message)
-        })
+        const ok = await run(
+          `model-default:${model.id}`,
+          model.provider_id,
+          async () => {
+            await updateModel(model.id, { is_default: true })
+            const message = `已把 ${model.display_name} 设为默认模型`
+            setActionResult({
+              providerId: model.provider_id,
+              tone: 'success',
+              message,
+            })
+            toast.success(message)
+          }
+        )
         if (ok) await refreshProvider(model.provider_id)
       })()
     },
-    [refreshProvider, run],
+    [refreshProvider, run]
   )
 
   const handleDeleteModel = useCallback(
     (model: AdminModel) => {
       void (async () => {
-        const ok = await run(`model-delete:${model.id}`, model.provider_id, async () => {
-          await deleteModel(model.id)
-          const message = `已删除模型 ${model.model_id}`
-          setActionResult({ providerId: model.provider_id, tone: 'success', message })
-          toast.success(message)
-        })
+        const ok = await run(
+          `model-delete:${model.id}`,
+          model.provider_id,
+          async () => {
+            await deleteModel(model.id)
+            const message = `已删除模型 ${model.model_id}`
+            setActionResult({
+              providerId: model.provider_id,
+              tone: 'success',
+              message,
+            })
+            toast.success(message)
+          }
+        )
         if (ok) await refreshProvider(model.provider_id)
       })()
     },
-    [refreshProvider, run],
+    [refreshProvider, run]
   )
 
   const handleDeleteProvider = useCallback(
     (provider: AdminProvider) => {
       void (async () => {
-        const ok = await run(`provider-delete:${provider.id}`, provider.id, async () => {
-          await deleteProvider(provider.id)
-          toast.success(`已删除提供商 ${provider.name}`)
-        })
+        const ok = await run(
+          `provider-delete:${provider.id}`,
+          provider.id,
+          async () => {
+            await deleteProvider(provider.id)
+            toast.success(`已删除提供商 ${provider.name}`)
+          }
+        )
         if (!ok) return
         // 行本身已经不在了，行内反馈不能挂在被删掉的行上
-        setActionResult((current) => (current?.providerId === provider.id ? null : current))
+        setActionResult((current) =>
+          current?.providerId === provider.id ? null : current
+        )
         await queryClient.invalidateQueries({ queryKey: queryKeys.providers })
       })()
     },
-    [queryClient, run],
+    [queryClient, run]
   )
 
   const filteredProviders = useMemo(() => {
@@ -281,7 +327,7 @@ export function Providers() {
       (provider) =>
         provider.name.toLowerCase().includes(needle) ||
         provider.slug.toLowerCase().includes(needle) ||
-        provider.base_url.toLowerCase().includes(needle),
+        provider.base_url.toLowerCase().includes(needle)
     )
   }, [providers, query])
 
@@ -319,12 +365,17 @@ export function Providers() {
               <div className='flex items-center gap-1.5'>
                 <span className='text-sm font-medium'>{provider.name}</span>
                 {provider.preset_key && (
-                  <Badge variant='secondary' title={`预设：${provider.preset_key}`}>
+                  <Badge
+                    variant='secondary'
+                    title={`预设：${provider.preset_key}`}
+                  >
                     预设
                   </Badge>
                 )}
               </div>
-              <div className='mt-0.5 font-mono text-xs text-muted-foreground'>{provider.slug}</div>
+              <div className='mt-0.5 font-mono text-xs text-muted-foreground'>
+                {provider.slug}
+              </div>
             </div>
           )
         },
@@ -352,9 +403,13 @@ export function Providers() {
           const provider = row.original
           return (
             <div className='flex flex-col gap-1'>
-              <span className='font-mono text-xs'>{describeAuthStyle(provider.auth_style)}</span>
+              <span className='font-mono text-xs'>
+                {describeAuthStyle(provider.auth_style)}
+              </span>
               <span className='text-xs text-muted-foreground'>
-                {provider.preset_key ? `厂商预设：${provider.preset_key}` : '自定义地址'}
+                {provider.preset_key
+                  ? `厂商预设：${provider.preset_key}`
+                  : '自定义地址'}
               </span>
             </div>
           )
@@ -367,11 +422,13 @@ export function Providers() {
         accessorFn: (provider) => (provider.enabled ? 'enabled' : 'disabled'),
         cell: ({ row }) => {
           const provider = row.original
-          if (!provider.enabled) return <Badge variant='secondary'>已停用</Badge>
+          if (!provider.enabled)
+            return <Badge variant='secondary'>已停用</Badge>
           // 「已同步但一个都没启用」是最容易看漏的坏状态：提供商看着是开的，对话里却
           // 选不到任何模型。计数来自列表接口，写操作后统一失效重取。
           const enabledCount = provider.enabled_model_count ?? 0
-          if (provider.model_count === 0) return <Badge variant='outline'>未同步</Badge>
+          if (provider.model_count === 0)
+            return <Badge variant='outline'>未同步</Badge>
           if (enabledCount === 0) {
             return (
               <Badge
@@ -406,7 +463,10 @@ export function Providers() {
               ) : (
                 <span className='text-muted-foreground'>—</span>
               )}
-              <span className='text-muted-foreground'> / {provider.model_count}</span>
+              <span className='text-muted-foreground'>
+                {' '}
+                / {provider.model_count}
+              </span>
             </span>
           )
         },
@@ -419,7 +479,8 @@ export function Providers() {
           const provider = row.original
           const isTesting = busy === `test:${provider.id}`
           const isSyncing = busy === `sync:${provider.id}`
-          const result = actionResult?.providerId === provider.id ? actionResult : null
+          const result =
+            actionResult?.providerId === provider.id ? actionResult : null
           return (
             <div className='flex flex-col items-end gap-1'>
               <div className='flex items-center justify-end gap-1'>
@@ -482,7 +543,7 @@ export function Providers() {
                     'max-w-72 text-end text-xs break-words',
                     result.tone === 'error'
                       ? 'text-destructive'
-                      : 'text-emerald-600 dark:text-emerald-400',
+                      : 'text-emerald-600 dark:text-emerald-400'
                   )}
                 >
                   {result.message}
@@ -494,7 +555,7 @@ export function Providers() {
         size: 260,
       },
     ],
-    [actionResult, busy, handleSync, handleTest],
+    [actionResult, busy, handleSync, handleTest]
   )
 
   const table = useReactTable({
@@ -542,7 +603,9 @@ export function Providers() {
           <Alert variant='destructive'>
             <AlertTriangle />
             <AlertDescription className='flex flex-wrap items-center gap-2'>
-              <span className='flex-1'>{describeFailure(providersQuery.error)}</span>
+              <span className='flex-1'>
+                {describeFailure(providersQuery.error)}
+              </span>
               <Button
                 variant='outline'
                 size='sm'
@@ -559,7 +622,7 @@ export function Providers() {
           <CardHeader className='flex flex-wrap items-center gap-2 border-b px-4 py-3'>
             <div className='relative w-full max-w-xs min-w-48'>
               <SearchIcon
-                className='pointer-events-none absolute top-1/2 start-2 size-3.5 -translate-y-1/2 text-muted-foreground'
+                className='pointer-events-none absolute start-2 top-1/2 size-3.5 -translate-y-1/2 text-muted-foreground'
                 aria-hidden='true'
               />
               <Input
@@ -575,7 +638,7 @@ export function Providers() {
                   type='button'
                   onClick={() => setQuery('')}
                   aria-label='清除过滤'
-                  className='absolute top-1/2 end-2 -translate-y-1/2 cursor-pointer rounded p-0.5 text-muted-foreground hover:text-foreground'
+                  className='absolute end-2 top-1/2 -translate-y-1/2 cursor-pointer rounded p-0.5 text-muted-foreground hover:text-foreground'
                 >
                   <X className='size-3.5' aria-hidden='true' />
                 </button>
@@ -612,7 +675,10 @@ export function Providers() {
                       >
                         {header.isPlaceholder
                           ? null
-                          : flexRender(header.column.columnDef.header, header.getContext())}
+                          : flexRender(
+                              header.column.columnDef.header,
+                              header.getContext()
+                            )}
                       </TableHead>
                     ))}
                   </TableRow>
@@ -621,21 +687,33 @@ export function Providers() {
               <TableBody>
                 {providersQuery.isPending ? (
                   <TableRow>
-                    <TableCell colSpan={columnCount} className='h-32 text-center'>
+                    <TableCell
+                      colSpan={columnCount}
+                      className='h-32 text-center'
+                    >
                       <span
                         role='status'
                         className='inline-flex items-center gap-2 text-sm text-muted-foreground'
                       >
-                        <Loader2 className='size-4 animate-spin' aria-hidden='true' />
+                        <Loader2
+                          className='size-4 animate-spin'
+                          aria-hidden='true'
+                        />
                         正在加载提供商…
                       </span>
                     </TableCell>
                   </TableRow>
                 ) : filteredProviders.length === 0 ? (
                   <TableRow>
-                    <TableCell colSpan={columnCount} className='h-32 text-center'>
+                    <TableCell
+                      colSpan={columnCount}
+                      className='h-32 text-center'
+                    >
                       <div className='flex flex-col items-center gap-2 text-sm text-muted-foreground'>
-                        <Inbox className='size-6 opacity-40' aria-hidden='true' />
+                        <Inbox
+                          className='size-6 opacity-40'
+                          aria-hidden='true'
+                        />
                         {/* 拉取失败时不能说「还没有配置」：那会把一次 500 说成「空配置」 */}
                         {providersQuery.isError
                           ? '提供商列表加载失败，请点上方「重试」。'
@@ -643,7 +721,11 @@ export function Providers() {
                             ? `没有匹配「${query.trim()}」的提供商`
                             : '还没有配置任何提供商，点右上角「新增提供商」开始。'}
                         {query.trim() && (
-                          <Button variant='outline' size='sm' onClick={() => setQuery('')}>
+                          <Button
+                            variant='outline'
+                            size='sm'
+                            onClick={() => setQuery('')}
+                          >
                             清除过滤
                           </Button>
                         )}
@@ -659,26 +741,41 @@ export function Providers() {
                         <TableRow>
                           {row.getVisibleCells().map((cell) => (
                             <TableCell key={cell.id}>
-                              {flexRender(cell.column.columnDef.cell, cell.getContext())}
+                              {flexRender(
+                                cell.column.columnDef.cell,
+                                cell.getContext()
+                              )}
                             </TableCell>
                           ))}
                         </TableRow>
                         {row.getIsExpanded() && (
                           <TableRow className='bg-muted/20 hover:bg-muted/20'>
-                            <TableCell colSpan={columnCount} className='p-3 whitespace-normal'>
+                            <TableCell
+                              colSpan={columnCount}
+                              className='p-3 whitespace-normal'
+                            >
                               <ModelsPanel
                                 // key：同一位置换成另一个提供商时重新挂载，否则过滤词
                                 // 的本地状态会跨提供商串过去
                                 key={provider.id}
                                 provider={provider}
                                 busy={busy !== null}
-                                onBulkEnabled={(enabled) => setPendingBulk({ provider, enabled })}
+                                onBulkEnabled={(enabled) =>
+                                  setPendingBulk({ provider, enabled })
+                                }
                                 onToggleModel={handleToggleModel}
                                 onSetDefault={handleSetDefault}
-                                onEditModel={(model) => setModelDialogTarget({ provider, model })}
+                                onEditModel={(model) =>
+                                  setModelDialogTarget({ provider, model })
+                                }
                                 onShowDetail={setDetailModel}
                                 onRequestDelete={setPendingDeleteModel}
-                                onAddModel={() => setModelDialogTarget({ provider, model: null })}
+                                onAddModel={() =>
+                                  setModelDialogTarget({
+                                    provider,
+                                    model: null,
+                                  })
+                                }
                               />
                             </TableCell>
                           </TableRow>
@@ -697,7 +794,9 @@ export function Providers() {
         open={providerDialogOpen}
         onOpenChange={setProviderDialogOpen}
         provider={editingProvider}
-        onSaved={() => void queryClient.invalidateQueries({ queryKey: queryKeys.providers })}
+        onSaved={() =>
+          void queryClient.invalidateQueries({ queryKey: queryKeys.providers })
+        }
       />
 
       <ModelDialog
@@ -714,7 +813,9 @@ export function Providers() {
           if (!open) setDetailModel(null)
         }}
         model={detailModel}
-        providerName={providers.find((p) => p.id === detailModel?.provider_id)?.name ?? ''}
+        providerName={
+          providers.find((p) => p.id === detailModel?.provider_id)?.name ?? ''
+        }
       />
 
       <ConfirmDialog

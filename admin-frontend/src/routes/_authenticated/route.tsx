@@ -1,8 +1,7 @@
 import { createFileRoute, redirect } from '@tanstack/react-router'
-
+import { authKeys, canAccessAdmin, fetchCurrentUser } from '@/lib/auth'
 import { AuthenticatedLayout } from '@/components/layout/authenticated-layout'
 import { SessionError, SessionPending } from '@/features/auth/session-gate'
-import { authKeys, canAccessAdmin, fetchCurrentUser } from '@/lib/auth'
 
 /**
  * 登录与角色守卫：包住 `/sign-in`、`/forbidden` 之外的整棵路由树。

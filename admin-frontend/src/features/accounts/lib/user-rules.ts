@@ -4,11 +4,13 @@
  * 全部是纯函数：界面只负责把返回的原因显示出来。真正的裁决在后端（等级校验、
  * 会话清理），前端提前禁用只是省掉一轮「点了才报错」的往返。
  */
-
 import { type AdminUser, type SettableRole } from '@/lib/admin'
 
 /** 当前登录账号：按邮箱比较，大小写不敏感（登录接口不区分大小写）。 */
-export function isSelf(user: AdminUser, currentUserEmail: string | null): boolean {
+export function isSelf(
+  user: AdminUser,
+  currentUserEmail: string | null
+): boolean {
   if (!currentUserEmail) return false
   return user.email.toLowerCase() === currentUserEmail.toLowerCase()
 }
@@ -19,9 +21,13 @@ export function isSelf(user: AdminUser, currentUserEmail: string | null): boolea
  * - `superadmin` 只能经运维通道调整，HTTP 接口改不动它；
  * - 同级管理员不能互相封禁：管理员只能管理普通用户，只有超级管理员能管理管理员。
  */
-function blockedReason(user: AdminUser, canManageRoles: boolean): string | null {
+function blockedReason(
+  user: AdminUser,
+  canManageRoles: boolean
+): string | null {
   if (user.role === 'superadmin') return '超级管理员只能经运维通道调整'
-  if (!canManageRoles && user.role !== 'user') return '只有超级管理员可以管理管理员账号'
+  if (!canManageRoles && user.role !== 'user')
+    return '只有超级管理员可以管理管理员账号'
   return null
 }
 
@@ -29,7 +35,7 @@ function blockedReason(user: AdminUser, canManageRoles: boolean): string | null 
 export function banBlockedReason(
   user: AdminUser,
   currentUserEmail: string | null,
-  canManageRoles: boolean,
+  canManageRoles: boolean
 ): string | null {
   if (isSelf(user, currentUserEmail)) return '不能封禁当前登录的账号'
   return blockedReason(user, canManageRoles)
@@ -39,7 +45,7 @@ export function banBlockedReason(
 export function canSelectUser(
   user: AdminUser,
   currentUserEmail: string | null,
-  canManageRoles: boolean,
+  canManageRoles: boolean
 ): boolean {
   if (isSelf(user, currentUserEmail)) return false
   return blockedReason(user, canManageRoles) === null
@@ -54,7 +60,7 @@ export function canSelectUser(
 export function roleChangeBlockReason(
   user: AdminUser,
   currentUserEmail: string | null,
-  canManageRoles: boolean,
+  canManageRoles: boolean
 ): string | null {
   if (!canManageRoles) return '只有超级管理员可以调整角色'
   if (user.role === 'superadmin') return '超级管理员只能经运维通道调整'
@@ -80,7 +86,9 @@ export function settledRole(role: string): SettableRole {
  * `['user', 'admin']`，其余登录角色给空列表（「新建用户」按钮不渲染）。这里只管易用性，
  * 后端拒绝才是最终防线；`superadmin` 永远不在可选集合（只能经运维通道授予）。
  */
-export function creatableRoles(currentUserRole: string | null | undefined): SettableRole[] {
+export function creatableRoles(
+  currentUserRole: string | null | undefined
+): SettableRole[] {
   return currentUserRole === 'superadmin' ? ['user', 'admin'] : []
 }
 
@@ -88,7 +96,7 @@ export function creatableRoles(currentUserRole: string | null | undefined): Sett
 export function deleteBlockedReason(
   user: AdminUser,
   currentUserEmail: string | null,
-  canManageRoles: boolean,
+  canManageRoles: boolean
 ): string | null {
   if (isSelf(user, currentUserEmail)) return '不能删除当前登录的账号'
   // 界面层对超管行一律不可删（增减走运维通道）；后端另有供 API 调用的
@@ -100,7 +108,7 @@ export function deleteBlockedReason(
 export function resetLinkBlockedReason(
   user: AdminUser,
   currentUserEmail: string | null,
-  canManageRoles: boolean,
+  canManageRoles: boolean
 ): string | null {
   if (isSelf(user, currentUserEmail)) return '不能为当前登录账号签发重置链接'
   if (!user.is_active) return '该账号已被封禁，请先解封再签发重置链接'

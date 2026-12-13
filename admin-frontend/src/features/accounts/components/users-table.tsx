@@ -7,8 +7,15 @@ import {
   type OnChangeFn,
   type RowSelectionState,
 } from '@tanstack/react-table'
-import { KeyRound, ShieldCheck, ShieldMinus, Trash2, UserX, X } from 'lucide-react'
-
+import {
+  KeyRound,
+  ShieldCheck,
+  ShieldMinus,
+  Trash2,
+  UserX,
+  X,
+} from 'lucide-react'
+import { ROLE_LABELS, type AdminUser, type SettableRole } from '@/lib/admin'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card } from '@/components/ui/card'
@@ -28,7 +35,6 @@ import {
   TableHeader,
   TableRow,
 } from '@/components/ui/table'
-import { ROLE_LABELS, type AdminUser, type SettableRole } from '@/lib/admin'
 import {
   banBlockedReason,
   canSelectUser,
@@ -95,14 +101,17 @@ export function UsersTable({
 }: UsersTableProps) {
   const selectedUsers = useMemo(
     () => users.filter((user) => rowSelection[user.id]),
-    [users, rowSelection],
+    [users, rowSelection]
   )
 
   // 批量封禁只对正常账号有意义，批量解封只对已封禁账号有意义；跳过的数量要说出来。
-  const banTargets = useMemo(() => selectedUsers.filter((user) => user.is_active), [selectedUsers])
+  const banTargets = useMemo(
+    () => selectedUsers.filter((user) => user.is_active),
+    [selectedUsers]
+  )
   const unbanTargets = useMemo(
     () => selectedUsers.filter((user) => !user.is_active),
-    [selectedUsers],
+    [selectedUsers]
   )
   const skippedForBan = selectedUsers.length - banTargets.length
   const skippedForUnban = selectedUsers.length - unbanTargets.length
@@ -121,7 +130,9 @@ export function UsersTable({
                   ? 'indeterminate'
                   : false
             }
-            onCheckedChange={(checked) => table.toggleAllPageRowsSelected(checked === true)}
+            onCheckedChange={(checked) =>
+              table.toggleAllPageRowsSelected(checked === true)
+            }
           />
         ),
         cell: ({ row }) => {
@@ -137,7 +148,9 @@ export function UsersTable({
                 aria-label={`选择 ${user.email}`}
                 checked={row.getIsSelected()}
                 disabled={reason !== null}
-                onCheckedChange={(checked) => row.toggleSelected(checked === true)}
+                onCheckedChange={(checked) =>
+                  row.toggleSelected(checked === true)
+                }
               />
             </span>
           )
@@ -155,10 +168,14 @@ export function UsersTable({
             <div className='min-w-0'>
               <div className='flex items-center gap-1.5'>
                 <span className='truncate text-sm'>{user.email}</span>
-                {isSelf(user, currentUserEmail) ? <Badge variant='secondary'>本人</Badge> : null}
+                {isSelf(user, currentUserEmail) ? (
+                  <Badge variant='secondary'>本人</Badge>
+                ) : null}
               </div>
               {!user.is_verified ? (
-                <div className='mt-0.5 text-xs text-muted-foreground'>邮箱未验证</div>
+                <div className='mt-0.5 text-xs text-muted-foreground'>
+                  邮箱未验证
+                </div>
               ) : null}
             </div>
           )
@@ -171,7 +188,11 @@ export function UsersTable({
         cell: ({ row }) => {
           const { role } = row.original
           if (role === 'user') {
-            return <span className='text-sm text-muted-foreground'>{ROLE_LABELS.user}</span>
+            return (
+              <span className='text-sm text-muted-foreground'>
+                {ROLE_LABELS.user}
+              </span>
+            )
           }
           return (
             <Badge variant={role === 'superadmin' ? 'default' : 'secondary'}>
@@ -209,10 +230,26 @@ export function UsersTable({
         header: () => <span className='block text-end'>操作</span>,
         cell: ({ row }) => {
           const user = row.original
-          const banReason = banBlockedReason(user, currentUserEmail, canManageRoles)
-          const deleteReason = deleteBlockedReason(user, currentUserEmail, canManageRoles)
-          const resetReason = resetLinkBlockedReason(user, currentUserEmail, canManageRoles)
-          const roleReason = roleChangeBlockReason(user, currentUserEmail, canManageRoles)
+          const banReason = banBlockedReason(
+            user,
+            currentUserEmail,
+            canManageRoles
+          )
+          const deleteReason = deleteBlockedReason(
+            user,
+            currentUserEmail,
+            canManageRoles
+          )
+          const resetReason = resetLinkBlockedReason(
+            user,
+            currentUserEmail,
+            canManageRoles
+          )
+          const roleReason = roleChangeBlockReason(
+            user,
+            currentUserEmail,
+            canManageRoles
+          )
           const currentRole = settledRole(user.role)
 
           return (
@@ -299,16 +336,31 @@ export function UsersTable({
               </span>
 
               {/* 禁用理由对读屏用户也要可见：抵在按钮上的 title 在触摸设备上摸不到 */}
-              {banReason ? <span className='sr-only'>（{banReason}）</span> : null}
-              {resetReason ? <span className='sr-only'>（{resetReason}）</span> : null}
-              {deleteReason ? <span className='sr-only'>（{deleteReason}）</span> : null}
+              {banReason ? (
+                <span className='sr-only'>（{banReason}）</span>
+              ) : null}
+              {resetReason ? (
+                <span className='sr-only'>（{resetReason}）</span>
+              ) : null}
+              {deleteReason ? (
+                <span className='sr-only'>（{deleteReason}）</span>
+              ) : null}
             </div>
           )
         },
         meta: { className: 'w-80' },
       },
     ],
-    [busy, canManageRoles, currentUserEmail, onBan, onDelete, onResetLink, onRoleChange, onUnban],
+    [
+      busy,
+      canManageRoles,
+      currentUserEmail,
+      onBan,
+      onDelete,
+      onResetLink,
+      onRoleChange,
+      onUnban,
+    ]
   )
 
   const table = useReactTable({
@@ -317,7 +369,8 @@ export function UsersTable({
     state: { rowSelection },
     onRowSelectionChange,
     getRowId: (user) => user.id,
-    enableRowSelection: (row) => canSelectUser(row.original, currentUserEmail, canManageRoles),
+    enableRowSelection: (row) =>
+      canSelectUser(row.original, currentUserEmail, canManageRoles),
     getCoreRowModel: getCoreRowModel(),
     // 服务端分页：不做前端切片/排序，页码由后端 total 推导
     manualPagination: true,
@@ -332,11 +385,18 @@ export function UsersTable({
       {/* 批量操作条：只在有选中项时出现，平时不占一行空间还不知道能干什么 */}
       {selectedUsers.length > 0 ? (
         <div className='flex flex-wrap items-center gap-2 border-b bg-primary/5 px-3 py-2 text-xs'>
-          <span className='font-medium text-foreground'>已选 {selectedUsers.length} 个</span>
+          <span className='font-medium text-foreground'>
+            已选 {selectedUsers.length} 个
+          </span>
           <span className='text-muted-foreground'>
             （仅本页
-            {skippedForBan > 0 ? `；批量封禁跳过 ${skippedForBan} 个已封禁账号` : ''}
-            {skippedForUnban > 0 ? `；批量解封跳过 ${skippedForUnban} 个正常账号` : ''}）
+            {skippedForBan > 0
+              ? `；批量封禁跳过 ${skippedForBan} 个已封禁账号`
+              : ''}
+            {skippedForUnban > 0
+              ? `；批量解封跳过 ${skippedForUnban} 个正常账号`
+              : ''}
+            ）
           </span>
           <div className='ms-auto flex items-center gap-1.5'>
             <Button
@@ -344,7 +404,9 @@ export function UsersTable({
               size='sm'
               onClick={() => onBulkUnban(unbanTargets)}
               disabled={busy || unbanTargets.length === 0}
-              title={unbanTargets.length === 0 ? '选中的账号都是正常状态' : undefined}
+              title={
+                unbanTargets.length === 0 ? '选中的账号都是正常状态' : undefined
+              }
             >
               批量解封
             </Button>
@@ -353,7 +415,9 @@ export function UsersTable({
               size='sm'
               onClick={() => onBulkBan(banTargets)}
               disabled={busy || banTargets.length === 0}
-              title={banTargets.length === 0 ? '选中的账号都已被封禁' : undefined}
+              title={
+                banTargets.length === 0 ? '选中的账号都已被封禁' : undefined
+              }
             >
               批量封禁
             </Button>
@@ -375,31 +439,51 @@ export function UsersTable({
           {table.getHeaderGroups().map((headerGroup) => (
             <TableRow key={headerGroup.id}>
               {headerGroup.headers.map((header) => (
-                <TableHead key={header.id} className={header.column.columnDef.meta?.className}>
+                <TableHead
+                  key={header.id}
+                  className={header.column.columnDef.meta?.className}
+                >
                   {header.isPlaceholder
                     ? null
-                    : flexRender(header.column.columnDef.header, header.getContext())}
+                    : flexRender(
+                        header.column.columnDef.header,
+                        header.getContext()
+                      )}
                 </TableHead>
               ))}
             </TableRow>
           ))}
         </TableHeader>
         <TableBody
-          className={fetching && !loading ? 'opacity-60 transition-opacity' : 'transition-opacity'}
+          className={
+            fetching && !loading
+              ? 'opacity-60 transition-opacity'
+              : 'transition-opacity'
+          }
         >
           {loading ? (
             <TableRow>
-              <TableCell colSpan={columnCount} className='h-24 text-center text-muted-foreground'>
+              <TableCell
+                colSpan={columnCount}
+                className='h-24 text-center text-muted-foreground'
+              >
                 正在加载用户…
               </TableCell>
             </TableRow>
           ) : rows.length === 0 ? (
             <TableRow>
-              <TableCell colSpan={columnCount} className='h-24 text-center text-muted-foreground'>
+              <TableCell
+                colSpan={columnCount}
+                className='h-24 text-center text-muted-foreground'
+              >
                 <div className='flex flex-col items-center gap-2'>
                   <span>{emptyText}</span>
                   {hasFilters ? (
-                    <Button variant='outline' size='sm' onClick={onClearFilters}>
+                    <Button
+                      variant='outline'
+                      size='sm'
+                      onClick={onClearFilters}
+                    >
                       清除筛选
                     </Button>
                   ) : null}
@@ -408,9 +492,15 @@ export function UsersTable({
             </TableRow>
           ) : (
             rows.map((row) => (
-              <TableRow key={row.id} data-state={row.getIsSelected() ? 'selected' : undefined}>
+              <TableRow
+                key={row.id}
+                data-state={row.getIsSelected() ? 'selected' : undefined}
+              >
                 {row.getVisibleCells().map((cell) => (
-                  <TableCell key={cell.id} className={cell.column.columnDef.meta?.className}>
+                  <TableCell
+                    key={cell.id}
+                    className={cell.column.columnDef.meta?.className}
+                  >
                     {flexRender(cell.column.columnDef.cell, cell.getContext())}
                   </TableCell>
                 ))}
@@ -422,7 +512,9 @@ export function UsersTable({
 
       {/* 勾选只发生在列表里，读屏用户需要一个明确的状态播报 */}
       <p className='sr-only' role='status'>
-        {selectedUsers.length > 0 ? `已选择 ${selectedUsers.length} 个用户` : '未选择任何用户'}
+        {selectedUsers.length > 0
+          ? `已选择 ${selectedUsers.length} 个用户`
+          : '未选择任何用户'}
       </p>
 
       <p className='flex items-center gap-1.5 border-t px-3 py-2 text-xs text-muted-foreground'>

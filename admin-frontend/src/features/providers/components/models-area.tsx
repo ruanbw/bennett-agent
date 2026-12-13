@@ -1,6 +1,21 @@
 import { useState } from 'react'
-import { AlertTriangle, Info, Loader2, Pencil, Plus, Search, Star, Trash2 } from 'lucide-react'
-
+import {
+  AlertTriangle,
+  Info,
+  Loader2,
+  Pencil,
+  Plus,
+  Search,
+  Star,
+  Trash2,
+} from 'lucide-react'
+import {
+  describeFailure,
+  filterAdminModels,
+  formatContextWindow,
+  type AdminModel,
+  type AdminProvider,
+} from '@/lib/admin'
 import { Alert, AlertDescription } from '@/components/ui/alert'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -14,13 +29,6 @@ import {
   TableHeader,
   TableRow,
 } from '@/components/ui/table'
-import {
-  describeFailure,
-  filterAdminModels,
-  formatContextWindow,
-  type AdminModel,
-  type AdminProvider,
-} from '@/lib/admin'
 
 /** 模型清单默认平铺几行，超出折叠（一个 LiteLLM 网关常暴露上百个模型）。 */
 const VISIBLE_MODELS_COLLAPSED = 8
@@ -73,7 +81,10 @@ export function ModelsArea({
 
   const visible = filterAdminModels(models, filter)
   // 过滤优先，其次才是展开：一百多个模型全平铺会把页面变成一堵墙
-  const collapsed = filter.trim() === '' && !showAll && visible.length > VISIBLE_MODELS_COLLAPSED
+  const collapsed =
+    filter.trim() === '' &&
+    !showAll &&
+    visible.length > VISIBLE_MODELS_COLLAPSED
   const shown = collapsed ? visible.slice(0, VISIBLE_MODELS_COLLAPSED) : visible
   const enabledCount = models.filter((model) => model.enabled).length
   const columnCount = 4
@@ -84,8 +95,15 @@ export function ModelsArea({
         <Alert variant='destructive'>
           <AlertTriangle />
           <AlertDescription className='flex flex-wrap items-center gap-2'>
-            <span className='flex-1'>模型清单拉取失败：{describeFailure(error)}</span>
-            <Button variant='outline' size='sm' onClick={onRetry} disabled={busy}>
+            <span className='flex-1'>
+              模型清单拉取失败：{describeFailure(error)}
+            </span>
+            <Button
+              variant='outline'
+              size='sm'
+              onClick={onRetry}
+              disabled={busy}
+            >
               重试
             </Button>
           </AlertDescription>
@@ -112,17 +130,27 @@ export function ModelsArea({
             </Button>
           )}
           {models.some((model) => model.enabled) && (
-            <Button variant='ghost' size='sm' disabled={busy} onClick={() => onBulkEnabled(false)}>
+            <Button
+              variant='ghost'
+              size='sm'
+              disabled={busy}
+              onClick={() => onBulkEnabled(false)}
+            >
               全部停用
             </Button>
           )}
-          <Button variant='outline' size='sm' disabled={busy || loading} onClick={onAddModel}>
+          <Button
+            variant='outline'
+            size='sm'
+            disabled={busy || loading}
+            onClick={onAddModel}
+          >
             <Plus aria-hidden='true' />
             添加模型
           </Button>
           <div className='relative w-full max-w-56 min-w-40'>
             <Search
-              className='pointer-events-none absolute top-1/2 start-2 size-3.5 -translate-y-1/2 text-muted-foreground'
+              className='pointer-events-none absolute start-2 top-1/2 size-3.5 -translate-y-1/2 text-muted-foreground'
               aria-hidden='true'
             />
             <Input
@@ -154,7 +182,10 @@ export function ModelsArea({
                     role='status'
                     className='inline-flex items-center gap-2 text-sm text-muted-foreground'
                   >
-                    <Loader2 className='size-4 animate-spin' aria-hidden='true' />
+                    <Loader2
+                      className='size-4 animate-spin'
+                      aria-hidden='true'
+                    />
                     正在加载模型…
                   </span>
                 </TableCell>
@@ -166,7 +197,12 @@ export function ModelsArea({
                 <TableCell colSpan={columnCount} className='h-24 text-center'>
                   <div className='flex flex-col items-center gap-2 text-sm text-muted-foreground'>
                     模型清单拉取失败，请重试
-                    <Button variant='outline' size='sm' onClick={onRetry} disabled={busy}>
+                    <Button
+                      variant='outline'
+                      size='sm'
+                      onClick={onRetry}
+                      disabled={busy}
+                    >
                       重试
                     </Button>
                   </div>
@@ -174,7 +210,10 @@ export function ModelsArea({
               </TableRow>
             ) : visible.length === 0 ? (
               <TableRow>
-                <TableCell colSpan={columnCount} className='h-24 text-center text-sm text-muted-foreground'>
+                <TableCell
+                  colSpan={columnCount}
+                  className='h-24 text-center text-sm text-muted-foreground'
+                >
                   {filter.trim()
                     ? `没有匹配「${filter.trim()}」的模型`
                     : '暂无模型：点「同步」从上游拉取，或用「添加模型」手工添加。'}
@@ -198,7 +237,9 @@ export function ModelsArea({
                           默认
                         </Badge>
                       )}
-                      {!model.enabled && <Badge variant='outline'>已停用</Badge>}
+                      {!model.enabled && (
+                        <Badge variant='outline'>已停用</Badge>
+                      )}
                     </div>
                     <code className='mt-0.5 block font-mono text-xs break-all text-muted-foreground'>
                       {model.model_id}

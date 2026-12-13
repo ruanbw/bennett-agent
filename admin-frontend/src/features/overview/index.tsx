@@ -1,24 +1,15 @@
 import { useMemo } from 'react'
-import { getRouteApi, Link } from '@tanstack/react-router'
 import { useQueries, useQuery } from '@tanstack/react-query'
-import { AlertTriangle, ArrowRight, Boxes, Gauge, Server, UserX, Users } from 'lucide-react'
-
-import { Header } from '@/components/layout/header'
-import { Main } from '@/components/layout/main'
-import { ProfileDropdown } from '@/components/profile-dropdown'
-import { Search } from '@/components/search'
-import { ThemeSwitch } from '@/components/theme-switch'
-import { Alert, AlertDescription } from '@/components/ui/alert'
-import { Button } from '@/components/ui/button'
+import { getRouteApi, Link } from '@tanstack/react-router'
 import {
-  Card,
-  CardContent,
-  CardDescription,
-  CardHeader,
-  CardTitle,
-} from '@/components/ui/card'
-import { isSuperadmin } from '@/lib/auth'
-import { queryKeys } from '@/lib/query-keys'
+  AlertTriangle,
+  ArrowRight,
+  Boxes,
+  Gauge,
+  Server,
+  UserX,
+  Users,
+} from 'lucide-react'
 import {
   billedTokenTotal,
   describeFailure,
@@ -29,6 +20,22 @@ import {
   listUsers,
   type AdminModel,
 } from '@/lib/admin'
+import { isSuperadmin } from '@/lib/auth'
+import { queryKeys } from '@/lib/query-keys'
+import { Alert, AlertDescription } from '@/components/ui/alert'
+import { Button } from '@/components/ui/button'
+import {
+  Card,
+  CardContent,
+  CardDescription,
+  CardHeader,
+  CardTitle,
+} from '@/components/ui/card'
+import { Header } from '@/components/layout/header'
+import { Main } from '@/components/layout/main'
+import { ProfileDropdown } from '@/components/profile-dropdown'
+import { Search } from '@/components/search'
+import { ThemeSwitch } from '@/components/theme-switch'
 import { IssuesPanel, type Issue } from './components/issues-panel'
 import { ProvidersOverviewTable } from './components/providers-overview-table'
 import { StatCard } from './components/stat-card'
@@ -57,9 +64,15 @@ export function Overview() {
   const { user } = route.useRouteContext()
   const canManageRoles = isSuperadmin(user)
 
-  const providersQuery = useQuery({ queryKey: queryKeys.providers, queryFn: listProviders })
+  const providersQuery = useQuery({
+    queryKey: queryKeys.providers,
+    queryFn: listProviders,
+  })
 
-  const providers = useMemo(() => providersQuery.data ?? [], [providersQuery.data])
+  const providers = useMemo(
+    () => providersQuery.data ?? [],
+    [providersQuery.data]
+  )
 
   /**
    * 每个提供商的模型清单状态。
@@ -76,7 +89,10 @@ export function Overview() {
       enabled: providersQuery.isSuccess,
     })),
     combine: (results) => {
-      const map = new Map<string, { models: AdminModel[] | null; error: unknown }>()
+      const map = new Map<
+        string,
+        { models: AdminModel[] | null; error: unknown }
+      >()
       providers.forEach((provider, index) => {
         const result = results[index]
         map.set(provider.id, {
@@ -89,12 +105,22 @@ export function Overview() {
   })
 
   const bannedQuery = useQuery({
-    queryKey: queryKeys.users({ query: '', status: 'banned', limit: 1, offset: 0 }),
+    queryKey: queryKeys.users({
+      query: '',
+      status: 'banned',
+      limit: 1,
+      offset: 0,
+    }),
     queryFn: () => listUsers({ status: 'banned', limit: 1, offset: 0 }),
   })
 
   const allUsersQuery = useQuery({
-    queryKey: queryKeys.users({ query: '', status: 'all', limit: 1, offset: 0 }),
+    queryKey: queryKeys.users({
+      query: '',
+      status: 'all',
+      limit: 1,
+      offset: 0,
+    }),
     queryFn: () => listUsers({ status: 'all', limit: 1, offset: 0 }),
   })
 
@@ -113,8 +139,13 @@ export function Overview() {
   ).length
 
   const stats = useMemo(() => {
-    const enabledProviders = providers.filter((provider) => provider.enabled).length
-    const totalModels = providers.reduce((sum, provider) => sum + provider.model_count, 0)
+    const enabledProviders = providers.filter(
+      (provider) => provider.enabled
+    ).length
+    const totalModels = providers.reduce(
+      (sum, provider) => sum + provider.model_count,
+      0
+    )
     return { providers: providers.length, enabledProviders, totalModels }
   }, [providers])
 
@@ -130,7 +161,9 @@ export function Overview() {
   const defaultModel = useMemo(() => {
     if (!allModelsLoaded) return undefined
     for (const provider of providers) {
-      const found = modelStateByProvider.get(provider.id)?.models?.find((m) => m.is_default)
+      const found = modelStateByProvider
+        .get(provider.id)
+        ?.models?.find((m) => m.is_default)
       if (found) return found
     }
     return null
@@ -155,7 +188,8 @@ export function Overview() {
         id: 'model-query-failed',
         tone: 'danger',
         title: `${failedModelCount} 个提供商的模型清单拉取失败`,
-        detail: '下面的「没有可用模型」「没有默认模型」两项因此无法判断，请到提供商页重试。',
+        detail:
+          '下面的「没有可用模型」「没有默认模型」两项因此无法判断，请到提供商页重试。',
         to: '/providers',
         cta: '去重试',
       })
@@ -163,7 +197,9 @@ export function Overview() {
 
     const silentProviders = providers.filter((provider) => {
       const models = modelStateByProvider.get(provider.id)?.models
-      return provider.enabled && models != null && models.every((m) => !m.enabled)
+      return (
+        provider.enabled && models != null && models.every((m) => !m.enabled)
+      )
     })
     if (silentProviders.length > 0) {
       list.push({
@@ -249,7 +285,9 @@ export function Overview() {
             label='提供商'
             value={stats.providers}
             hint={
-              stats.providers === 0 ? '尚未配置' : `已启用 ${stats.enabledProviders} 个`
+              stats.providers === 0
+                ? '尚未配置'
+                : `已启用 ${stats.enabledProviders} 个`
             }
             to='/providers'
             loading={providersQuery.isPending}
@@ -270,7 +308,9 @@ export function Overview() {
             icon={Users}
             label='用户'
             value={allUsersQuery.data?.total ?? 0}
-            hint={canManageRoles ? '可在此封禁与管理角色' : '角色管理需超级管理员'}
+            hint={
+              canManageRoles ? '可在此封禁与管理角色' : '角色管理需超级管理员'
+            }
             to='/users'
             loading={allUsersQuery.isPending}
           />
@@ -288,7 +328,9 @@ export function Overview() {
             icon={Gauge}
             label='本月 token'
             value={
-              usageQuery.data ? formatTokenCount(billedTokenTotal(usageQuery.data)) : '—'
+              usageQuery.data
+                ? formatTokenCount(billedTokenTotal(usageQuery.data))
+                : '—'
             }
             hint={
               usageQuery.data
@@ -305,13 +347,17 @@ export function Overview() {
           <CardHeader>
             <CardTitle>需要处理</CardTitle>
             <CardDescription>
-              {issues.length === 0 && (providersQuery.isPending || !allModelsLoaded)
+              {issues.length === 0 &&
+              (providersQuery.isPending || !allModelsLoaded)
                 ? '正在检查…'
                 : '每一条都是一个具体、可点的下一步。'}
             </CardDescription>
           </CardHeader>
           <CardContent>
-            <IssuesPanel issues={issues} loading={providersQuery.isPending || !allModelsLoaded} />
+            <IssuesPanel
+              issues={issues}
+              loading={providersQuery.isPending || !allModelsLoaded}
+            />
           </CardContent>
         </Card>
 
@@ -319,7 +365,9 @@ export function Overview() {
           <CardHeader className='flex flex-row items-center justify-between'>
             <div>
               <CardTitle>提供商一览</CardTitle>
-              <CardDescription>只读视图，编辑请进「模型提供商」。</CardDescription>
+              <CardDescription>
+                只读视图，编辑请进「模型提供商」。
+              </CardDescription>
             </div>
             <Button variant='ghost' size='sm' asChild>
               <Link to='/providers'>查看全部</Link>

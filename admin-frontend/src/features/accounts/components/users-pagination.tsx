@@ -1,5 +1,5 @@
 import { ChevronLeft, ChevronRight } from 'lucide-react'
-
+import { cn } from '@/lib/utils'
 import { Button } from '@/components/ui/button'
 import {
   Select,
@@ -8,8 +8,12 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select'
-import { cn } from '@/lib/utils'
-import { PAGE_SIZE_OPTIONS, pageCountOf, pageItems, pageRangeText } from '../lib/pagination'
+import {
+  PAGE_SIZE_OPTIONS,
+  pageCountOf,
+  pageItems,
+  pageRangeText,
+} from '../lib/pagination'
 
 type UsersPaginationProps = {
   /** 1 起，且已按 `clampUsersOffset` 纠正过越界。 */
@@ -78,7 +82,10 @@ export function UsersPagination({
                 key={item}
                 variant={item === page ? 'default' : 'outline'}
                 size='sm'
-                className={cn('min-w-8 px-2 tabular-nums', item === page && 'pointer-events-none')}
+                className={cn(
+                  'min-w-8 px-2 tabular-nums',
+                  item === page && 'pointer-events-none'
+                )}
                 aria-label={`第 ${item} 页`}
                 aria-current={item === page ? 'page' : undefined}
                 onClick={() => onPageChange(item)}
@@ -86,7 +93,7 @@ export function UsersPagination({
               >
                 {item}
               </Button>
-            ),
+            )
           )}
         </div>
 

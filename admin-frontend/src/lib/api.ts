@@ -8,7 +8,10 @@
  */
 
 /** 后端 API 基址，来自 `admin-frontend/.env` 的 `VITE_API_BASE_URL`（见 `.env.example`）。 */
-const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL ?? '').replace(/\/+$/, '')
+const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL ?? '').replace(
+  /\/+$/,
+  ''
+)
 
 export interface ApiFetchOptions extends RequestInit {
   /**
@@ -17,7 +20,7 @@ export interface ApiFetchOptions extends RequestInit {
    * 认证请求必须带它：`/me` 探测挂起会让登录页永远停在 loading。调用方自己传了
    * `signal` 时不再叠加超时——需要合并两个信号的调用点目前不存在。
    */
-  timeoutMs?: number;
+  timeoutMs?: number
 }
 
 /**
@@ -27,14 +30,17 @@ export interface ApiFetchOptions extends RequestInit {
  * （cookie 照常带上），在**跨域**下则是唯一会带上 cookie 的模式。所以它对两种部署
  * 都正确——前提是跨域时后端配了 `allow_credentials=True`，见 `app/server.py`。
  */
-export async function apiFetch(path: string, options: ApiFetchOptions = {}): Promise<Response> {
-  const { timeoutMs, ...init } = options;
+export async function apiFetch(
+  path: string,
+  options: ApiFetchOptions = {}
+): Promise<Response> {
+  const { timeoutMs, ...init } = options
 
   return fetch(`${API_BASE_URL}${path}`, {
     credentials: 'include',
     ...init,
     signal: init.signal ?? (timeoutMs ? timeoutSignal(timeoutMs) : undefined),
-  });
+  })
 }
 
 /**
@@ -43,12 +49,18 @@ export async function apiFetch(path: string, options: ApiFetchOptions = {}): Pro
  * AbortController + setTimeout，语义一致（超时以 TimeoutError 中止）。
  */
 function timeoutSignal(ms: number): AbortSignal {
-  if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function') {
-    return AbortSignal.timeout(ms);
+  if (
+    typeof AbortSignal !== 'undefined' &&
+    typeof AbortSignal.timeout === 'function'
+  ) {
+    return AbortSignal.timeout(ms)
   }
-  const controller = new AbortController();
-  setTimeout(() => controller.abort(new DOMException('TimeoutError', 'TimeoutError')), ms);
-  return controller.signal;
+  const controller = new AbortController()
+  setTimeout(
+    () => controller.abort(new DOMException('TimeoutError', 'TimeoutError')),
+    ms
+  )
+  return controller.signal
 }
 
 /**
@@ -64,29 +76,31 @@ function timeoutSignal(ms: number): AbortSignal {
  */
 export async function readErrorDetail(response: Response): Promise<string> {
   try {
-    const body = (await response.json()) as { detail?: unknown };
-    const detail = body?.detail;
+    const body = (await response.json()) as { detail?: unknown }
+    const detail = body?.detail
 
-    if (typeof detail === 'string') return detail;
+    if (typeof detail === 'string') return detail
 
     if (Array.isArray(detail) && detail.length > 0) {
-      const first = detail[0] as { loc?: unknown; msg?: unknown } | undefined;
+      const first = detail[0] as { loc?: unknown; msg?: unknown } | undefined
       // 去掉首段的 'body'，剩下的就是用户能认的字段路径
-      const where = Array.isArray(first?.loc) ? first.loc.slice(1).join('.') : '';
-      const message = typeof first?.msg === 'string' ? first.msg : '';
-      return where ? `${where}: ${message}` : message;
+      const where = Array.isArray(first?.loc)
+        ? first.loc.slice(1).join('.')
+        : ''
+      const message = typeof first?.msg === 'string' ? first.msg : ''
+      return where ? `${where}: ${message}` : message
     }
 
     if (detail && typeof detail === 'object') {
-      const { code, reason } = detail as { code?: unknown; reason?: unknown };
+      const { code, reason } = detail as { code?: unknown; reason?: unknown }
       // reason 是写给人看的说明，code 只是标识；有 reason 就别拿 code 顶替
-      if (typeof reason === 'string' && reason) return reason;
-      if (typeof code === 'string' && code) return code;
+      if (typeof reason === 'string' && reason) return reason
+      if (typeof code === 'string' && code) return code
     }
 
-    return '';
+    return ''
   } catch {
     // 响应体不是 JSON（例如反向代理返回 HTML 错误页）：退回状态码
-    return '';
+    return ''
   }
 }

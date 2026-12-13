@@ -10,10 +10,12 @@
  *
  * 从同一份 schema `extend` 而不是另写一份，避免两处区间/文案各自漂移。
  */
-
 import { z } from 'zod'
-
-import { MAX_MODEL_DISPLAY_NAME_CHARS, modelDraftSchema, type ModelFormValues } from '@/lib/schemas'
+import {
+  MAX_MODEL_DISPLAY_NAME_CHARS,
+  modelDraftSchema,
+  type ModelFormValues,
+} from '@/lib/schemas'
 
 /**
  * 教 zod 的类型：两个分支的输入/输出都是同一形状，resolver 才能钉在 `ModelFormValues`
@@ -26,7 +28,10 @@ const createModelDraftSchema: ModelFormSchema = modelDraftSchema.extend({
   displayName: z
     .string()
     .trim()
-    .max(MAX_MODEL_DISPLAY_NAME_CHARS, `名称最多 ${MAX_MODEL_DISPLAY_NAME_CHARS} 字`),
+    .max(
+      MAX_MODEL_DISPLAY_NAME_CHARS,
+      `名称最多 ${MAX_MODEL_DISPLAY_NAME_CHARS} 字`
+    ),
 })
 
 /** 按模式挑 schema。 */

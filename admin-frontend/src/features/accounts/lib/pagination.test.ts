@@ -1,5 +1,4 @@
 import { describe, expect, it } from 'vitest'
-
 import { clampUsersOffset } from '@/lib/admin'
 import {
   DEFAULT_PAGE_SIZE,
@@ -44,7 +43,17 @@ describe('pageItems', () => {
     expect(pageItems(1, 1)).toEqual([1])
     expect(pageItems(2, 5)).toEqual([1, 2, 3, 4, 5])
     // [1, 8, 9, 10, 11, 12, 20] → 1 与 8 之间、12 与 20 之间各一段断档
-    expect(pageItems(10, 20)).toEqual([1, 'ellipsis', 8, 9, 10, 11, 12, 'ellipsis', 20])
+    expect(pageItems(10, 20)).toEqual([
+      1,
+      'ellipsis',
+      8,
+      9,
+      10,
+      11,
+      12,
+      'ellipsis',
+      20,
+    ])
   })
 
   it('首页与第二页相邻时不留多余的省略号', () => {
@@ -128,7 +137,9 @@ describe('clampUsersOffset', () => {
     const clamped = clampUsersOffset(20, pageSize, total)
     const shownPage = Math.floor(clamped / pageSize) + 1
     expect(shownPage).toBe(1)
-    expect(pageRangeText(shownPage, pageSize, total)).toBe('第 1–20 条 / 共 20 条')
+    expect(pageRangeText(shownPage, pageSize, total)).toBe(
+      '第 1–20 条 / 共 20 条'
+    )
   })
 })
 

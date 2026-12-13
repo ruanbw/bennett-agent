@@ -13,9 +13,7 @@
  * `['admin','users']` / `['admin','providers']` 在 staleTime 内仍然命中，面板会先渲染
  * 上一个账号的邮箱列表与密钥指纹。
  */
-
 import { QueryCache, QueryClient } from '@tanstack/react-query'
-
 import { AdminApiError } from '@/lib/admin'
 
 /** 401 的处理入口。由 `main.tsx` 在创建路由后注册。 */
@@ -33,7 +31,7 @@ export function setUnauthorizedHandler(handler: (() => void) | null): void {
  */
 export function createUnauthorizedHandler(
   client: QueryClient,
-  revalidateSession: () => void,
+  revalidateSession: () => void
 ): () => void {
   return () => {
     client.clear()
@@ -45,7 +43,7 @@ export function createUnauthorizedHandler(
 export function clearQueriesForIdentityChange(
   client: QueryClient,
   previousEmail: string | null,
-  nextEmail: string | null,
+  nextEmail: string | null
 ): boolean {
   if (previousEmail === nextEmail) return false
   client.clear()
@@ -63,7 +61,8 @@ export function createQueryClient(): QueryClient {
     queryCache: new QueryCache({
       onError: (error) => {
         // 只在重试耗尽后触发（401/403 不重试，所以是立即触发）
-        if (error instanceof AdminApiError && error.status === 401) onUnauthorized?.()
+        if (error instanceof AdminApiError && error.status === 401)
+          onUnauthorized?.()
       },
     }),
     defaultOptions: {
@@ -72,7 +71,11 @@ export function createQueryClient(): QueryClient {
         refetchOnWindowFocus: true,
         staleTime: 15_000,
         retry: (failureCount, error) => {
-          if (error instanceof AdminApiError && [401, 403, 404].includes(error.status)) return false
+          if (
+            error instanceof AdminApiError &&
+            [401, 403, 404].includes(error.status)
+          )
+            return false
           return failureCount < 1
         },
       },

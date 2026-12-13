@@ -1,3 +1,5 @@
+import type { AdminModel, AdminProvider } from '@/lib/admin'
+import { Badge } from '@/components/ui/badge'
 import {
   Table,
   TableBody,
@@ -6,8 +8,6 @@ import {
   TableHeader,
   TableRow,
 } from '@/components/ui/table'
-import { Badge } from '@/components/ui/badge'
-import type { AdminModel, AdminProvider } from '@/lib/admin'
 
 type ProvidersOverviewTableProps = {
   providers: AdminProvider[]
@@ -34,13 +34,19 @@ export function ProvidersOverviewTable({
       <TableBody>
         {loading ? (
           <TableRow>
-            <TableCell colSpan={4} className='h-24 text-center text-muted-foreground'>
+            <TableCell
+              colSpan={4}
+              className='h-24 text-center text-muted-foreground'
+            >
               正在加载提供商…
             </TableCell>
           </TableRow>
         ) : providers.length === 0 ? (
           <TableRow>
-            <TableCell colSpan={4} className='h-24 text-center text-muted-foreground'>
+            <TableCell
+              colSpan={4}
+              className='h-24 text-center text-muted-foreground'
+            >
               还没有配置任何提供商。
             </TableCell>
           </TableRow>
@@ -49,7 +55,9 @@ export function ProvidersOverviewTable({
             const state = stateByProvider.get(provider.id)
             const list = state?.models ?? null
             const enabledModels = list?.filter((model) => model.enabled) ?? []
-            const providerDefault = enabledModels.find((model) => model.is_default)
+            const providerDefault = enabledModels.find(
+              (model) => model.is_default
+            )
 
             return (
               <TableRow key={provider.id}>
@@ -69,13 +77,26 @@ export function ProvidersOverviewTable({
                 </TableCell>
                 <TableCell className='tabular-nums'>
                   {list == null ? (
-                    <span className={state?.error != null ? 'text-destructive' : 'text-muted-foreground'}>
+                    <span
+                      className={
+                        state?.error != null
+                          ? 'text-destructive'
+                          : 'text-muted-foreground'
+                      }
+                    >
                       {state?.error != null ? '拉取失败' : '统计中…'}
                     </span>
                   ) : (
                     <>
-                      {provider.enabled ? enabledModels.length : <span className='text-muted-foreground'>—</span>}
-                      <span className='text-muted-foreground'> / {list.length}</span>
+                      {provider.enabled ? (
+                        enabledModels.length
+                      ) : (
+                        <span className='text-muted-foreground'>—</span>
+                      )}
+                      <span className='text-muted-foreground'>
+                        {' '}
+                        / {list.length}
+                      </span>
                     </>
                   )}
                 </TableCell>
@@ -83,7 +104,9 @@ export function ProvidersOverviewTable({
                   {providerDefault ? (
                     providerDefault.display_name
                   ) : (
-                    <span className='text-muted-foreground'>{list == null ? '—' : '未设置'}</span>
+                    <span className='text-muted-foreground'>
+                      {list == null ? '—' : '未设置'}
+                    </span>
                   )}
                 </TableCell>
               </TableRow>

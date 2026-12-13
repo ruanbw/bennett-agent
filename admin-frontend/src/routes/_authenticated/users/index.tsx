@@ -1,6 +1,5 @@
 import { z } from 'zod'
 import { createFileRoute } from '@tanstack/react-router'
-
 import { Accounts } from '@/features/accounts'
 
 /**

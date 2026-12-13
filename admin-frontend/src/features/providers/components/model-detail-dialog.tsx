@@ -1,3 +1,4 @@
+import { formatContextWindow, ROLE_LABELS, type AdminModel } from '@/lib/admin'
 import { Badge } from '@/components/ui/badge'
 import {
   Dialog,
@@ -6,7 +7,6 @@ import {
   DialogHeader,
   DialogTitle,
 } from '@/components/ui/dialog'
-import { formatContextWindow, ROLE_LABELS, type AdminModel } from '@/lib/admin'
 
 export interface ModelDetailDialogProps {
   open: boolean
@@ -15,7 +15,13 @@ export interface ModelDetailDialogProps {
   providerName: string
 }
 
-function MetaRow({ label, children }: { label: string; children: React.ReactNode }) {
+function MetaRow({
+  label,
+  children,
+}: {
+  label: string
+  children: React.ReactNode
+}) {
   return (
     <div className='grid grid-cols-[6rem_1fr] items-start gap-2 text-sm'>
       <span className='text-muted-foreground'>{label}</span>
@@ -32,7 +38,12 @@ function MetaRow({ label, children }: { label: string; children: React.ReactNode
  * （owned_by、created、pricing……）只存在于这份拷贝里，用来回答「上游到底报了什么」。
  * 手动添加或从未同步过的模型没有原始数据，明说原因而不是显示一个空的代码块。
  */
-export function ModelDetailDialog({ open, onOpenChange, model, providerName }: ModelDetailDialogProps) {
+export function ModelDetailDialog({
+  open,
+  onOpenChange,
+  model,
+  providerName,
+}: ModelDetailDialogProps) {
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent className='max-h-[85vh] overflow-y-auto sm:max-w-lg'>
@@ -50,10 +61,16 @@ export function ModelDetailDialog({ open, onOpenChange, model, providerName }: M
               <MetaRow label='路由键'>
                 <code className='font-mono text-xs break-all'>{model.key}</code>
               </MetaRow>
-              {model.description && <MetaRow label='描述'>{model.description}</MetaRow>}
-              <MetaRow label='上下文窗口'>{formatContextWindow(model.context_window)}</MetaRow>
+              {model.description && (
+                <MetaRow label='描述'>{model.description}</MetaRow>
+              )}
+              <MetaRow label='上下文窗口'>
+                {formatContextWindow(model.context_window)}
+              </MetaRow>
               <MetaRow label='最大输出'>
-                {model.max_output_tokens ? `${model.max_output_tokens} tokens` : '未知'}
+                {model.max_output_tokens
+                  ? `${model.max_output_tokens} tokens`
+                  : '未知'}
               </MetaRow>
               <MetaRow label='思考能力'>
                 {model.reasoning === null ? (
@@ -72,10 +89,14 @@ export function ModelDetailDialog({ open, onOpenChange, model, providerName }: M
                 )}
               </MetaRow>
               <MetaRow label='可用角色'>
-                {ROLE_LABELS[model.min_role ?? 'user'] ?? model.min_role ?? '普通用户'}及以上
+                {ROLE_LABELS[model.min_role ?? 'user'] ??
+                  model.min_role ??
+                  '普通用户'}
+                及以上
               </MetaRow>
               <MetaRow label='图片支持'>
-                {model.supports_vision === null || model.supports_vision === undefined
+                {model.supports_vision === null ||
+                model.supports_vision === undefined
                   ? '未知（不拦截带图请求）'
                   : model.supports_vision
                     ? '支持图片'
@@ -88,7 +109,9 @@ export function ModelDetailDialog({ open, onOpenChange, model, providerName }: M
                   ) : (
                     <Badge variant='outline'>已停用</Badge>
                   )}
-                  {model.is_default && <Badge variant='secondary'>默认模型</Badge>}
+                  {model.is_default && (
+                    <Badge variant='secondary'>默认模型</Badge>
+                  )}
                 </span>
               </MetaRow>
             </div>

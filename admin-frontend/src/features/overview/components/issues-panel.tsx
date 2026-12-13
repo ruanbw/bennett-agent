@@ -1,6 +1,10 @@
 import { Link } from '@tanstack/react-router'
-import { AlertTriangle, ArrowRight, CheckCircle2, CircleSlash } from 'lucide-react'
-
+import {
+  AlertTriangle,
+  ArrowRight,
+  CheckCircle2,
+  CircleSlash,
+} from 'lucide-react'
 import { Button } from '@/components/ui/button'
 
 export type Issue = {

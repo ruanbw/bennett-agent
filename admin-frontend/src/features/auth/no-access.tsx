@@ -1,8 +1,7 @@
 import { useState } from 'react'
 import { Loader2, ShieldX } from 'lucide-react'
-
-import { Button } from '@/components/ui/button'
 import { useSignOut } from '@/lib/use-sign-out'
+import { Button } from '@/components/ui/button'
 
 /**
  * 已登录但角色不够。
@@ -18,8 +17,13 @@ export function NoAccess() {
   return (
     <div className='flex min-h-svh w-screen items-center justify-center bg-background px-4'>
       <div className='w-full max-w-sm text-center'>
-        <ShieldX className='mx-auto mb-3 size-12 text-muted-foreground' aria-hidden='true' />
-        <h1 className='text-xl font-semibold tracking-tight'>没有管理后台权限</h1>
+        <ShieldX
+          className='mx-auto mb-3 size-12 text-muted-foreground'
+          aria-hidden='true'
+        />
+        <h1 className='text-xl font-semibold tracking-tight'>
+          没有管理后台权限
+        </h1>
         <p className='mt-2 text-sm text-muted-foreground'>
           当前账号不是管理员或超级管理员。
           <br />

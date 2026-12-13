@@ -1,12 +1,13 @@
 import { useState } from 'react'
+import { z } from 'zod'
+import { useForm } from 'react-hook-form'
 import { zodResolver } from '@hookform/resolvers/zod'
 import { useQueryClient } from '@tanstack/react-query'
 import { useRouter } from '@tanstack/react-router'
 import { AlertCircle, Loader2, LogIn } from 'lucide-react'
-import { useForm } from 'react-hook-form'
 import { toast } from 'sonner'
-import { z } from 'zod'
-
+import { authKeys, login } from '@/lib/auth'
+import { safeRedirectPath } from '@/lib/auth-redirect'
 import { Alert, AlertDescription } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
 import {
@@ -19,8 +20,6 @@ import {
 } from '@/components/ui/form'
 import { Input } from '@/components/ui/input'
 import { PasswordInput } from '@/components/password-input'
-import { safeRedirectPath } from '@/lib/auth-redirect'
-import { authKeys, login } from '@/lib/auth'
 
 const formSchema = z.object({
   email: z.email({

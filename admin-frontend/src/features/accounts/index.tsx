@@ -1,28 +1,14 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
+import {
+  keepPreviousData,
+  useMutation,
+  useQuery,
+  useQueryClient,
+} from '@tanstack/react-query'
 import { getRouteApi } from '@tanstack/react-router'
-import { keepPreviousData, useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { type RowSelectionState } from '@tanstack/react-table'
 import { AlertTriangle, Copy, Loader2, Plus } from 'lucide-react'
 import { toast } from 'sonner'
-
-import { ConfirmDialog } from '@/components/confirm-dialog'
-import { Header } from '@/components/layout/header'
-import { Main } from '@/components/layout/main'
-import { ProfileDropdown } from '@/components/profile-dropdown'
-import { Search } from '@/components/search'
-import { ThemeSwitch } from '@/components/theme-switch'
-import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
-import { Button } from '@/components/ui/button'
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from '@/components/ui/dialog'
-import { Input } from '@/components/ui/input'
-import { Label } from '@/components/ui/label'
 import {
   ROLE_LABELS,
   banUser,
@@ -39,6 +25,24 @@ import {
 } from '@/lib/admin'
 import { isSuperadmin } from '@/lib/auth'
 import { queryKeys } from '@/lib/query-keys'
+import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
+import { Button } from '@/components/ui/button'
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from '@/components/ui/dialog'
+import { Input } from '@/components/ui/input'
+import { Label } from '@/components/ui/label'
+import { ConfirmDialog } from '@/components/confirm-dialog'
+import { Header } from '@/components/layout/header'
+import { Main } from '@/components/layout/main'
+import { ProfileDropdown } from '@/components/profile-dropdown'
+import { Search } from '@/components/search'
+import { ThemeSwitch } from '@/components/theme-switch'
 import { CreateUserDialog } from './components/create-user-dialog'
 import { UsersPagination } from './components/users-pagination'
 import { UsersTable } from './components/users-table'
@@ -97,9 +101,10 @@ export function Accounts() {
   const [rowSelection, setRowSelection] = useState<RowSelectionState>({})
   const [pendingBan, setPendingBan] = useState<AdminUser | null>(null)
   const [pendingUnban, setPendingUnban] = useState<AdminUser | null>(null)
-  const [pendingRole, setPendingRole] = useState<{ user: AdminUser; role: SettableRole } | null>(
-    null,
-  )
+  const [pendingRole, setPendingRole] = useState<{
+    user: AdminUser
+    role: SettableRole
+  } | null>(null)
   const [pendingBulk, setPendingBulk] = useState<{
     action: 'ban' | 'unban'
     users: AdminUser[]
@@ -143,7 +148,10 @@ export function Accounts() {
   useEffect(() => {
     if (!usersQuery.data || usersQuery.isPlaceholderData) return
     if (clampedOffset === requestedOffset) return
-    void navigate({ search: (prev) => ({ ...prev, page: shownPage }), replace: true })
+    void navigate({
+      search: (prev) => ({ ...prev, page: shownPage }),
+      replace: true,
+    })
   }, [
     clampedOffset,
     navigate,
@@ -176,7 +184,7 @@ export function Accounts() {
         toast.error(describeFailure(error))
       }
     },
-    [runMutation],
+    [runMutation]
   )
 
   const handleUnban = useCallback(
@@ -189,7 +197,7 @@ export function Accounts() {
         toast.error(describeFailure(error))
       }
     },
-    [runMutation],
+    [runMutation]
   )
 
   const handleSetRole = useCallback(
@@ -197,12 +205,14 @@ export function Accounts() {
       setPendingRole(null)
       try {
         await runMutation({ kind: 'role', user: target, role })
-        toast.success(`${target.email} 已设为${ROLE_LABELS[role]}，需重新登录生效`)
+        toast.success(
+          `${target.email} 已设为${ROLE_LABELS[role]}，需重新登录生效`
+        )
       } catch (error) {
         toast.error(describeFailure(error))
       }
     },
-    [runMutation],
+    [runMutation]
   )
 
   const handleDelete = useCallback(
@@ -219,14 +229,18 @@ export function Accounts() {
         setDeleting(false)
       }
     },
-    [queryClient],
+    [queryClient]
   )
 
   const handleResetLink = useCallback(async (target: AdminUser) => {
     setIssuingReset(true)
     try {
       const link = await issuePasswordResetLink(target.id)
-      setResetLinkResult({ email: target.email, token: link.reset_token, expiresIn: link.expires_in })
+      setResetLinkResult({
+        email: target.email,
+        token: link.reset_token,
+        expiresIn: link.expires_in,
+      })
     } catch (error) {
       toast.error(describeFailure(error))
     } finally {
@@ -237,9 +251,11 @@ export function Accounts() {
   const handleCreated = useCallback(
     (created: AdminUser) => {
       void queryClient.invalidateQueries({ queryKey: USERS_QUERY_PREFIX })
-      toast.success(`已创建 ${created.email}（${ROLE_LABELS[created.role] ?? created.role}）`)
+      toast.success(
+        `已创建 ${created.email}（${ROLE_LABELS[created.role] ?? created.role}）`
+      )
     },
-    [queryClient],
+    [queryClient]
   )
 
   const copyResetToken = useCallback(async () => {
@@ -278,22 +294,27 @@ export function Accounts() {
         toast.success(`已${verb} ${ok} 个账号`)
       } else if (ok === 0) {
         toast.error(
-          `${verb}失败：${failures[0]}${failures.length > 1 ? `（共 ${failures.length} 个失败）` : ''}`,
+          `${verb}失败：${failures[0]}${failures.length > 1 ? `（共 ${failures.length} 个失败）` : ''}`
         )
       } else {
-        toast.error(`已${verb} ${ok} 个，${failures.length} 个失败：${failures[0]}`)
+        toast.error(
+          `已${verb} ${ok} 个，${failures.length} 个失败：${failures[0]}`
+        )
       }
       setRowSelection({})
     },
-    [runMutation],
+    [runMutation]
   )
 
   const changeQuery = useCallback(
     (next: string) => {
       setRowSelection({})
-      void navigate({ search: (prev) => ({ ...prev, query: next, page: 1 }), replace: true })
+      void navigate({
+        search: (prev) => ({ ...prev, query: next, page: 1 }),
+        replace: true,
+      })
     },
-    [navigate],
+    [navigate]
   )
 
   const changeStatus = useCallback(
@@ -301,23 +322,27 @@ export function Accounts() {
       setRowSelection({})
       void navigate({ search: (prev) => ({ ...prev, status: next, page: 1 }) })
     },
-    [navigate],
+    [navigate]
   )
 
   const changePage = useCallback(
     (next: number) => {
       setRowSelection({})
-      void navigate({ search: (prev) => ({ ...prev, page: Math.max(1, next) }) })
+      void navigate({
+        search: (prev) => ({ ...prev, page: Math.max(1, next) }),
+      })
     },
-    [navigate],
+    [navigate]
   )
 
   const changePageSize = useCallback(
     (next: number) => {
       setRowSelection({})
-      void navigate({ search: (prev) => ({ ...prev, pageSize: next, page: 1 }) })
+      void navigate({
+        search: (prev) => ({ ...prev, pageSize: next, page: 1 }),
+      })
     },
-    [navigate],
+    [navigate]
   )
 
   const resetFilters = useCallback(() => {
@@ -333,21 +358,26 @@ export function Accounts() {
     (target: AdminUser) => {
       void handleResetLink(target)
     },
-    [handleResetLink],
+    [handleResetLink]
   )
   const createRoles = creatableRoles(user?.role)
-  const requestUnban = useCallback((target: AdminUser) => setPendingUnban(target), [])
+  const requestUnban = useCallback(
+    (target: AdminUser) => setPendingUnban(target),
+    []
+  )
   const requestRole = useCallback(
-    (target: AdminUser, role: SettableRole) => setPendingRole({ user: target, role }),
-    [],
+    (target: AdminUser, role: SettableRole) =>
+      setPendingRole({ user: target, role }),
+    []
   )
   const requestBulkBan = useCallback(
     (targets: AdminUser[]) => setPendingBulk({ action: 'ban', users: targets }),
-    [],
+    []
   )
   const requestBulkUnban = useCallback(
-    (targets: AdminUser[]) => setPendingBulk({ action: 'unban', users: targets }),
-    [],
+    (targets: AdminUser[]) =>
+      setPendingBulk({ action: 'unban', users: targets }),
+    []
   )
 
   const users = useMemo(() => usersQuery.data?.items ?? [], [usersQuery.data])
@@ -375,7 +405,9 @@ export function Accounts() {
             <h2 className='text-2xl font-bold tracking-tight'>用户管理</h2>
             <p className='text-muted-foreground'>
               按邮箱检索账号。封禁会立即断开该用户的所有会话，解封只恢复登录能力（不恢复旧会话）。
-              {canManageRoles ? '修改角色同样立即生效，对方需重新登录。' : '角色设置仅超级管理员可用。'}
+              {canManageRoles
+                ? '修改角色同样立即生效，对方需重新登录。'
+                : '角色设置仅超级管理员可用。'}
             </p>
           </div>
           {canManageRoles ? (
@@ -401,7 +433,11 @@ export function Accounts() {
             <AlertTitle>用户列表加载失败</AlertTitle>
             <AlertDescription className='flex flex-wrap items-center gap-2'>
               {describeFailure(usersQuery.error)}
-              <Button variant='outline' size='sm' onClick={() => void usersQuery.refetch()}>
+              <Button
+                variant='outline'
+                size='sm'
+                onClick={() => void usersQuery.refetch()}
+              >
                 重试
               </Button>
             </AlertDescription>
@@ -491,12 +527,15 @@ export function Accounts() {
                 : `${pendingRole.user.email} 将失去管理后台的全部权限，当前会话会立即失效，需要重新登录。`
               : ''
           }
-          confirmText={pendingRole?.role === 'admin' ? '设为管理员' : '取消管理员'}
+          confirmText={
+            pendingRole?.role === 'admin' ? '设为管理员' : '取消管理员'
+          }
           cancelBtnText='取消'
           destructive={pendingRole?.role === 'user'}
           isLoading={isMutating}
           handleConfirm={() => {
-            if (pendingRole) void handleSetRole(pendingRole.user, pendingRole.role)
+            if (pendingRole)
+              void handleSetRole(pendingRole.user, pendingRole.role)
           }}
         />
 
@@ -519,7 +558,8 @@ export function Accounts() {
           disabled={(pendingBulk?.users.length ?? 0) === 0}
           isLoading={isMutating}
           handleConfirm={() => {
-            if (pendingBulk) void handleBulk(pendingBulk.action, pendingBulk.users)
+            if (pendingBulk)
+              void handleBulk(pendingBulk.action, pendingBulk.users)
           }}
         />
 
@@ -553,7 +593,8 @@ export function Accounts() {
             <DialogHeader>
               <DialogTitle>密码重置链接</DialogTitle>
               <DialogDescription>
-                已为 {resetLinkResult?.email ?? ''} 签发一次性重置令牌。请复制后通过安全渠道交给用户本人——令牌只显示这一次，关掉对话框后无法再查看，过期后需重新签发。
+                已为 {resetLinkResult?.email ?? ''}{' '}
+                签发一次性重置令牌。请复制后通过安全渠道交给用户本人——令牌只显示这一次，关掉对话框后无法再查看，过期后需重新签发。
               </DialogDescription>
             </DialogHeader>
             {resetLinkResult ? (
@@ -580,12 +621,17 @@ export function Accounts() {
                     </Button>
                   </div>
                   <p className='text-xs text-muted-foreground'>
-                    有效期约 {Math.max(1, Math.round(resetLinkResult.expiresIn / 60))} 分钟，请尽快转交；
+                    有效期约{' '}
+                    {Math.max(1, Math.round(resetLinkResult.expiresIn / 60))}{' '}
+                    分钟，请尽快转交；
                     用户端改密入口接入后，用户可在那里使用该令牌。
                   </p>
                 </div>
                 <DialogFooter>
-                  <Button type='button' onClick={() => setResetLinkResult(null)}>
+                  <Button
+                    type='button'
+                    onClick={() => setResetLinkResult(null)}
+                  >
                     完成
                   </Button>
                 </DialogFooter>
@@ -605,7 +651,10 @@ export function Accounts() {
 
         {/* 长任务的进度提示：批量串行时按钮已禁用，这里再把「正在做什么」说清楚 */}
         {isMutating || deleting || issuingReset ? (
-          <p role='status' className='flex items-center gap-1.5 text-xs text-muted-foreground'>
+          <p
+            role='status'
+            className='flex items-center gap-1.5 text-xs text-muted-foreground'
+          >
             <Loader2 className='size-3 animate-spin' aria-hidden='true' />
             正在提交变更…
           </p>

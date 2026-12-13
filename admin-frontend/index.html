@@ -17,7 +17,10 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 
     <title>Bennett 管理后台</title>
-    <meta name="description" content="Bennett Agent 管理后台：模型提供商、模型与用户管理。" />
+    <meta
+      name="description"
+      content="Bennett Agent 管理后台：模型提供商、模型与用户管理。"
+    />
 
     <!--
       首屏主题引导：在 React 挂载前决定 dark class，避免首帧闪白。
@@ -31,7 +34,11 @@
           var match = document.cookie.match(/(?:^|; )vite-ui-theme=([^;]*)/)
           if (match) {
             var stored = decodeURIComponent(match[1])
-            if (stored === 'light' || stored === 'dark' || stored === 'system') {
+            if (
+              stored === 'light' ||
+              stored === 'dark' ||
+              stored === 'system'
+            ) {
               preference = stored
             }
           }

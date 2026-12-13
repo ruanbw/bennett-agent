@@ -4,7 +4,6 @@
  * 后端存的是「key 放在哪个请求头」这种机器值，界面上要看懂就得把头名写全；预设分组同理，
  * `group` 是 `overseas` / `cn` / `local` 这种 slug，菜单里必须显示中文并保持固定顺序。
  */
-
 import { type ProviderPreset } from '@/lib/admin'
 
 /** 认证方式：`auth_style` → 实际发送的请求头。 */
@@ -40,16 +39,24 @@ export interface PresetGroup {
  *
  * 目录里出现未知分组时兜底追加：静默丢掉一个厂商，管理员只会以为后端少返了数据。
  */
-export function groupPresets(presets: readonly ProviderPreset[]): PresetGroup[] {
+export function groupPresets(
+  presets: readonly ProviderPreset[]
+): PresetGroup[] {
   const groups: PresetGroup[] = []
 
   for (const group of PRESET_GROUP_ORDER) {
     const items = presets.filter((preset) => preset.group === group)
-    if (items.length > 0) groups.push({ group, label: PRESET_GROUP_LABELS[group] ?? group, items })
+    if (items.length > 0)
+      groups.push({ group, label: PRESET_GROUP_LABELS[group] ?? group, items })
   }
 
   for (const preset of presets) {
-    if (PRESET_GROUP_ORDER.includes(preset.group as (typeof PRESET_GROUP_ORDER)[number])) continue
+    if (
+      PRESET_GROUP_ORDER.includes(
+        preset.group as (typeof PRESET_GROUP_ORDER)[number]
+      )
+    )
+      continue
     const bucket = groups.find((entry) => entry.group === preset.group)
     if (bucket) bucket.items.push(preset)
     else

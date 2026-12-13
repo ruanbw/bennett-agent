@@ -1,9 +1,27 @@
 import { useRef, useState } from 'react'
-import { useQuery } from '@tanstack/react-query'
-import { zodResolver } from '@hookform/resolvers/zod'
 import { useForm, useWatch } from 'react-hook-form'
-import { AlertTriangle, Eye, EyeOff, ExternalLink, KeyRound, Loader2 } from 'lucide-react'
-
+import { zodResolver } from '@hookform/resolvers/zod'
+import { useQuery } from '@tanstack/react-query'
+import {
+  AlertTriangle,
+  Eye,
+  EyeOff,
+  ExternalLink,
+  KeyRound,
+  Loader2,
+} from 'lucide-react'
+import {
+  buildProviderPayload,
+  createProvider,
+  CUSTOM_PRESET_KEY,
+  describeFailure,
+  isPresetKey,
+  listProviderPresets,
+  updateProvider,
+  type AdminProvider,
+} from '@/lib/admin'
+import { queryKeys } from '@/lib/query-keys'
+import { providerDraftSchema, type ProviderFormValues } from '@/lib/schemas'
 import { Alert, AlertDescription } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
 import { Checkbox } from '@/components/ui/checkbox'
@@ -34,18 +52,6 @@ import {
   SelectValue,
 } from '@/components/ui/select'
 import { Switch } from '@/components/ui/switch'
-import {
-  buildProviderPayload,
-  createProvider,
-  CUSTOM_PRESET_KEY,
-  describeFailure,
-  isPresetKey,
-  listProviderPresets,
-  updateProvider,
-  type AdminProvider,
-} from '@/lib/admin'
-import { queryKeys } from '@/lib/query-keys'
-import { providerDraftSchema, type ProviderFormValues } from '@/lib/schemas'
 import { groupPresets } from '../lib/labels'
 
 export interface ProviderDialogProps {
@@ -96,7 +102,12 @@ function draftFromProvider(provider: AdminProvider | null): ProviderFormValues {
  * 表单在弹窗内容里，Radix 关闭时卸载 → 每次打开都是一份新草稿。旧实现关掉后仍挂在树上，
  * 必须在 effect 里手动 `reset`，否则「上次编辑 A 的名称」会带进「新增」。
  */
-export function ProviderDialog({ open, onOpenChange, provider, onSaved }: ProviderDialogProps) {
+export function ProviderDialog({
+  open,
+  onOpenChange,
+  provider,
+  onSaved,
+}: ProviderDialogProps) {
   const isEdit = provider !== null
 
   return (
@@ -155,7 +166,9 @@ function ProviderForm({
     enabled: !isEdit,
   })
   const presets = presetsQuery.data ?? null
-  const presetsError = presetsQuery.isError ? describeFailure(presetsQuery.error) : null
+  const presetsError = presetsQuery.isError
+    ? describeFailure(presetsQuery.error)
+    : null
 
   const selectedPreset = isPresetKey(presetKey)
     ? (presets?.find((preset) => preset.key === presetKey) ?? null)
@@ -164,7 +177,9 @@ function ProviderForm({
 
   /** 换厂商：预设带出名称与地址；换回「自定义」只清地址，名称保留用户输入。 */
   const selectPreset = (key: string) => {
-    const preset = isPresetKey(key) ? (presets?.find((item) => item.key === key) ?? null) : null
+    const preset = isPresetKey(key)
+      ? (presets?.find((item) => item.key === key) ?? null)
+      : null
     setValue('presetKey', key)
     setValue('name', preset?.name ?? form.getValues('name'))
     setValue('baseUrl', preset?.base_url ?? '')
@@ -176,7 +191,8 @@ function ProviderForm({
     setPending(true)
     setSubmitError(null)
     try {
-      if (provider) await updateProvider(provider.id, buildProviderPayload(values, 'edit'))
+      if (provider)
+        await updateProvider(provider.id, buildProviderPayload(values, 'edit'))
       else await createProvider(buildProviderPayload(values, 'create'))
       onSaved()
       onClose()
@@ -208,7 +224,10 @@ function ProviderForm({
                 <FormLabel>厂商</FormLabel>
                 {presetsQuery.isPending ? (
                   <div className='flex items-center gap-2 py-1.5 text-sm text-muted-foreground'>
-                    <Loader2 className='size-3.5 animate-spin' aria-hidden='true' />
+                    <Loader2
+                      className='size-3.5 animate-spin'
+                      aria-hidden='true'
+                    />
                     正在加载厂商预设…
                   </div>
                 ) : (
@@ -246,7 +265,9 @@ function ProviderForm({
                       <Alert variant='destructive'>
                         <AlertTriangle />
                         <AlertDescription className='flex flex-wrap items-center gap-2'>
-                          <span className='flex-1'>预设加载失败：{presetsError}</span>
+                          <span className='flex-1'>
+                            预设加载失败：{presetsError}
+                          </span>
                           <Button
                             type='button'
                             variant='outline'
@@ -271,7 +292,10 @@ function ProviderForm({
                               className='inline-flex items-center gap-0.5 text-primary hover:underline'
                             >
                               获取 API Key
-                              <ExternalLink className='size-3' aria-hidden='true' />
+                              <ExternalLink
+                                className='size-3'
+                                aria-hidden='true'
+                              />
                             </a>
                           </>
                         )}
@@ -292,7 +316,11 @@ function ProviderForm({
             <FormItem>
               <FormLabel>名称</FormLabel>
               <FormControl>
-                <Input placeholder='例如 DeepSeek' disabled={pending} {...field} />
+                <Input
+                  placeholder='例如 DeepSeek'
+                  disabled={pending}
+                  {...field}
+                />
               </FormControl>
               <FormMessage />
             </FormItem>
@@ -330,7 +358,7 @@ function ProviderForm({
               <FormLabel>API Key</FormLabel>
               <div className='relative'>
                 <KeyRound
-                  className='pointer-events-none absolute top-1/2 start-2.5 size-3.5 -translate-y-1/2 text-muted-foreground'
+                  className='pointer-events-none absolute start-2.5 top-1/2 size-3.5 -translate-y-1/2 text-muted-foreground'
                   aria-hidden='true'
                 />
                 <FormControl>
@@ -365,7 +393,7 @@ function ProviderForm({
                   disabled={pending || (isEdit && clearApiKey)}
                   aria-label={showApiKey ? '隐藏 API Key' : '显示 API Key'}
                   aria-pressed={showApiKey}
-                  className='absolute top-1/2 end-1 flex size-7 -translate-y-1/2 cursor-pointer items-center justify-center rounded-md text-muted-foreground transition hover:bg-muted hover:text-foreground focus-visible:ring-1 focus-visible:ring-ring/60 focus-visible:outline-none disabled:cursor-not-allowed disabled:opacity-50'
+                  className='absolute end-1 top-1/2 flex size-7 -translate-y-1/2 cursor-pointer items-center justify-center rounded-md text-muted-foreground transition hover:bg-muted hover:text-foreground focus-visible:ring-1 focus-visible:ring-ring/60 focus-visible:outline-none disabled:cursor-not-allowed disabled:opacity-50'
                 >
                   {showApiKey ? (
                     <EyeOff size={14} aria-hidden='true' />
@@ -377,7 +405,9 @@ function ProviderForm({
               {provider && (
                 <p className='text-xs text-muted-foreground'>
                   已保存的密钥：
-                  <span className='font-mono'>{provider.api_key_hint ?? '未设置'}</span>
+                  <span className='font-mono'>
+                    {provider.api_key_hint ?? '未设置'}
+                  </span>
                 </p>
               )}
               <FormMessage />
@@ -426,7 +456,9 @@ function ProviderForm({
                 checked={field.value}
                 onCheckedChange={field.onChange}
                 disabled={pending}
-                aria-label={isEdit ? `启用提供商 ${provider?.name ?? ''}` : '启用该提供商'}
+                aria-label={
+                  isEdit ? `启用提供商 ${provider?.name ?? ''}` : '启用该提供商'
+                }
               />
             </div>
           )}
@@ -440,11 +472,24 @@ function ProviderForm({
         )}
 
         <DialogFooter>
-          <Button type='button' variant='outline' size='sm' onClick={onClose} disabled={pending}>
+          <Button
+            type='button'
+            variant='outline'
+            size='sm'
+            onClick={onClose}
+            disabled={pending}
+          >
             取消
           </Button>
-          <Button type='submit' size='sm' disabled={pending} className='gap-1.5'>
-            {pending && <Loader2 className='size-3.5 animate-spin' aria-hidden='true' />}
+          <Button
+            type='submit'
+            size='sm'
+            disabled={pending}
+            className='gap-1.5'
+          >
+            {pending && (
+              <Loader2 className='size-3.5 animate-spin' aria-hidden='true' />
+            )}
             {isEdit ? '保存' : '创建'}
           </Button>
         </DialogFooter>

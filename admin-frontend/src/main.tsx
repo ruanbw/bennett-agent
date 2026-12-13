@@ -3,7 +3,6 @@ import ReactDOM from 'react-dom/client'
 import { QueryClientProvider } from '@tanstack/react-query'
 import { RouterProvider, createRouter } from '@tanstack/react-router'
 import { toast } from 'sonner'
-
 import { DirectionProvider } from './context/direction-provider'
 import { FontProvider } from './context/font-provider'
 import { ThemeProvider } from './context/theme-provider'
@@ -37,7 +36,7 @@ const router = createRouter({
 setUnauthorizedHandler(
   createUnauthorizedHandler(queryClient, () => {
     void router.invalidate()
-  }),
+  })
 )
 
 // 写操作的失败统一走 toast。后端已经写了中文业务说明（`AdminApiError.message`），
