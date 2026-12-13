@@ -233,6 +233,8 @@ def test_validate_bootstrap_base_url_accepts_http_and_strips_trailing_slash():
         ("localhost:4000", "http://"),
         ("ftp://gateway/v1", "http://"),
         ("http://", "缺少主机名"),
+        ("http://localhost:abc/v1", "格式不合法"),
+        ("http://[::1", "格式不合法"),
         ("http://169.254.169.254/latest", "链路本地"),
     ],
 )

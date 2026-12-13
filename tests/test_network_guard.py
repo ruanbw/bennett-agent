@@ -224,3 +224,15 @@ def asyncio_run(coro):  # noqa: ANN001, ANN201
     import asyncio
 
     return asyncio.run(coro)
+
+
+async def test_malformed_ipv6_is_reported_as_an_unsafe_target_not_value_error():
+    """少写一个 `]` 时 urlsplit 抛 ValueError；管理接口只翻译守卫异常，漏出去就是 500。"""
+    with pytest.raises(UnsafeOutboundTargetError, match="格式不合法"):
+        await reject_unsafe_target("http://[::1")
+
+
+async def test_missing_hostname_is_rejected_instead_of_stored():
+    """`http://` 能通过 schema 前缀校验，但永远不可用；入库只会得到一个每次调用都失败的提供商。"""
+    with pytest.raises(UnsafeOutboundTargetError, match="缺少主机名"):
+        await reject_unsafe_target("http://")

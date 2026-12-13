@@ -808,17 +808,24 @@ def validate_bootstrap_base_url(raw: str | None) -> tuple[str | None, str]:
     if not original:
         return None, "LITELLM_API_BASE 为空"
 
-    parsed = urlsplit(original)
+    try:
+        parsed = urlsplit(original)
+        hostname = parsed.hostname
+        port = parsed.port
+    except ValueError as exc:
+        # 畸形 IPv6 或端口越界（如 `:abc`、`:99999`）会让 urlsplit / `.port` 抛 ValueError。
+        # 这个函数的契约是「返回 (地址, 原因)」，不能把异常漏给启动引导。
+        return None, f"LITELLM_API_BASE 格式不合法（{exc}）"
     if parsed.scheme.lower() not in _BOOTSTRAP_ALLOWED_SCHEMES:
         return None, f"LITELLM_API_BASE 必须以 http:// 或 https:// 开头（收到 {original!r}）"
-    if not parsed.hostname:
+    if not hostname:
         return None, f"LITELLM_API_BASE 缺少主机名（收到 {original!r}）"
-    if parsed.port is not None and not 1 <= parsed.port <= 65535:
+    if port is not None and not 1 <= port <= 65535:
         return None, f"LITELLM_API_BASE 端口不合法（收到 {original!r}）"
 
     base_url = original.rstrip("/")
     try:
-        address = ipaddress.ip_address(parsed.hostname)
+        address = ipaddress.ip_address(hostname)
     except ValueError:
         return base_url, ""
     if _is_metadata_range(address):

@@ -226,10 +226,15 @@ async def reject_unsafe_target(base_url: str) -> None:
     调用点必须覆盖全部出站路径（建/改提供商、拉模型、`_build_target` 的对话出站、MCP server），
     少一处就能被绕过。
     """
-    host = urlsplit(base_url).hostname
+    try:
+        host = urlsplit(base_url).hostname
+    except ValueError as exc:
+        # 畸形 IPv6（少写一个 `]`）会让 urlsplit 直接抛 ValueError；它不是
+        # UnsafeOutboundTargetError，管理接口只翻译后者，于是变成 500。
+        raise UnsafeOutboundTargetError(f"出站目标地址格式不合法：{base_url!r}") from exc
     if not host:
-        # 缺主机名/畸形地址：让 httpx 报它自己的错。
-        return
+        # 缺主机名的地址永远不可用，入库只会得到一个每次调用都失败的提供商。
+        raise UnsafeOutboundTargetError(f"出站目标缺少主机名：{base_url!r}")
 
     for address in await resolve_addresses(host):
         if _is_metadata_range(address):
