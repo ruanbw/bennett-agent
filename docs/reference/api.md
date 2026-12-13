@@ -51,7 +51,7 @@ SSE 对话是例外：HTTP 已经返回 200，失败在流里以 `{"type":"error
 | 桶 | 键 | 默认配额 | 端点 |
 | --- | --- | --- | --- |
 | 认证 | 来源 IP + 路径末段（login 与 register 各自分桶） | 10 / 分钟 | `POST /api/auth/login`、`POST /api/auth/register` |
-| 对话 | `user:<id>` | 30 / 分钟 | `POST /api/chat`、`POST /api/chat/title` |
+| 对话 | `user:<id>` | 30 / 分钟 | `POST /api/chat`、`POST /api/chat/title`、`POST /api/chat/suggestions` |
 | 改密 | `user:<id>` | 5 / 分钟 | `POST /api/auth/change-password` |
 | 同步 | `user:<id>` | 120 / 分钟 | `POST /api/sync/push`、`GET /api/sync/pull` |
 
@@ -119,6 +119,7 @@ X-RateLimit-Reset: 12
 | --- | --- | --- | --- | --- | --- |
 | GET | `/api/models` | Cookie | 无 | — → `ModelListResponse` | 库已接管时只列启用中的模型（读库、不走缓存），否则回落到网关的模型列表 |
 | POST | `/api/chat/title` | Cookie | 账号桶 | `TitleGenerateRequest` → `TitleGenerateResponse` | 由首条提示词生成极简会话标题 |
+| POST | `/api/chat/suggestions` | Cookie | 账号桶 | `StartSuggestionsRequest` → `StartSuggestionsResponse` | 按最近会话生成起步建议；没有历史或生成失败时返回空列表，前端用内置示例兜底 |
 | POST | `/api/chat` | Cookie | 账号桶 | `ChatRequest` → SSE 流 | `text/event-stream`；模型不在白名单 400，一个模型都没启用 503 |
 
 `POST /api/chat` 的响应头固定带 `Content-Type: text/event-stream`、`Cache-Control: no-store`、`X-Accel-Buffering: no`，并显式去掉 `Connection: keep-alive`（HTTP/2 禁止该标头，网关会重置流）。

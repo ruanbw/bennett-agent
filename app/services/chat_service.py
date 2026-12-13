@@ -63,6 +63,7 @@ from app.services.metrics import (
 )
 from app.services.model_service import ChatModelSnapshot
 from app.services.model_target import ModelTarget
+from app.services.suggestion_service import generate_start_suggestions
 from app.services.title_service import (
     DEFAULT_TITLE,
     FALLBACK_TITLE_CHARS,
@@ -104,6 +105,7 @@ __all__ = [
     "build_digest_instructions",
     "build_resume_results_for",
     "convert_chat_history",
+    "generate_start_suggestions",
     "generate_title_from_prompt",
     "stream_chat_events",
     "translate_event",

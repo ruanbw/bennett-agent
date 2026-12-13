@@ -20,9 +20,10 @@ from app.schemas.chat import (
     TitleGenerateResponse,
 )
 from app.schemas.events import ChatEvent
+from app.schemas.suggestions import StartSuggestionsRequest, StartSuggestionsResponse
 from app.services.agent_factory import normalize_reasoning_effort
 from app.services.auth import current_active_user
-from app.services.chat_service import generate_title_from_prompt, stream_chat_events
+from app.services.chat_service import generate_start_suggestions, generate_title_from_prompt, stream_chat_events
 from app.services.model_service import ChatModelSnapshot, fetch_available_models, resolve_chat_model
 
 router = APIRouter(prefix="/api", tags=["chat"])
@@ -183,6 +184,33 @@ async def generate_title(request: TitleGenerateRequest):
     snapshot = await resolve_request_model(request.model)
     title = await generate_title_from_prompt(snapshot, request.prompt)
     return TitleGenerateResponse(title=title)
+
+
+@router.post(
+    "/chat/suggestions",
+    response_model=StartSuggestionsResponse,
+    summary="根据最近会话生成起步建议",
+    dependencies=[Depends(current_active_user), Depends(enforce_chat_rate_limit)],
+)
+async def generate_suggestions(
+    request: StartSuggestionsRequest,
+    user: User = Depends(current_active_user),  # noqa: B008
+):
+    """空对话页的个性化起步建议：按最近几段会话让模型生成，失败返回空列表。
+
+    空列表不是错误：前端会用内置示例兜底。这里不回 5xx 也不抛错——建议只是装饰，
+    它的失败不该变成一屏报错，更不该挡住用户开始对话。
+    """
+    snapshot = await resolve_request_model(request.model)
+    suggestions = await generate_start_suggestions(
+        snapshot,
+        request.recent,
+        web_search=request.web_search,
+        sandbox=request.sandbox,
+        exclude=request.exclude,
+        user_id=str(user.id),
+    )
+    return StartSuggestionsResponse(suggestions=suggestions)
 
 
 @router.post(

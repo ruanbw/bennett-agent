@@ -3,6 +3,8 @@ import { describe, expect, it } from 'vitest';
 import {
   START_SUGGESTIONS,
   availableStartSuggestions,
+  hasMoreGeneratedSuggestions,
+  padStartSuggestions,
   pickStartSuggestions,
 } from './start-suggestions';
 
@@ -74,6 +76,60 @@ describe('pickStartSuggestions', () => {
 
     expect(pickStartSuggestions(false, 0, 100)).toHaveLength(all.length);
     expect(pickStartSuggestions(false, 0, 0)).toEqual([]);
+  });
+});
+
+describe('padStartSuggestions', () => {
+  const dynamic = (text: string) => ({ id: `generated-${text}`, text, icon: 'concept' as const });
+  const pool = availableStartSuggestions(false);
+
+  it('个性化结果不足一屏时用内置示例补齐，并按文案去重', () => {
+    // 拿一条与内置池同文案的建议：补位项不能再摆一遍同一句话
+    const duplicated = pool[0];
+    const screen = padStartSuggestions([duplicated, dynamic('对比两种缓存方案')], pool);
+
+    expect(screen).toHaveLength(4);
+    expect(screen.slice(0, 2).map((s) => s.text)).toEqual([
+      duplicated.text,
+      '对比两种缓存方案',
+    ]);
+    expect(new Set(screen.map((s) => s.text)).size).toBe(screen.length);
+  });
+
+  it('已经够一屏就原样截断，不混入内置示例', () => {
+    const primary = Array.from({ length: 6 }, (_, index) => dynamic(`建议 ${index}`));
+
+    expect(padStartSuggestions(primary, pool).map((s) => s.text)).toEqual([
+      '建议 0',
+      '建议 1',
+      '建议 2',
+      '建议 3',
+    ]);
+  });
+
+  it('空结果 + count 为 0 的边界', () => {
+    expect(padStartSuggestions([], pool, 0)).toEqual([]);
+    expect(padStartSuggestions([], [])).toEqual([]);
+  });
+});
+
+describe('hasMoreGeneratedSuggestions', () => {
+  const items = Array.from({ length: 6 }, (_, index) => ({
+    id: `generated-${index}`,
+    text: `建议 ${index}`,
+    icon: 'concept' as const,
+  }));
+
+  it('还有未展示的下一页时为 true', () => {
+    expect(hasMoreGeneratedSuggestions(items, 0)).toBe(true);
+  });
+
+  it('展示完最后不足一屏的条目后为 false', () => {
+    expect(hasMoreGeneratedSuggestions(items, 4)).toBe(false);
+  });
+
+  it('不足一屏时没有下一页', () => {
+    expect(hasMoreGeneratedSuggestions(items.slice(0, 3), 0)).toBe(false);
   });
 });
 

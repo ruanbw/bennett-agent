@@ -1,5 +1,9 @@
 /**
- * 空对话页的起步建议：文案、图标与能力裁剪的唯一来源。
+ * 空对话页的起步建议：内置文案、图标与能力裁剪的唯一来源。
+ *
+ * 这里是**兜底池**，不是唯一来源：有最近会话时，`useStartSuggestions` 会请服务端按
+ * 这些会话生成个性化建议（见 `start-suggestion-client.ts`），生成失败或新用户才退回
+ * 本文件的示例。
  *
  * 为什么不把文案写死在组件里：建议必须跟**服务端实际装配的工具**一致。
  * `requiresWebSearch` 的条目只在 `/api/capabilities` 报告联网搜索可用时才展示——
@@ -11,16 +15,28 @@
  * - 短到能在 2×2 栅格里读全，长到能看出这条示例到底在演示什么能力。
  */
 
-/** 图标名而非图标组件：这个模块是纯逻辑，能被 vitest 直接覆盖，不拖 React 进来。 */
-export type StartSuggestionIcon =
-  | 'search'
-  | 'compare'
-  | 'checklist'
-  | 'rewrite'
-  | 'concept'
-  | 'calendar'
-  | 'test'
-  | 'computer';
+/**
+ * 图标名而非图标组件：这个模块是纯逻辑，能被 vitest 直接覆盖，不拖 React 进来。
+ *
+ * 数组是唯一的取值来源：服务端生成建议时也只能回这几个名字，前后端靠它对齐。
+ */
+export const START_SUGGESTION_ICON_KEYS = [
+  'search',
+  'compare',
+  'checklist',
+  'rewrite',
+  'concept',
+  'calendar',
+  'test',
+  'computer',
+] as const;
+
+export type StartSuggestionIcon = (typeof START_SUGGESTION_ICON_KEYS)[number];
+
+/** 服务端返回的图标名是不可信输入：不认识就退回 `concept`，不要整条丢弃。 */
+export function isStartSuggestionIcon(value: unknown): value is StartSuggestionIcon {
+  return typeof value === 'string' && (START_SUGGESTION_ICON_KEYS as readonly string[]).includes(value);
+}
 
 export interface StartSuggestion {
   /** 稳定 id：React key 与「换一批」的排序都靠它，不走文案。 */
@@ -97,4 +113,32 @@ export function pickStartSuggestions(
   const start = ((offset % available.length) + available.length) % available.length;
   const size = Math.min(count, available.length);
   return Array.from({ length: size }, (_, index) => available[(start + index) % available.length]);
+}
+
+/**
+ * 拼一屏建议：个性化结果优先，不足一屏时用内置示例补齐。
+ *
+ * 模型有时只回 1–2 条（或大部分被能力裁掉），留一个残缺栅格既难看也浪费空位。
+ * 补位按文案去重，不会出现两个看起来一样的按钮。
+ */
+export function padStartSuggestions(
+  primary: readonly StartSuggestion[],
+  pool: readonly StartSuggestion[],
+  count = 4,
+): StartSuggestion[] {
+  if (count <= 0) return [];
+  if (primary.length >= count) return primary.slice(0, count);
+
+  const shown = new Set(primary.map((suggestion) => suggestion.text));
+  const filler = pool.filter((suggestion) => !shown.has(suggestion.text));
+  return [...primary, ...filler].slice(0, count);
+}
+
+/** 生成结果里是否还有没展示的下一页（「换一批」据此决定本地翻页还是重新生成）。 */
+export function hasMoreGeneratedSuggestions(
+  visible: readonly StartSuggestion[],
+  offset: number,
+  count = 4,
+): boolean {
+  return visible.length > offset + count;
 }

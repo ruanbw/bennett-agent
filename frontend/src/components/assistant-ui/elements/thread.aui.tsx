@@ -58,6 +58,7 @@ import {
 } from "react";
 import { ComposerStats } from "@/components/ComposerStats";
 import { useCopyToClipboard } from "@/hooks/use-copy-to-clipboard";
+import { useStartSuggestions } from "@/hooks/use-start-suggestions";
 import { messageTextForCopy } from "@/lib/message-copy";
 import { DRAFT_WRITE_DEBOUNCE_MS } from "@/lib/constants";
 import { describeCompactionNotice } from "@/lib/run-error";
@@ -81,11 +82,7 @@ import { useMessageQueuePref } from "@/context/message-queue-pref-context";
 import { formatMessageTime, formatMessageTimeFull } from "@/lib/message-time";
 import { readUsageTiming } from "@/lib/usage-timing";
 import { formatRunDurationText, type TurnEndReason } from "@/lib/step-process";
-import {
-  availableStartSuggestions,
-  pickStartSuggestions,
-  type StartSuggestionIcon,
-} from "@/lib/start-suggestions";
+import { type StartSuggestionIcon } from "@/lib/start-suggestions";
 import type {
   CompactionState,
   FallbackState,
@@ -231,6 +228,9 @@ export const Thread: FC<ThreadProps> = ({
   const isEmpty = useAuiState(isNewChatView) && messagesLoaded;
   // 输入框已有内容时收起建议：否则点示例会 setText 覆盖用户刚打的草稿
   const composerEmpty = useAuiState((s) => s.composer.isEmpty);
+  // 生成个性化建议时要排除「当前这段空会话」：它没有任何信息量，还会把「新建对话」
+  // 本身当成最近话题。会话 id 只作为排除依据，不参与任何请求体之外的身份判断。
+  const sessionId = useChatSessionId();
 
   const isRunning = useAuiState(isThreadRunning);
   // 已完成轮次（助手回复条数）：只用来让「第 N 轮回复完成」的播报能区分相邻两轮
@@ -270,16 +270,18 @@ export const Thread: FC<ThreadProps> = ({
   );
 
   /**
-   * 建议批次。offset 只在「换一批」时前进；能力清单稍后返回（搜索变为可用）时池子
-   * 变长，`pickStartSuggestions` 自己按当前长度取模，不需要重置。
+   * 空会话的起步建议：优先按最近会话生成（见 `useStartSuggestions`），拿不到就用内置示例。
+   *
+   * 传入 `active` 而不是在 hook 里各读一遍状态：只有「空会话 + 输入框为空」时建议才可见，
+   * 其余时刻不该为一次看不见的生成付费。
    */
-  const [suggestionOffset, setSuggestionOffset] = useState(0);
-  const suggestions = pickStartSuggestions(webSearchAvailable, suggestionOffset, 4, sandboxAvailable);
-  const hasMoreSuggestions =
-    availableStartSuggestions(webSearchAvailable, sandboxAvailable).length > suggestions.length;
-  const cycleSuggestions = useCallback(() => {
-    setSuggestionOffset((offset) => offset + suggestions.length);
-  }, [suggestions.length]);
+  const { suggestions, hasMore: hasMoreSuggestions, refresh: cycleSuggestions } = useStartSuggestions({
+    active: isEmpty && composerEmpty,
+    sessionId,
+    model: currentModel,
+    webSearchAvailable,
+    sandboxAvailable,
+  });
 
   /** 去掉 autoFocus 后，桌面端「点按钮接着打字」靠这里把焦点交回输入框。 */
   const focusComposer = useCallback(() => {
