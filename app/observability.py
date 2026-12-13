@@ -12,6 +12,8 @@ import uuid
 from contextvars import ContextVar
 from typing import Any
 
+from starlette.requests import ClientDisconnect
+
 from app.services.metrics import (
     HTTP_REQUEST_DURATION,
     HTTP_REQUESTS_TOTAL,
@@ -174,6 +176,13 @@ class HttpMetricsMiddleware:
         started = time.perf_counter()
         try:
             await self.app(scope, receive, send_wrapper)
+        except Exception as exc:
+            # 未捕获异常由最外层 `ServerErrorMiddleware` 直接回 500，不经过 send_wrapper，
+            # 于是 status 仍是 0、被记成 `none`（「响应前就断开」），错误率恒为 0。
+            # 客户端主动断开不算服务端错误，保持 `none`；其余异常都记 5xx。
+            if status_holder["status"] == 0 and not isinstance(exc, ClientDisconnect):
+                status_holder["status"] = 500
+            raise
         finally:
             # 记在 finally：异常/客户端断开时也要留痕迹，否则「500 变多了」在指标里完全看不见。
             elapsed = time.perf_counter() - started

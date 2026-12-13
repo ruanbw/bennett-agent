@@ -554,3 +554,30 @@ def test_client_supplied_request_id_still_reaches_the_error_handler():
     response = client.get("/boom", headers={REQUEST_ID_HEADER: "abc123def456"})
 
     assert response.json()["error_id"] == "abc123def456"
+
+
+def test_unhandled_exception_is_counted_as_5xx_not_none():
+    """未捕获异常由最外层 ServerErrorMiddleware 回 500，不经过 metrics 的 send_wrapper。
+
+    旧行为把它记成 `none`（「响应前就断开」），5xx 错误率恒为 0，值班的人会去查网络。
+    """
+    from app.observability import HttpMetricsMiddleware
+    from app.services.metrics import HTTP_REQUESTS_TOTAL, metrics
+
+    app = FastAPI()
+    app.add_middleware(HttpMetricsMiddleware)
+
+    @app.get("/boom")
+    async def boom() -> None:
+        raise RuntimeError("boom")
+
+    metrics.reset()
+    try:
+        client = TestClient(app, raise_server_exceptions=False)
+        response = client.get("/boom")
+
+        assert response.status_code == 500
+        assert metrics.counter_value(HTTP_REQUESTS_TOTAL, method="GET", route="/boom", status="5xx") == 1.0
+        assert metrics.counter_value(HTTP_REQUESTS_TOTAL, method="GET", route="/boom", status="none") == 0.0
+    finally:
+        metrics.reset()
