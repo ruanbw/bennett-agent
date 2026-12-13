@@ -17,7 +17,7 @@ MAX_MODEL_ID_CHARS = 300
 MAX_REASONING_EFFORT_CHARS = 32
 MAX_TITLE_PROMPT_CHARS = 8_000
 
-#: 客户端生成的 `sess_<...>` 标识（见 `frontend/src/lib/constants.ts` 的 `newId`）。
+#: 客户端生成的 `sess_<...>` 标识（见 `client-frontend/src/lib/constants.ts` 的 `newId`）。
 #: 字符集必须与 `app/schemas/sync.py:ID_PATTERN` 一致，否则同步接受的 id 聊天会 422。
 MAX_SESSION_ID_CHARS = 64
 SESSION_ID_PATTERN = rf"^sess_[A-Za-z0-9_-]{{1,{MAX_SESSION_ID_CHARS - 5}}}$"

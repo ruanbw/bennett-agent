@@ -741,7 +741,7 @@ def test_compaction_event_fields_are_mirrored_in_frontend_types():
     就是这么丢的——后端发了，前端类型里没有，`chat-store` 逐字段搬运时静默丢弃，于是抽取式
     兜底时界面仍说「已折叠成摘要」。这里把那条声明变成一个会失败的用例。
     """
-    types_path = Path(__file__).resolve().parents[1] / "frontend" / "src" / "types.ts"
+    types_path = Path(__file__).resolve().parents[1] / "client-frontend" / "src" / "types.ts"
     source = types_path.read_text(encoding="utf-8")
     start = source.index("interface CompactionEvent")
     block = source[start : source.index("}", start)]

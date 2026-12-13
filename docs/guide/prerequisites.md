@@ -47,7 +47,7 @@ Python 的 3.10 是硬下限而不是随手写的：`uv sync` 按 `.python-versi
 | 端口 | 归属 | 出处 | 备注 |
 | --- | --- | --- | --- |
 | 8000 | 后端 HTTP | `main.py` 的 `--port` 默认值；`docker-compose.yml` 的 `app.ports` | 默认只听 `127.0.0.1` |
-| 5173 | 用户端 dev server | `frontend/vite.config.js` 的 `server.port` | Vite 把 `/api` 代理到 8000 |
+| 5173 | 用户端 dev server | `client-frontend/vite.config.js` 的 `server.port` | Vite 把 `/api` 代理到 8000 |
 | 5174 | 管理后台 dev server | `admin-frontend/vite.config.js` 的 `server.port` | 与 5173 并存是常态 |
 | 5432 | PostgreSQL | `docker-compose.yml` 的 `postgres.ports` | 只发布到回环 |
 | 6379 | Redis | `docker-compose.yml` 的 `redis.ports` | 只发布到回环，默认无密码 |

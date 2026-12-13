@@ -40,7 +40,7 @@ def test_disabled_aliases_collapse_to_none(raw):
 def test_disabled_alias_matches_the_frontend(raw):
     """前端 OFF_ALIASES 含 `disabled`，后端漏掉它就会出现「界面显示已关闭、其实还开着」。
 
-    两边词表的对应关系见 `frontend/src/lib/reasoning-effort.ts:OFF_ALIASES`。
+    两边词表的对应关系见 `client-frontend/src/lib/reasoning-effort.ts:OFF_ALIASES`。
     """
     assert normalize_reasoning_effort(raw) == "none"
 

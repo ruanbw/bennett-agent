@@ -85,9 +85,9 @@ description: 启动自检、认证、上游、沙箱、同步、限流的真实�
 
 | 症状 | 原因 | 验证 | 处理 |
 | --- | --- | --- | --- |
-| 前端页面空白，控制台报 404 | Vite dev server 没起，或 `/api` 代理打错后端端口 | `cd frontend && npm run dev`；devtools 网络面板看请求 URL | 代理目标是 `http://127.0.0.1:8000`；确认后端在跑 |
+| 前端页面空白，控制台报 404 | Vite dev server 没起，或 `/api` 代理打错后端端口 | `cd client-frontend && npm run dev`；devtools 网络面板看请求 URL | 代理目标是 `http://127.0.0.1:8000`；确认后端在跑 |
 | 前端 401 循环，登录后立刻被登出 | 同源代理没生效，前端直连了别的地址 | devtools 看请求是发到 5173 还是 8000 | 确认 `vite.config.js` 的 `server.proxy` 仍配着 `/api`；生产用反代把 `/api` 与静态资源收到同一域名 |
-| `npm run build` 报类型错误 | TypeScript 编译不过 | `cd frontend && npm run typecheck` | 修类型；`npm run build` 会先跑 `tsc --noEmit`，所以类型错误会挡住构建 |
+| `npm run build` 报类型错误 | TypeScript 编译不过 | `cd client-frontend && npm run typecheck` | 修类型；`npm run build` 会先跑 `tsc --noEmit`，所以类型错误会挡住构建 |
 | 文档站构建失败 | 死链、frontmatter 缺失或图片路径不对 | `cd docs && npm run build` | 按报错里的路径修；站内链接必须用相对 Markdown 路径（如 `../ops/testing.md`），且每页都要有 `title` 与 `description` 的 frontmatter |
 | 文档站本地 base 与线上不一致 | 本地 `VITEPRESS_BASE=/`，线上 `/bennett-agent/` | `cd docs && npm run dev` | 用 `npm run dev` / `npm run build` 脚本，别绕过 `VITEPRESS_BASE` |
 

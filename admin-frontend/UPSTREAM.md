@@ -53,7 +53,7 @@ npm run build
 
 修改（上游改动这些文件时需要人工合并）：
 
-- `package.json` — 共享依赖版本与 `frontend/` 对齐（CI 的 `check_frontend_deps.py` 会比对），
+- `package.json` — 共享依赖版本与 `client-frontend/` 对齐（CI 的 `check_frontend_deps.py` 会比对），
   测试脚本改为 node 环境。
 - `vite.config.ts` — dev 端口 5174、`/api` 代理、vitest node 配置。
 - `index.html` — 标题、favicon、首屏主题引导。

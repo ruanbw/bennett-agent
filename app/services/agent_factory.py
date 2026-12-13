@@ -120,7 +120,7 @@ _DISABLED_EFFORT_ALIASES = frozenset({"off", "none", "false", "disabled"})
 def normalize_reasoning_effort(reasoning_effort: str | None) -> str | None:
     """归一化思考等级；`None` 表示不向上游传该参数，让网关用默认值。
 
-    唯一权威实现，前端对应收敛见 `frontend/src/lib/reasoning-effort.ts`；表外的网关自
+    唯一权威实现，前端对应收敛见 `client-frontend/src/lib/reasoning-effort.ts`；表外的网关自
     定义等级（`xhigh` / `minimal` 等）原样透传，这里只收敛大小写与空白。
     """
     if not reasoning_effort:

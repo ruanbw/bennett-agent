@@ -16,8 +16,8 @@ Bennett Agent 是一个单部署多用户的 AI Agent 执行平台：两套 Reac
 ```text
 ┌────────────────────┐   ┌────────────────────┐
 │  用户端 React 19   │   │  管理后台 React 19 │
-│  frontend/ :5173   │   │ admin-frontend/    │
-│ IndexedDB 本地优先 │   │      :5174         │
+│  client-frontend/  │   │  admin-frontend/   │
+│ :5173 IndexedDB    │   │      :5174         │
 └─────────┬──────────┘   └─────────┬──────────┘
           │  Cookie 会话              │  Cookie 会话
           │  /api/*                   │  /api/admin/*

@@ -9,7 +9,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-#: 图标名与前端 `frontend/src/lib/start-suggestions.ts:StartSuggestionIcon` 逐字一致。
+#: 图标名与前端 `client-frontend/src/lib/start-suggestions.ts:StartSuggestionIcon` 逐字一致。
 #: 模型只能在这个枚举里选：图标是渲染契约（前端按名字映射组件），不是自由文本。
 SUGGESTION_ICON_KEYS: tuple[str, ...] = (
     "search",

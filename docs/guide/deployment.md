@@ -96,11 +96,11 @@ docker compose logs -f app
 ## 前端静态托管
 
 ```bash
-cd frontend && npm run build
+cd client-frontend && npm run build
 cd admin-frontend && npm run build
 ```
 
-用户端的 `build` 是 `tsc --noEmit && vite build`，管理后台是 `tsc -b && vite build`：类型错误都会直接让构建失败，不会产出半成品。产物在 `frontend/dist` 与 `admin-frontend/dist`（Vite 默认 `outDir`，仓库没有改），交给任意静态服务器或 CDN。两个要点：
+用户端的 `build` 是 `tsc --noEmit && vite build`，管理后台是 `tsc -b && vite build`：类型错误都会直接让构建失败，不会产出半成品。产物在 `client-frontend/dist` 与 `admin-frontend/dist`（Vite 默认 `outDir`，仓库没有改），交给任意静态服务器或 CDN。两个要点：
 
 1. **SPA fallback**：未知路径回落到 `index.html`（管理后台的 TanStack Router 需要）；
 2. **缓存策略**：`dist/` 里的资源带 hash，可以长缓存；`index.html` 必须不缓存。

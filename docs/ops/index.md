@@ -48,7 +48,7 @@ Bennett Agent 是一个长驻进程：一条 HTTP 服务 + 一条常驻后台回
 | 跨设备同步迟迟不更新 | 长轮询挂起与游标版本 | `code=resync_required` / `code=invalid_cursor` |
 | 频繁 429 | 限流桶（对话按账号、认证按来源 IP、同步与改密各自一个桶） | 响应头 `Retry-After` 与 `X-RateLimit-Remaining` |
 | 指标端点 404 | `METRICS_ENABLED` | `curl -o /dev/null -w '%{http_code}' http://127.0.0.1:8000/api/metrics` |
-| 前端空白页 / 请求 404 | Vite dev server 的 `/api` 代理与后端端口 | `cd frontend && npm run dev`，代理目标 `http://127.0.0.1:8000` |
+| 前端空白页 / 请求 404 | Vite dev server 的 `/api` 代理与后端端口 | `cd client-frontend && npm run dev`，代理目标 `http://127.0.0.1:8000` |
 
 ## 边界与常见坑
 

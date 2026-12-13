@@ -78,7 +78,7 @@ app_setting      独立键值表（模型注册表初始化标记）
 
 `conversation` 和 `message` 是浏览器 Dexie 的服务端镜像：
 
-- `conversation.id` 由客户端生成（`sess_<...>`，见 `frontend/src/lib/constants.ts:newId`），服务端不发行主键；否则重试会变成多一行。
+- `conversation.id` 由客户端生成（`sess_<...>`，见 `client-frontend/src/lib/constants.ts:newId`），服务端不发行主键；否则重试会变成多一行。
 - `conversation.seq_counter` 是每个会话独立的消息顺序发号器；`message.seq` 只在插入时赋值、之后不变，是同一会话内跨设备顺序的唯一依据。
 - `version` 是拉取游标的来源。任何一行变化都取新号；`(user_id, version)` 索引让增量拉取直接命中。
 - `client_rev` 是客户端修订号，服务端据此拒绝「旧内容覆盖新内容」的重放。

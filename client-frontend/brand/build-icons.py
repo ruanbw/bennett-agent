@@ -6,7 +6,7 @@
 外加 22% 圆角。这样浅色与深色标签栏上都有对比度，不需要按主题切两套文件
 （透明墨迹在相反明度的标签栏上会直接消失）。
 
-产物（相对 frontend/）：
+产物（相对 client-frontend/）：
   public/favicon.svg                   矢量印章（现代浏览器首选，缩放不虚）
   public/favicon.ico                   16/32/48 多尺寸印章，兜底老浏览器与 Safari 书签栏
   public/apple-touch-icon.png          180，方形满铺（iOS 自己加圆角蒙版，别提前切角）
@@ -18,7 +18,7 @@
 
 用法（不进运行时依赖，只在重建资源时需要）：
   python3 -m venv /tmp/icovenv && /tmp/icovenv/bin/pip install pillow potracer
-  /tmp/icovenv/bin/python frontend/brand/build-icons.py
+  /tmp/icovenv/bin/python client-frontend/brand/build-icons.py
 
 为什么小尺寸要「加粗」：母版在 460px 画布上的笔画只有约 8.4px（占画布 1.8%），
 等比缩到 16px 后只剩 0.33px，会被抗锯齿抹成灰雾。所以 16/32/48 三个尺寸在

@@ -12,7 +12,7 @@ import { PREFERRED_LEVEL } from './reasoning-effort'
 // 后端地址
 // ---------------------------------------------------------------------
 /**
- * 后端 API 基址，来自 `frontend/.env` 的 `VITE_API_BASE_URL`。
+ * 后端 API 基址，来自 `client-frontend/.env` 的 `VITE_API_BASE_URL`。
  *
  * 前后端分离后前端不再由后端托管，接口地址与页面来源无关，必须显式配置。
  * 去掉结尾的 `/`，避免拼出 `//api/chat`——FastAPI 会把它当成另一个路径返回 404。

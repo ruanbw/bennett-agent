@@ -7,7 +7,7 @@
  * 类型来自 vite/client），`npm run typecheck` 会直接报错。
  */
 interface ImportMetaEnv {
-  /** 后端 API 基址，见 frontend/.env。 */
+  /** 后端 API 基址，见 client-frontend/.env。 */
   readonly VITE_API_BASE_URL?: string
 }
 

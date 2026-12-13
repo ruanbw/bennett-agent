@@ -175,7 +175,7 @@ Redis 故障时的行为由限流那两个字段决定（见下一节），缓�
 | `SANDBOX_WORKDIR` | str | `/home/sandbox/workspace` | 沙箱内的工作目录。 |
 | `SANDBOX_IDLE_SECONDS` | int | `600` | 空闲回收阈值（≥360，即单条命令上限 300 秒 + 一轮回收间隔 60 秒）：`max(心跳, 最近活动)` 超过它就销毁。同时是心跳键的 Redis TTL（`app/services/sandbox/lease.py:520`）。下限不是 60 的原因：`last_activity` 只在命令**结束时**刷新，阈值比命令短时，正在跑的长命令会被回收循环拆掉机器（`app/config/settings.py` 的 `_sandbox_idle_must_outlast_a_command`）。 |
 | `SANDBOX_HARD_TTL_SECONDS` | int | `14400` | 绝对上限（≥300，默认 4 小时）。到点无论有没有心跳都销毁；provider 侧的 `timeout` 与它同源，到点时机器已经被杀掉，所以**这条路径上没有产物导出**（导出只发生在空闲回收，见下）。 |
-| `SANDBOX_HEARTBEAT_SECONDS` | int | `30` | 前端心跳间隔（≥5）。**后端不读这个值**：心跳端点只刷新 TTL，前端周期是 `frontend/src/lib/sandbox.ts:20` 里的常量。 |
+| `SANDBOX_HEARTBEAT_SECONDS` | int | `30` | 前端心跳间隔（≥5）。**后端不读这个值**：心跳端点只刷新 TTL，前端周期是 `client-frontend/src/lib/sandbox.ts:20` 里的常量。 |
 | `SANDBOX_MAX_PER_USER` | int | `1` | 每个用户同时活着的机器数（≥1）。默认 1 = 跨会话共用同一台。 |
 | `SANDBOX_MAX_CONCURRENT` | int | `12` | 全局并发上限（≥1），节点池容量保护。 |
 | `SANDBOX_EGRESS` | `Literal["proxy","open"]` | `proxy` | 出站策略。**后端不读这个值**：当前没有消费它的代码，实际出站由 OpenSandbox server 侧配置（`docker/opensandbox.toml` 的 `[egress]`）决定。 |

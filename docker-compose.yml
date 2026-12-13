@@ -14,7 +14,7 @@
 #   docker compose up -d                 # 只起 postgres / redis / rustfs
 #   uv run python main.py               # 后端 + 沙箱回收（一条命令）
 #
-#   cd frontend && npm run dev           # 前端
+#   cd client-frontend && npm run dev    # 前端
 #
 # 生产的全部服务由 `app` profile 打开：
 #

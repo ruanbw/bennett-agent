@@ -19,7 +19,7 @@ description: 文档别处没直接回答的 15 个问题：会话镜像与回放
 
 能，只要之前推上去过。同步游标存在浏览器本地（`syncMeta` 的 `cursor`），清掉之后第一次 pull 不带游标，服务端按 `since=0` 全量返回会话与消息行，一页拉不完就按 `has_more` 继续翻。代价是从头拉一遍，受单次 500 行 / 8 MB 的响应上限约束。清掉之前没推上去的内容没有第二份，本地优先不等于服务端也有。
 
-依据：`app/services/sync_service.py:parse_cursor`（无游标即 0）与 `pull()`、`frontend/src/lib/sync/engine.ts:180`、`app/config/settings.py` 的 `sync_pull_max_rows` / `sync_pull_max_bytes`。
+依据：`app/services/sync_service.py:parse_cursor`（无游标即 0）与 `pull()`、`client-frontend/src/lib/sync/engine.ts:180`、`app/config/settings.py` 的 `sync_pull_max_rows` / `sync_pull_max_bytes`。
 
 ### 有没有会话与消息数量上限？
 
@@ -71,7 +71,7 @@ description: 文档别处没直接回答的 15 个问题：会话镜像与回放
 
 按用户，跨会话共用一台：活动状态下 `user_id` 上有部分唯一索引，`session_id` 只做归因、不参与寻址。多开标签页拿到的是同一台机器——心跳键是租约级的 `sbx:hb:<lease_id>`，任一可见标签页都在给它续命，被切到后台的标签页不发心跳。所以在一个标签页里点重置（`sandbox_reset`）会连同另一个标签页装好的依赖与文件一起清掉。
 
-依据：`sql/init.sql` 的 `ux_sandbox_lease_one_per_user`、`app/services/sandbox/lease.py:heartbeat_key`、`frontend/src/hooks/use-sandbox-heartbeat.ts`。完整生命周期见[沙箱执行](../features/sandbox.md)。
+依据：`sql/init.sql` 的 `ux_sandbox_lease_one_per_user`、`app/services/sandbox/lease.py:heartbeat_key`、`client-frontend/src/hooks/use-sandbox-heartbeat.ts`。完整生命周期见[沙箱执行](../features/sandbox.md)。
 
 ### 沙箱里的文件怎么拿到本地？
 
@@ -83,7 +83,7 @@ description: 文档别处没直接回答的 15 个问题：会话镜像与回放
 
 客户端中止请求时会 cancel 响应体，服务端把这个断开当成 `CancelledError` 原样上抛，本轮就此结束，不会再有 `done` 事件——前端把这种收尾标成「回复可能不完整」。已经发出去的沙箱命令不会因为连接断开而中止，它要到自己的 `timeout_s` 才结束；机器也不会立刻回收，心跳虽然停了，但要等空闲窗口（默认 600 秒，从最后一次活动或心跳算起）才拆。
 
-依据：`app/services/chat_service.py:630`、`frontend/src/lib/chat-transport.ts:parseEventStream`、`app/services/sandbox/lease_service.py:touch`、`app/config/settings.py:sandbox_idle_seconds`。
+依据：`app/services/chat_service.py:630`、`client-frontend/src/lib/chat-transport.ts:parseEventStream`、`app/services/sandbox/lease_service.py:touch`、`app/config/settings.py:sandbox_idle_seconds`。
 
 ## 部署与运行
 
@@ -97,13 +97,13 @@ description: 文档别处没直接回答的 15 个问题：会话镜像与回放
 
 会。优雅关闭只等 5 秒（`timeout_graceful_shutdown=5`），远小于单轮 600 秒的预算，在飞的 SSE 会被中止，前端按不完整收尾。历史不受影响——浏览器 IndexedDB 与服务端镜像都还在，重连后下一轮用客户端回放的历史继续。停机顺序也是刻意的：`serve()` 返回后 lifespan 先置回收循环的 stop，并等当前这一轮跑完（最多 15s），所以正在销毁的沙箱租约不会被半路掐断、停在 `destroying` 没人管。
 
-依据：`main.py:_run_all`、`frontend/src/lib/chat-transport.ts`。一轮对话的时间预算见[一轮对话的链路](../design/request-lifecycle.md)。
+依据：`main.py:_run_all`、`client-frontend/src/lib/chat-transport.ts`。一轮对话的时间预算见[一轮对话的链路](../design/request-lifecycle.md)。
 
 ### 为什么用 SSE，不用 WebSocket 或 EventSource？
 
 一轮对话就是一个带请求体的 POST，服务端不持有连接状态；需要「服务端等用户」的两处（审批、澄清）都做成「本轮结束 + 客户端续跑」，单向流已经够用。浏览器原生 `EventSource` 只发 GET、不能带请求体、也不能在流中读非 200 的响应体，所以前端自己用 fetch + ReadableStream 解析，顺带拿到 AbortController 与 60 秒空闲看门狗。
 
-依据：`app/api/chat.py:chat_stream`、`app/services/approval_flow.py` 模块说明、`frontend/src/lib/chat-transport.ts`。
+依据：`app/api/chat.py:chat_stream`、`app/services/approval_flow.py` 模块说明、`client-frontend/src/lib/chat-transport.ts`。
 
 ## 仍然没答案时
 

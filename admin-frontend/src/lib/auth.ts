@@ -1,7 +1,7 @@
 /**
  * 管理后台的认证接口客户端。
  *
- * 与用户端 `frontend/src/lib/auth.ts` 的分工不同：这里没有注册、改密、本地库认领——
+ * 与用户端 `client-frontend/src/lib/auth.ts` 的分工不同：这里没有注册、改密、本地库认领——
  * 管理后台只做「登录 → 确认角色 → 用完登出」一件小事。不持有 React 状态，状态在
  * `App.tsx`；放 lib 层是为了能在 node 环境的 vitest 里直接测。
  *
@@ -95,7 +95,7 @@ export function describeConnectionError(err: unknown): string {
 /**
  * 认证业务错误码 → 用户能懂的文案。
  *
- * 管理后台只会碰到登录相关的一小撮码；全量映射在用户端 `frontend/src/lib/auth.ts`。
+ * 管理后台只会碰到登录相关的一小撮码；全量映射在用户端 `client-frontend/src/lib/auth.ts`。
  * 中文 detail（后端的 reason 字段）原样透出，其余兜底保留原文便于诊断。
  */
 export function describeAuthError(detail: string, status?: number): string {

@@ -20,7 +20,7 @@ description: IndexedDB 本地优先 + 服务端权威日志的同步协议：行
 
 客户端的 `created_at` / `updated_at` 只用于展示排序，**不能作为同步判据**——两台设备的时钟本来就不一致。
 
-拉回来的行是否落库，由 `frontend/src/lib/sync/mapping.ts:shouldApplyRemote` 决定，判据是**服务端 `version`**，不是 `client_rev`：
+拉回来的行是否落库，由 `client-frontend/src/lib/sync/mapping.ts:shouldApplyRemote` 决定，判据是**服务端 `version`**，不是 `client_rev`：
 
 1. 本地有未推送的改动（`pending` / `error`）→ 保留本地，等 push 裁决；
 2. 服务端墓碑 → **无条件落库**（删除是服务端权威的单向信号，不能被本地版本号挡住）；
@@ -198,7 +198,7 @@ description: IndexedDB 本地优先 + 服务端权威日志的同步协议：行
 - `app/schemas/sync.py` — 请求响应形状与拒绝原因枚举
 - `app/services/sync_notifier.py` — 长轮询唤醒端口与进程内实现
 - `app/db/models/sync.py` — conversation / message / sync_counter 表
-- `frontend/src/lib/sync/engine.ts` — 同步引擎主循环
-- `frontend/src/lib/sync/mapping.ts` — 批次组装与远端覆盖判定
-- `frontend/src/lib/sync/cursor-reset.ts` — 游标连续失效的计数与停止条件
-- `frontend/src/lib/sync/long-poll.ts` — 长轮询超时的静默重试判定
+- `client-frontend/src/lib/sync/engine.ts` — 同步引擎主循环
+- `client-frontend/src/lib/sync/mapping.ts` — 批次组装与远端覆盖判定
+- `client-frontend/src/lib/sync/cursor-reset.ts` — 游标连续失效的计数与停止条件
+- `client-frontend/src/lib/sync/long-poll.ts` — 长轮询超时的静默重试判定

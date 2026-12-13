@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """前端双包共享依赖版本一致性守卫。
 
-本仓库的 frontend/ 与 admin-frontend/ 是两个独立的 Vite 前端包：没有 npm/yarn
+本仓库的 client-frontend/ 与 admin-frontend/ 是两个独立的 Vite 前端包：没有 npm/yarn
 workspace,tsconfig 是逐字拷贝的两份,连共享依赖的版本一致也只靠人肉对齐——
 过去没有任何机制,任何一边升级依赖都会静默漂移,直到两边构建出的组件行为
 不一致才被发现。
@@ -15,7 +15,7 @@ workspace,tsconfig 是逐字拷贝的两份,连共享依赖的版本一致也只
 守卫照样报「一致」,而两个包其实跑在两个版本上——这正是 2026-12 发现的实际漂移
 （react 19.3.0/19.3.1、vite 8.3.3/8.3.5、vitest 5.0.3/5.0.5、lucide-react 1.52.0/1.61.0）。
 
-CI 的 frontend 与 admin-frontend job 在 `npm ci` 之后各跑一次(同一脚本重复跑开销可忽略),
+CI 的 client-frontend 与 admin-frontend job 在 `npm ci` 之后各跑一次(同一脚本重复跑开销可忽略),
 在「构建还能过」的假象出现前拦住漂移。
 """
 
@@ -27,10 +27,10 @@ from pathlib import Path
 from typing import NoReturn
 
 # 脚本在 <仓库根>/scripts/ 下,parents[1] 即仓库根;这样无论从哪个
-# working-directory 调用(比如 CI 里 job 默认 working-directory 是 frontend/),
+# working-directory 调用(比如 CI 里 job 默认 working-directory 是 client-frontend/),
 # 定位都不依赖调用方当前目录。
 REPO_ROOT = Path(__file__).resolve().parents[1]
-PACKAGES = ("frontend", "admin-frontend")
+PACKAGES = ("client-frontend", "admin-frontend")
 
 #: lock 里顶层依赖的键前缀。嵌套副本的键形如 `a/node_modules/b`,必须排除:
 #: 那是某个包的私有副本,不是「两个前端装了什么」。
@@ -100,17 +100,17 @@ def load_locked(package_dir: str) -> dict[str, str]:
 
 
 def main() -> int:
-    frontend, admin = (load_deps(p) for p in PACKAGES)
-    shared = sorted(set(frontend) & set(admin))
+    client, admin = (load_deps(p) for p in PACKAGES)
+    shared = sorted(set(client) & set(admin))
 
-    range_mismatches = [(name, frontend[name], admin[name]) for name in shared if frontend[name] != admin[name]]
+    range_mismatches = [(name, client[name], admin[name]) for name in shared if client[name] != admin[name]]
 
-    locked_frontend = load_locked(PACKAGES[0])
+    locked_client = load_locked(PACKAGES[0])
     locked_admin = load_locked(PACKAGES[1])
     locked_mismatches = [
-        (name, locked_frontend[name], locked_admin[name])
+        (name, locked_client[name], locked_admin[name])
         for name in shared
-        if name in locked_frontend and name in locked_admin and locked_frontend[name] != locked_admin[name]
+        if name in locked_client and name in locked_admin and locked_client[name] != locked_admin[name]
     ]
 
     missing_lock = [package for package in PACKAGES if not (REPO_ROOT / package / "package-lock.json").exists()]
@@ -126,12 +126,12 @@ def main() -> int:
     if range_mismatches:
         print(f"发现 {len(range_mismatches)} 个共享依赖的声明范围不一致:\n")
         for name, a, b in range_mismatches:
-            print(f"  {name}: frontend={a}  admin-frontend={b}")
+            print(f"  {name}: client-frontend={a}  admin-frontend={b}")
 
     if locked_mismatches:
         print(f"发现 {len(locked_mismatches)} 个共享依赖的实际锁定版本不一致:\n")
         for name, a, b in locked_mismatches:
-            print(f"  {name}: frontend={a}  admin-frontend={b}")
+            print(f"  {name}: client-frontend={a}  admin-frontend={b}")
 
     print("\n请手动对齐两边版本(本仓库无 workspace,一致性靠提交前检查)。")
     print("只改 package-lock.json 不够:声明范围也要一致,否则下次安装又会漂开。")

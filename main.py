@@ -172,7 +172,7 @@ def _run_dev_reload(host: str, port: int) -> int:
 
 def frontend_hint() -> str:
     """启动横幅里的前端提示：本进程只提供 `/api/*`，不说清会让人以为打开 8000 就有界面。"""
-    return "前端请另开：cd frontend && npm run dev（http://127.0.0.1:5173）"
+    return "前端请另开：cd client-frontend && npm run dev（http://127.0.0.1:5173）"
 
 
 def docs_hint() -> str:

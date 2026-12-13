@@ -43,7 +43,7 @@ description: 性能实测、可删代码上限、边界缺口与优先改动的�
 | `app/tools/{approval,guard,catalog,registry,sandbox_scope,cache_scope}.py` 旧路径垫片 | 生产只剩 `agent_factory.py` 两行 import，其余 12 处是测试 | ~74 行 | 需同步改测试 import |
 | `app/tools/__init__.py` 的 `_TOOL_EXPORTS` / `__getattr__` 动态导出 | 消费方只有测试 | ~60 行 | 同上 |
 | 两套前端 8 个字节级相同文件（theme/context、ThemeSwitcher、dialog、input、ErrorBoundary、utils 等） | 实测 121/121、58/58、54/54、114/114 行完全一致 | ~604 行 | 需要 workspace 包，属结构性重构 |
-| `frontend/src/lib/permissions.ts` 再抄一份 7 条权限目录 | 服务端 `PERMISSION_SPECS` 才是唯一事实来源 | ~60 行 | 需要前端改为从 `/api/capabilities` 读 |
+| `client-frontend/src/lib/permissions.ts` 再抄一份 7 条权限目录 | 服务端 `PERMISSION_SPECS` 才是唯一事实来源 | ~60 行 | 需要前端改为从 `/api/capabilities` 读 |
 | `title_text.py` + `title_service.py` 互相引用 | 两个模块只服务彼此 | ~30 行 | 低 |
 
 安全删除的上限约 800–900 行，占全仓 1.5% 左右。**不要为了「删一半」去删测试、删防御分支或删错误路径**：这个仓库的测试与错误文案本身就是资产。

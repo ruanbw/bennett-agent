@@ -29,7 +29,7 @@ npm run build       # tsc -b && vite build
 npm run typecheck   # tsc -b
 npm run lint        # eslint
 npm test            # vitest（node 环境，纯逻辑测试）
-npm run check:deps  # 与 frontend/ 的共享依赖版本一致性守卫
+npm run check:deps  # 与 client-frontend/ 的共享依赖版本一致性守卫
 ```
 
 ## 目录

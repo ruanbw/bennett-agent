@@ -69,7 +69,7 @@ uv run python main.py --reload
 ```text
 ============================================================
  Bennett Agent 开发热重启: http://127.0.0.1:8000（文档 /docs）
- 前端请另开：cd frontend && npm run dev（http://127.0.0.1:5173）
+ 前端请另开：cd client-frontend && npm run dev（http://127.0.0.1:5173）
 ============================================================
 ```
 
@@ -148,14 +148,14 @@ uv run python scripts/seed_admin.py --email admin@example.com
 ## 步骤 7：起用户端前端
 
 ```bash
-cd frontend
+cd client-frontend
 npm install
 npm run dev
 ```
 
 预期：`http://localhost:5173/`。首次 `npm install` 会装依赖，之后用 `npm ci` 可复现锁定版本。
 
-开发期 Vite 把 `/api` 代理到 `http://127.0.0.1:8000`（`frontend/vite.config.js`），所以页面与接口**同源**，HttpOnly 会话 cookie 天然可用，不需要额外配 CORS。
+开发期 Vite 把 `/api` 代理到 `http://127.0.0.1:8000`（`client-frontend/vite.config.js`），所以页面与接口**同源**，HttpOnly 会话 cookie 天然可用，不需要额外配 CORS。
 
 ## 步骤 8：起管理后台（可选）
 
@@ -261,4 +261,4 @@ uv run python main.py --reload --host 0.0.0.0
 - `scripts/seed_admin.py`
 - `scripts/smoke_sandbox.py`
 - `docker-compose.yml`
-- `frontend/vite.config.js`
+- `client-frontend/vite.config.js`

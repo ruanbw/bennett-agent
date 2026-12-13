@@ -43,7 +43,7 @@ description: 按配置组说明每个变量的作用、默认值与启动期守�
 
 注意这条只决定**取值**：环境里仍可能留着同名的明文（`env_file:` 照样会把 `.env` 灌进容器）。要连明文也不再进进程环境，生产用 `docker-compose.secrets.yml` 叠加部署——它把这些键置空，值只从 `/run/secrets` 来，见 `docs/guide/deployment.md` 与 `secrets/README.md`。
 
-只存在的文件参与加载，缺失的文件跳过。仓库根的 `.gitignore` 用 `.env*` 忽略全部环境文件，只放行 `.env.example` 与 `frontend/.env` 两个不含密钥的模板——所以 `.env.local`、`.env.staging` 都可以安全地放本地覆盖。
+只存在的文件参与加载，缺失的文件跳过。仓库根的 `.gitignore` 用 `.env*` 忽略全部环境文件，只放行 `.env.example` 与 `client-frontend/.env` 两个不含密钥的模板——所以 `.env.local`、`.env.staging` 都可以安全地放本地覆盖。
 
 实际用途：`APP_ENV=staging` 时放一个 `.env.staging`，里面只写与生产不同的项（网关地址、模型名），其余仍从 `.env` 继承。
 

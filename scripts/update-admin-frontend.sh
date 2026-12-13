@@ -35,5 +35,5 @@ cat <<'EOF'
   npm run build
 
 如果 package.json 的共享依赖被上游改动，按 check_frontend_deps.py 的提示对齐到
-frontend/ 的版本；冲突处理原则见 admin-frontend/UPSTREAM.md。
+client-frontend/ 的版本；冲突处理原则见 admin-frontend/UPSTREAM.md。
 EOF

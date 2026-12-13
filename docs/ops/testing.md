@@ -77,10 +77,10 @@ uv run pytest quality/tests -q         # 评测框架自测（独立目录，见
 两个前端的脚本完全一致：
 
 ```bash
-cd frontend && npm run lint       # oxlint
-cd frontend && npm run typecheck  # tsc --noEmit
-cd frontend && npm test           # vitest run
-cd frontend && npm run build      # tsc --noEmit && vite build
+cd client-frontend && npm run lint       # oxlint
+cd client-frontend && npm run typecheck  # tsc --noEmit
+cd client-frontend && npm test           # vitest run
+cd client-frontend && npm run build      # tsc --noEmit && vite build
 ```
 
 vitest 跑的是 **node 环境的纯逻辑测试**：`environment: 'node'`，`include: ['src/**/*.test.{js,ts}']`。仓库不装 jsdom，也没有 E2E 配置，所以 `.tsx` 测试不会被收集。依赖 IndexedDB 的模块在用例里 mock db（`chat-persistence.test.ts`）；不依赖运行时上下文的组件用 `react-dom/server` 出静态 HTML。
@@ -95,7 +95,7 @@ vitest 跑的是 **node 环境的纯逻辑测试**：`environment: 'node'`，`in
 | --- | --- | --- |
 | `backend` | `ruff check` → `ruff format --check` → `uvx pyright` → `pytest`（含覆盖率地板） | 不需要任何 service（零基础设施） |
 | `quality` | `pytest quality/tests -q` | 不要任何服务 |
-| `frontend` | lint → typecheck → test → build | 只要 Node |
+| `client-frontend` | lint → typecheck → test → build | 只要 Node |
 | `admin-frontend` | lint → typecheck → test → build | 只要 Node |
 
 四个 job 都不启动数据库/Redis/对象存储：`tests/conftest.py` 用进程内 fakeredis，其余协作者全部传替身。CI 不提供 service，反过来逼着用例不能偷偷连真实依赖——一旦某条用例需要真实库，它会在 CI 里直接失败，而不是被一份「恰好能连上」的环境掩盖。
@@ -118,7 +118,7 @@ vitest 跑的是 **node 环境的纯逻辑测试**：`environment: 'node'`，`in
 | --- | --- | --- |
 | 后端服务层 / 路由 | `tests/` | `test_<单元>.py` |
 | 评测框架（判分器、执行器、调优、安全、报告） | `quality/tests/` | `test_quality_<部件>.py` |
-| 前端纯逻辑 | `frontend/src/**/` 与 `admin-frontend/src/**/` | `<模块名>.test.ts`（与源文件同目录同名） |
+| 前端纯逻辑 | `client-frontend/src/**/` 与 `admin-frontend/src/**/` | `<模块名>.test.ts`（与源文件同目录同名） |
 | 前端组件 | 同上，但只能测纯渲染逻辑 | `<组件名>.test.ts` |
 
 后端用例用 `async def` 直接写断言；前端用例只测纯逻辑，依赖浏览器环境的部分不写。
@@ -145,5 +145,5 @@ ruff 配置在 `pyproject.toml`：`target-version = "py310"`、`line-length = 12
 - `pyproject.toml`：pytest 与 ruff 的全部配置
 - `.github/workflows/ci.yml`：四个 CI job
 - `quality/tests/README.md`：为什么评测自测不放在根 `tests/`
-- `frontend/vite.config.js` 与 `admin-frontend/vite.config.js`：vitest 的环境与收集范围
+- `client-frontend/vite.config.js` 与 `admin-frontend/vite.config.js`：vitest 的环境与收集范围
 - `evals/harness.py`：行为断言框架的纯逻辑（刻意不导入 `app`）

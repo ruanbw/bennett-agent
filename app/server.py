@@ -1,6 +1,6 @@
 """FastAPI 服务装配（纯 API）：只提供 `/api/*`，不挂载前端构建产物。
 
-前端由 Vite 独立运行（`cd frontend && npm run dev`），经 `VITE_API_BASE_URL` 直连本服务。
+前端由 Vite 独立运行（`cd client-frontend && npm run dev`），经 `VITE_API_BASE_URL` 直连本服务。
 """
 
 import asyncio

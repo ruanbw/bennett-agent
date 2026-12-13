@@ -76,8 +76,8 @@ def test_env_file_not_loaded_for_current_env_does_not_trigger_reload():
 
 
 def test_frontend_env_does_not_trigger_reload():
-    """`frontend/.env` 是给 Vite 的（VITE_API_BASE_URL），与后端进程无关。"""
-    assert should_reload(PROJECT_ROOT / "frontend" / ".env") is False
+    """`client-frontend/.env` 是给 Vite 的（VITE_API_BASE_URL），与后端进程无关。"""
+    assert should_reload(PROJECT_ROOT / "client-frontend" / ".env") is False
 
 
 @pytest.mark.parametrize(
@@ -88,7 +88,7 @@ def test_frontend_env_does_not_trigger_reload():
         "bennett.db-shm",
         "rate-limit.db",
         "README.md",
-        "frontend/dist/index.html",
+        "client-frontend/dist/index.html",
         "app/__pycache__/server.cpython-310.pyc",
     ],
 )

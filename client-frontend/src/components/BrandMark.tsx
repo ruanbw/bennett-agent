@@ -5,7 +5,7 @@ import { cn } from '../lib/utils';
  *
  * 用位图而不是 `favicon.svg`：CSS 20–56px 下矢量墨迹只有 0.4–1.0px 粗，会糊成
  * 一层灰雾。这两个 2x 资源在生成时就按各自的 CSS 尺寸做了笔画补偿
- * （见 `frontend/brand/build-icons.py` 的 APP_MARK_SPECS），换尺寸请重新生成，
+ * （见 `client-frontend/brand/build-icons.py` 的 APP_MARK_SPECS），换尺寸请重新生成，
  * 别在调用处用 className 缩放。
  */
 const MARKS = {

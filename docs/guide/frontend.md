@@ -11,12 +11,12 @@ description: 说明两个 React 应用的分工、开发期代理、构建产物
 
 | 应用 | 目录 | dev 端口 | 面向 |
 | --- | --- | --- | --- |
-| 用户端 | `frontend/` | 5173 | 聊天、会话列表、模型选择、沙箱状态、账号设置、跨设备同步 |
+| 用户端 | `client-frontend/` | 5173 | 聊天、会话列表、模型选择、沙箱状态、账号设置、跨设备同步 |
 | 管理后台 | `admin-frontend/` | 5174 | 概览（统计与待处理项）、提供商与模型、用户与角色 |
 
 两者的技术差异：
 
-| 维度 | `frontend/` | `admin-frontend/` |
+| 维度 | `client-frontend/` | `admin-frontend/` |
 | --- | --- | --- |
 | 路由 | 单页应用，内部状态切换 | TanStack Router 文件路由（`src/routes/`），路径为 `/sign-in`、`/overview`、`/providers`、`/users` |
 | UI 基线 | 自研组件 + Base UI | [shadcn-admin](https://github.com/satnaing/shadcn-admin) 整包 fork（Radix / shadcn 组件、侧边栏布局、命令面板、主题切换） |
@@ -33,7 +33,7 @@ description: 说明两个 React 应用的分工、开发期代理、构建产物
 
 ## 开发期：/api 代理与同源
 
-两个 Vite 配置的 `server` 段只有端口不同，代理规则一字不差（`frontend/vite.config.js`、`admin-frontend/vite.config.ts`）：
+两个 Vite 配置的 `server` 段只有端口不同，代理规则一字不差（`client-frontend/vite.config.js`、`admin-frontend/vite.config.ts`）：
 
 ```js
 server: {
@@ -56,10 +56,10 @@ server: {
 
 ## VITE_API_BASE_URL
 
-前端 API 基址由 Vite 在构建时内联 `import.meta.env.VITE_API_BASE_URL`（`frontend/src/lib/constants.ts`、`admin-frontend/src/lib/api.ts`）。用户端仓库里带一份值为空的 `frontend/.env`；管理后台只提交 `.env.example`，本地覆盖要自己新建 `admin-frontend/.env.local`（Vite 会加载，`.gitignore` 忽略）。
+前端 API 基址由 Vite 在构建时内联 `import.meta.env.VITE_API_BASE_URL`（`client-frontend/src/lib/constants.ts`、`admin-frontend/src/lib/api.ts`）。用户端仓库里带一份值为空的 `client-frontend/.env`；管理后台只提交 `.env.example`，本地覆盖要自己新建 `admin-frontend/.env.local`（Vite 会加载，`.gitignore` 忽略）。
 
 ```dotenv
-# 值留空即可；要覆盖时写进 frontend/.env.local 或 admin-frontend/.env.local
+# 值留空即可；要覆盖时写进 client-frontend/.env.local 或 admin-frontend/.env.local
 VITE_API_BASE_URL=
 ```
 
@@ -92,7 +92,7 @@ VITE_API_BASE_URL=https://api.example.com
 ## 构建产物
 
 ```bash
-cd frontend && npm run build
+cd client-frontend && npm run build
 cd admin-frontend && npm run build
 ```
 
@@ -148,12 +148,12 @@ TanStack Query 承担服务端状态：缓存、去重、失效、后台重取�
 
 ## 相关源码
 
-- `frontend/vite.config.js`
-- `frontend/src/lib/constants.ts`
-- `frontend/src/lib/api.ts`
-- `frontend/src/lib/app-info.ts`
-- `frontend/src/db/index.ts`
-- `frontend/src/lib/sync/engine.ts`
+- `client-frontend/vite.config.js`
+- `client-frontend/src/lib/constants.ts`
+- `client-frontend/src/lib/api.ts`
+- `client-frontend/src/lib/app-info.ts`
+- `client-frontend/src/db/index.ts`
+- `client-frontend/src/lib/sync/engine.ts`
 - `admin-frontend/vite.config.ts`
 - `admin-frontend/src/main.tsx`
 - `admin-frontend/src/routes/_authenticated/route.tsx`

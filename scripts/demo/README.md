@@ -20,7 +20,7 @@ screenshots.mjs   重拍界面截图（每个场景真的发一次请求）
 
 ## 前置
 
-- 后端与两个前端都在跑：`uv run python main.py --reload`（:8000）、`cd frontend && npm run dev`（:5173）、`cd admin-frontend && npm run dev`（:5174）；
+- 后端与两个前端都在跑：`uv run python main.py --reload`（:8000）、`cd client-frontend && npm run dev`（:5173）、`cd admin-frontend && npm run dev`（:5174）；
 - 沙箱在跑（`docs/public/demo` 那段要真的执行代码）：`OPENSANDBOX_INSECURE_SERVER=YES uvx opensandbox-server --config docker/opensandbox.toml`；
 - 本机装了 **Google Chrome**（脚本用 `channel: 'chrome'`，不下载 Playwright 自带的 Chromium）；
 - `ffmpeg`（`brew install ffmpeg`）；

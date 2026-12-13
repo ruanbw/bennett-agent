@@ -11,8 +11,8 @@ wheels/
 .ruff_cache/
 # 评测产物：报告里有完整回答与 token 用量，属于运行数据不是源码
 evals/runs/
-# 品牌图标生成脚本（frontend/brand/build-icons.py）的中间文件
-frontend/brand/.*.png
+# 品牌图标生成脚本（client-frontend/brand/build-icons.py）的中间文件
+client-frontend/brand/.*.png
 
 # 本地数据库文件。
 # SQLite 已从支持矩阵移除（见 app/db.py），这三条保留为**防御性**规则：
@@ -29,7 +29,7 @@ frontend/brand/.*.png
 # .env* 一次性覆盖所有环境文件（.env、.env.staging、.env.test、.env.*.local…）。
 # 逐个枚举会在新增环境时漏掉，导致真实密钥被提交。
 #
-# 每个应用（仓库根 / frontend / admin-frontend）都只有 **示例文件** 进版本库：
+# 每个应用（仓库根 / client-frontend / admin-frontend）都只有 **示例文件** 进版本库：
 # 新克隆的仓库靠它知道有哪些字段，真实 .env 一律留在本地——正因为不提交，
 # 本地 .env 里可以直接写明文密钥与调试地址，不必再绕一圈环境变量。
 .env*

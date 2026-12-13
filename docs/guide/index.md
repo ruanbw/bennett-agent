@@ -57,7 +57,7 @@ bennett-agent/
 │   └── server.py       # FastAPI 装配：中间件顺序、路由挂载、启动自检
 ├── sql/init.sql        # 数据库结构的唯一事实来源（整段幂等）
 ├── prompts/            # Jinja2 系统提示词模板
-├── frontend/           # 用户端（React 19 + Vite，dev 端口 5173）
+├── client-frontend/    # 用户端（React 19 + Vite，dev 端口 5173）
 ├── admin-frontend/     # 管理后台（React 19 + Vite + react-router，dev 端口 5174）
 ├── evals/              # 行为回归评测用例（cases.yaml）与框架
 ├── quality/            # 评测 / 安全扫描 / 调优 / 门禁闭环（python -m quality）
@@ -92,5 +92,5 @@ bennett-agent/
 - `app/config/settings.py`
 - `docker-compose.yml`
 - `Dockerfile`
-- `frontend/vite.config.js`
+- `client-frontend/vite.config.js`
 - `admin-frontend/vite.config.js`

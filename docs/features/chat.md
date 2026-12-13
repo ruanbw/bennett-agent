@@ -83,7 +83,7 @@ data: {"type":"done"}
 
 - **单次 send 超时 30 秒**。半开连接下 `await send` 会无限阻塞，一直占着上游额度。
 - **前端 60 秒空闲看门狗**。连续 60 秒没收到任何字节就中止请求并按「回复可能不完整」收尾。sse-starlette 默认每 15 秒发一条 `: ping` 注释帧，活着的连接不会真的静默这么久。
-- **客户端单帧 1MB 上限**（`frontend/src/lib/chat-transport.ts:MAX_FRAME_BYTES`）。只发字节不发空行的坏上游会让缓冲区无界增长；超限时结束读取、把这一轮标成不完整，已收到的内容照常显示。
+- **客户端单帧 1MB 上限**（`client-frontend/src/lib/chat-transport.ts:MAX_FRAME_BYTES`）。只发字节不发空行的坏上游会让缓冲区无界增长；超限时结束读取、把这一轮标成不完整，已收到的内容照常显示。
 
 ## 全部事件类型
 
@@ -124,7 +124,7 @@ SSE 是单向的，服务端无状态，所以「等用户点批准」不能靠�
 客户端要做的：
 
 1. 把 `tool_calls` 原样持久化（含 `tool_call_id`、`args` 与 `permissions`）。
-2. 用户逐条决定；选择「本次会话允许」时，把该调用需要的权限并入会话权限（`frontend/src/lib/permissions.ts`）。
+2. 用户逐条决定；选择「本次会话允许」时，把该调用需要的权限并入会话权限（`client-frontend/src/lib/permissions.ts`）。
 3. 续跑时把决定放进 `approvals`（`tool_call_id` → 布尔），把更新后的 `permissions` 一起发回，并把带 `tool_calls` 的那条 assistant 消息原样回放。
 
 服务端怎么认这是续跑：**看历史形状**——`approvals` 非空且历史最后一条是 assistant。只看 `approvals` 不够：客户端可能顺手带上旧审批记录，那种应按普通请求处理。

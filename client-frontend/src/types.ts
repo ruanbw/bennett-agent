@@ -394,7 +394,7 @@ export type ChatEvent =
   | TransportIncompleteEvent;
 
 // =====================================================================
-// 本地持久化形状（frontend/src/db/index.ts）
+// 本地持久化形状（client-frontend/src/db/index.ts）
 // =====================================================================
 export type ChatRole = 'user' | 'assistant';
 

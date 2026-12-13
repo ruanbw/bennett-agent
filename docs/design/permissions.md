@@ -243,9 +243,9 @@ class AgentRunDeps:
 - `app/services/approval_flow.py` — 审批事件与权限字段
 - `app/services/agent_factory.py` — `deps_type=AgentRunDeps`
 - `app/services/chat_service.py` — 每轮解析权限并传入 Agent
-- `frontend/src/lib/permissions.ts` — 预设推导、会话级 localStorage
-- `frontend/src/components/PermissionSelector.tsx` — 输入框权限选择器
-- `frontend/src/components/assistant-ui/elements/approval-card.tsx` — 审批卡与「本次会话允许」
+- `client-frontend/src/lib/permissions.ts` — 预设推导、会话级 localStorage
+- `client-frontend/src/components/PermissionSelector.tsx` — 输入框权限选择器
+- `client-frontend/src/components/assistant-ui/elements/approval-card.tsx` — 审批卡与「本次会话允许」
 
 ## 参考
 

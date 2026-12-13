@@ -59,5 +59,5 @@ description: 按功能域审查全部模块的结论：已修复项、未修复�
 - `app/services/chat_service.py` — 附件引用计数与预算
 - `app/runtime/permissions.py` — 权限上限实时读取
 - `app/tools/mcp_client.py` — 多段结果与不可信定界
-- `frontend/src/lib/chat-runs.ts` — 审批续跑的快照还原
-- `frontend/src/lib/sync/mapping.ts` — 附件 id 契约
+- `client-frontend/src/lib/chat-runs.ts` — 审批续跑的快照还原
+- `client-frontend/src/lib/sync/mapping.ts` — 附件 id 契约
