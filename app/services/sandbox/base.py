@@ -7,6 +7,7 @@ from __future__ import annotations
 import hashlib
 import uuid
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Protocol, runtime_checkable
 
 #: 输出截断阈值：一次 `npm install` 就能把一轮对话的 token 成本推高一个数量级。
@@ -17,6 +18,12 @@ MAX_OUTPUT_TAIL_CHARS = 2_000
 #: 单条命令默认超时。provider 必须自己保证到点终止：取消协程后容器里的进程还在跑，
 #: 下一次 exec 会和它抢同一个 workspace。
 DEFAULT_EXEC_TIMEOUT_S = 120
+
+#: 活文件列表的条数上限。建议值若取 1000，会与 exec 采集上限撞车：OpenSandbox 实现每流
+#: 只留头 32k + 尾 16k 字符（见 `opensandbox.CAPTURED_*`），一条 `大小\tmtime\t路径` 约数十字符，
+#: 1000 条在长路径下必然被采集层丢掉中间段。取 500 留出余量；即便长路径仍触发采集截断，
+#: provider 也必须靠 `ExecResult.output_truncated` 如实把 `truncated` 置真，不假装完整枚举。
+MAX_FILE_LIST_ENTRIES = 500
 
 #: 单条命令的超时上限。**必须小于 `chat_service.TOTAL_STREAM_BUDGET_SECONDS`（600s）**：
 #: 一轮对话的预算是整轮共用的，比它更长的上限是不可达的假承诺——流式到点先抛
@@ -43,6 +50,24 @@ class SandboxCapacityError(SandboxError):
 class SandboxTimeout(SandboxError):
     """命令超时。与 `SandboxError` 分开是因为文案不同：要让它缩小范围/加 timeout，
     而不是以为环境坏了去重建沙箱。"""
+
+
+class SandboxFileTooLarge(SandboxError):
+    """`get_file` 超过调用方给的 `max_bytes`。是 `SandboxError` 的子类（既有按基类接的
+    路径不受影响），单独成类是为了让 HTTP 层能把它映射成 413 而不是靠错误文案子串猜。
+    `size_bytes` 是「至少」：provider 只取回了 `max_bytes + 1` 字节判超限，真实大小没量过。
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        size_bytes: int | None = None,
+        max_bytes: int | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.size_bytes = size_bytes
+        self.max_bytes = max_bytes
 
 
 @dataclass(frozen=True, slots=True)
@@ -93,6 +118,24 @@ class ExecResult:
         return stdout + stderr
 
 
+@dataclass(frozen=True, slots=True)
+class SandboxFileEntry:
+    """活机器上的一个文件：`path` 相对被枚举的目录（由调用方再拼成相对工作目录的路径）。"""
+
+    path: str
+    size_bytes: int
+    modified_at: datetime | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class SandboxFileList:
+    """一次只读枚举的结果。`truncated` 为真表示「这不是完整清单」——条数触顶或 exec
+    采集层丢了中间输出，两者都如实置真，调用方不该拿它当完整目录用。"""
+
+    entries: tuple[SandboxFileEntry, ...] = ()
+    truncated: bool = False
+
+
 @runtime_checkable
 class SandboxProvider(Protocol):
     """沙箱后端。实现必须幂等、并发安全，并自己保证资源不泄漏。"""
@@ -124,8 +167,18 @@ class SandboxProvider(Protocol):
         ...
 
     async def get_file(self, ref: str, path: str, *, max_bytes: int, owner_tag: str | None = None) -> bytes:
-        """读取文件。超过 `max_bytes` 抛 `SandboxError`，不要静默截断——坏文件只会在下游炸。
-        `owner_tag` 语义同 `exec`。"""
+        """读取文件。超过 `max_bytes` 抛 `SandboxFileTooLarge`（`SandboxError` 子类），
+        不要静默截断——坏文件只会在下游炸。`owner_tag` 语义同 `exec`。"""
+        ...
+
+    async def list_files(
+        self, ref: str, workdir: str, *, owner_tag: str | None = None
+    ) -> SandboxFileList:
+        """只读枚举 `workdir`（服务端拼出的绝对目录，不含用户原文）下的文件。
+        返回项的 `path` 相对 `workdir`；条数上限 `MAX_FILE_LIST_ENTRIES`，超限或采集
+        截断时 `truncated=True`。目录不存在/为空时返回空列表——调用方无需区分两者。
+        `owner_tag` 语义同 `exec`。
+        """
         ...
 
     async def destroy(self, ref: str, *, owner_tag: str | None = None) -> None:
@@ -149,11 +202,15 @@ def owner_tag(user_id: uuid.UUID | str) -> str:
 __all__ = [
     "DEFAULT_EXEC_TIMEOUT_S",
     "MAX_EXEC_TIMEOUT_S",
+    "MAX_FILE_LIST_ENTRIES",
     "MAX_OUTPUT_HEAD_CHARS",
     "MAX_OUTPUT_TAIL_CHARS",
     "ExecResult",
     "SandboxCapacityError",
     "SandboxError",
+    "SandboxFileEntry",
+    "SandboxFileList",
+    "SandboxFileTooLarge",
     "SandboxHandle",
     "SandboxNotFound",
     "SandboxProvider",

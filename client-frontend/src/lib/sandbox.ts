@@ -9,6 +9,7 @@
  */
 
 import { apiFetch } from './api';
+import { API_BASE_URL } from './constants';
 import { isSessionIdSendable } from './session-id';
 
 /**
@@ -27,6 +28,15 @@ export const SANDBOX_HEARTBEAT_INTERVAL_MS = 30_000;
  * 正常响应（本地后端几十毫秒），又短到用户还能看到「暂时查不到」而不是无限转圈。
  */
 export const SANDBOX_REQUEST_TIMEOUT_MS = 10_000;
+
+/**
+ * 立即导出整包的超时（毫秒）。
+ *
+ * 这是用户主动点的动作而不是轮询采样：后端整次导出套回收的 300s 操作超时
+ * （`REAP_OPERATION_TIMEOUT_SECONDS`），客户端超时必须比它更长，否则界面会先放弃、
+ * 服务端却还在打包上传。取 310s 只比后端多 10s 的回程余量，不凭空放大等待。
+ */
+export const SANDBOX_EXPORT_TIMEOUT_MS = 310_000;
 
 export interface SandboxStatus {
   /**
@@ -91,6 +101,19 @@ export interface SandboxCommand {
 export interface SandboxCommandsResult {
   commands: SandboxCommand[];
   total: number;
+}
+
+/** 活机器上的一个文件（只读浏览列表里的一条）。`path` 相对工作目录，非绝对路径。 */
+export interface SandboxFile {
+  path: string;
+  size_bytes: number;
+  modified_at: string | null;
+}
+
+/** `/api/sandbox/files` 的完整响应。`truncated` 为真时列表只是部分文件。 */
+export interface SandboxFilesResult {
+  items: SandboxFile[];
+  truncated: boolean;
 }
 
 /**
@@ -282,6 +305,92 @@ function parseSandboxCommands(data: unknown): SandboxCommandsResult {
         ? record.total
         : commands.length,
   };
+}
+
+/**
+ * 查询活机器上当前工作目录根部的文件（只读）。
+ *
+ * 与产物/命令同口径：404（没开沙箱或还没用过）退化成空列表；其他失败照旧上抛，
+ * 由面板的轮询合并层降级成「文件区块没数据」，不挡状态、产物与命令。服务端在
+ * 没有活动租约时也回 200 空列表，所以面板要区分「未启动」与「空目录」只能看状态
+ * 那一块的结论（见 `view.ts`），这个响应本身不背这个语义。
+ */
+export async function fetchSandboxFiles(
+  sessionId: string,
+  path = '',
+): Promise<SandboxFilesResult> {
+  if (!isSessionIdSendable(sessionId)) return { items: [], truncated: false };
+
+  const query = new URLSearchParams({ session_id: sessionId });
+  if (path) query.set('path', path);
+
+  const res = await apiFetch(`/api/sandbox/files?${query.toString()}`, {
+    timeoutMs: SANDBOX_REQUEST_TIMEOUT_MS,
+  });
+  if (res.status === 404) return { items: [], truncated: false };
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+
+  return parseSandboxFiles(await res.json());
+}
+
+function parseSandboxFiles(data: unknown): SandboxFilesResult {
+  if (!data || typeof data !== 'object') return { items: [], truncated: false };
+  const record = data as { items?: unknown; truncated?: unknown };
+
+  const items: SandboxFile[] = [];
+  if (Array.isArray(record.items)) {
+    for (const entry of record.items) {
+      if (!entry || typeof entry !== 'object') continue;
+      const raw = entry as Partial<SandboxFile>;
+      // 路径是这一条存在的理由：缺路径的条目点了也没法下载自己的文件，丢掉它
+      if (typeof raw.path !== 'string' || !raw.path) continue;
+      items.push({
+        path: raw.path,
+        size_bytes:
+          typeof raw.size_bytes === 'number' && Number.isFinite(raw.size_bytes) && raw.size_bytes >= 0
+            ? raw.size_bytes
+            : 0,
+        modified_at: typeof raw.modified_at === 'string' && raw.modified_at ? raw.modified_at : null,
+      });
+    }
+  }
+
+  return { items, truncated: record.truncated === true };
+}
+
+/**
+ * 构造活文件下载地址（单个文件、走本站端点，不是产物那种预签名直链）。
+ *
+ * 带 `API_BASE_URL` 前缀与附件下载链接同一口径（`lib/attachments.ts`）：同源代理部署下
+ * 是空串、跨域部署下是后端地址，裸写 `/api/...` 在后者会点到前端自己的 404。
+ * id 形状不合法或路径为空时返回空串——调用方据此渲染不可点的占位，而不是一个
+ * 会整页刷掉当前对话的假链接。
+ */
+export function sandboxFileDownloadUrl(sessionId: string, path: string): string {
+  if (!isSessionIdSendable(sessionId) || !path) return '';
+  const query = new URLSearchParams({ session_id: sessionId, path });
+  return `${API_BASE_URL}/api/sandbox/files/download?${query.toString()}`;
+}
+
+/**
+ * 立即把活机器整包导出成产物（与空闲回收走同一条服务端路径），返回最新产物清单。
+ *
+ * 这是用户点击触发的动作：失败要上抛而不是降级成空列表——降级会把面板上现有的
+ * 产物列表误清空，让用户以为已导出的文件也没了。服务端的 provider/存储失败已经
+ * 在后端降级成 200 + 现有清单，所以走到这里的非 2xx 只剩未启用/无机器/网络层
+ * 问题，都该让调用方保留旧清单并只记一行调试日志。
+ */
+export async function exportSandboxNow(sessionId: string): Promise<SandboxArtifactsResult> {
+  if (!isSessionIdSendable(sessionId)) return { state: null, artifacts: [] };
+
+  const query = new URLSearchParams({ session_id: sessionId });
+  const res = await apiFetch(`/api/sandbox/export-now?${query.toString()}`, {
+    method: 'POST',
+    timeoutMs: SANDBOX_EXPORT_TIMEOUT_MS,
+  });
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+
+  return parseSandboxArtifacts(await res.json());
 }
 
 /** 数值字段缺失/类型不对时退化成 null（界面显示「未知」），不把 NaN 透传给渲染层。 */

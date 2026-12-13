@@ -27,7 +27,7 @@ import { ChevronDown, Download, HardDrive, Loader2, RefreshCw } from 'lucide-rea
 import { Button } from '@/components/ui/button';
 import { Popover, PopoverContent, PopoverDescription, PopoverTitle, PopoverTrigger } from '@/components/ui/popover';
 import { cn } from '@/lib/utils';
-import { formatSandboxArtifactSize, type SandboxArtifact, type SandboxCommand } from '../../lib/sandbox';
+import { formatSandboxArtifactSize, type SandboxArtifact, type SandboxCommand, type SandboxFile } from '../../lib/sandbox';
 import {
   SANDBOX_LABEL,
   artifactExpired,
@@ -38,7 +38,12 @@ import {
   describeCommandDuration,
   describeCommandExitCode,
   describeCommandTime,
+  describeFileCount,
+  describeFileEmpty,
+  describeFileModified,
+  describeFileSize,
   describeSandboxStatus,
+  formatSandboxFilePath,
   truncateCommand,
   type SandboxStatusView,
   type SandboxTone,
@@ -74,6 +79,16 @@ export interface SandboxStatusProps {
   commands?: readonly SandboxCommand[];
   /** 命令总数（分页提示）；不传时用已加载条数。 */
   commandsTotal?: number;
+  /** 活机器上的当前文件（只读）；不传时按空列表渲染，不影响其他区块。 */
+  files?: readonly SandboxFile[];
+  /** 文件列表是否被截断过（不完整提示用）。 */
+  filesTruncated?: boolean;
+  /** 把文件相对路径拼成下载地址；不传或返回空串时行内渲染不可点的占位。 */
+  fileDownloadUrl?: (path: string) => string;
+  /** 立即导出进行中（按钮禁用防连点）。 */
+  exporting?: boolean;
+  /** 点「立即导出」：成功后由 hook 刷新产物列表。 */
+  onExportNow?: () => void;
   failed: boolean;
   loading?: boolean;
   /** 手动刷新（产物链接会过期，刷新是唯一的恢复办法）。 */
@@ -138,6 +153,62 @@ function ArtifactRow({
 }
 
 /**
+ * 单个活文件行：相对路径 + 大小（+ 修改时间有值时），点击经本站端点下载单个文件。
+ *
+ * 下载地址由 `fileDownloadUrl` 注入拼装（带 API 基址），这里不拼 URL。与产物行不同，
+ * 它没有时效一说——链接永远指着活机器，机器回收后点开会拿到「文件不存在」，
+ * 那是如实失败而不是一个会 403 的过期签名。地址为空（没有会话）时渲染灰掉的
+ * 占位而不是假链接，避免点到整页刷新。
+ */
+function FileRow({
+  file,
+  downloadUrl,
+}: {
+  file: SandboxFile;
+  downloadUrl: string;
+}) {
+  const displayPath = formatSandboxFilePath(file.path);
+  const modified = describeFileModified(file.modified_at);
+  const basename = displayPath.split('/').at(-1) ?? displayPath;
+
+  return (
+    <li className="flex items-center gap-2 rounded-md border border-border/60 bg-muted/20 px-2 py-1.5">
+      <div className="min-w-0 flex-1">
+        <div className="truncate font-mono text-[11px] text-foreground" title={displayPath}>
+          {displayPath}
+        </div>
+        <div className="text-[10px] text-muted-foreground">
+          {describeFileSize(file.size_bytes)}
+          {modified ? ` · ${modified}` : ''}
+        </div>
+      </div>
+      {downloadUrl ? (
+        <a
+          href={downloadUrl}
+          download={basename}
+          target="_blank"
+          rel="noopener noreferrer"
+          aria-label={`下载 ${displayPath}`}
+          className="inline-flex h-6 shrink-0 items-center gap-1 rounded-md border border-border/70 px-1.5 text-[10.5px] font-medium text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+        >
+          <Download className="size-3" aria-hidden="true" />
+          下载
+        </a>
+      ) : (
+        <span
+          aria-disabled="true"
+          aria-label={`下载 ${displayPath}`}
+          className="inline-flex h-6 shrink-0 items-center gap-1 rounded-md border border-border/70 px-1.5 text-[10.5px] font-medium text-muted-foreground/50"
+        >
+          <Download className="size-3" aria-hidden="true" />
+          下载
+        </span>
+      )}
+    </li>
+  );
+}
+
+/**
  * 单条命令行：命令文本等宽截断（全量在 `title` 上），退出码非零时染红，
  * 耗时与时间走 `view.ts` 的纯函数——格式化规则只在那里写一次。
  */
@@ -184,6 +255,11 @@ export function SandboxPanelContent({
   artifacts,
   commands = [],
   commandsTotal,
+  files = [],
+  filesTruncated = false,
+  fileDownloadUrl,
+  exporting = false,
+  onExportNow,
   now,
   loading = false,
   onRefresh,
@@ -194,6 +270,11 @@ export function SandboxPanelContent({
   artifacts: readonly SandboxArtifact[];
   commands?: readonly SandboxCommand[];
   commandsTotal?: number;
+  files?: readonly SandboxFile[];
+  filesTruncated?: boolean;
+  fileDownloadUrl?: (path: string) => string;
+  exporting?: boolean;
+  onExportNow?: () => void;
   now: number;
   loading?: boolean;
   onRefresh?: () => void;
@@ -202,6 +283,8 @@ export function SandboxPanelContent({
 }) {
   const artifactCount = describeArtifactCount(artifacts);
   const commandCount = describeCommandCount(commands, commandsTotal);
+  const fileCount = describeFileCount(files, filesTruncated);
+  const machineActive = view.machineActive ?? false;
   const allExpired = artifactsExpired(artifacts, now);
 
   return (
@@ -231,7 +314,24 @@ export function SandboxPanelContent({
 
       <div className="mt-3 flex items-center justify-between border-t border-border/60 pt-2.5">
         <span className="text-[11px] text-muted-foreground">可下载的文件</span>
-        <span className="text-[11px] tabular-nums text-foreground/90">{artifactCount}</span>
+        <span className="flex items-center gap-2">
+          <span className="text-[11px] tabular-nums text-foreground/90">{artifactCount}</span>
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            onClick={onExportNow}
+            disabled={!onExportNow || exporting || !machineActive}
+            className="h-6 px-1.5 text-[10.5px]"
+          >
+            {exporting ? (
+              <Loader2 className="size-3 animate-spin" aria-hidden="true" />
+            ) : (
+              <Download className="size-3" aria-hidden="true" />
+            )}
+            立即导出
+          </Button>
+        </span>
       </div>
 
       {artifacts.length > 0 ? (
@@ -242,7 +342,35 @@ export function SandboxPanelContent({
         </ul>
       ) : (
         <p className="mt-1.5 text-[10.5px] leading-relaxed text-muted-foreground/80">
-          还没有产出文件。机器在任务里生成的文件会出现在这里。
+          还没有产出文件。点「立即导出」可把当前机器上的文件打包下载，或等机器闲置回收时自动导出到这里。
+        </p>
+      )}
+
+      <div className="mt-3 flex items-center justify-between border-t border-border/60 pt-2.5">
+        <span className="text-[11px] text-muted-foreground">当前文件</span>
+        <span className="text-[11px] tabular-nums text-foreground/90">{fileCount}</span>
+      </div>
+
+      {files.length > 0 ? (
+        <>
+          <ul className="mt-1.5 max-h-52 space-y-1.5 overflow-y-auto pr-0.5">
+            {files.map((file) => (
+              <FileRow
+                key={file.path}
+                file={file}
+                downloadUrl={fileDownloadUrl ? fileDownloadUrl(file.path) : ''}
+              />
+            ))}
+          </ul>
+          {filesTruncated ? (
+            <p className="mt-2 text-[10px] leading-relaxed text-muted-foreground/70">
+              文件过多，这里只显示了部分文件；用「立即导出」可拿到完整打包。
+            </p>
+          ) : null}
+        </>
+      ) : (
+        <p className="mt-1.5 text-[10.5px] leading-relaxed text-muted-foreground/80">
+          {describeFileEmpty(machineActive)}
         </p>
       )}
 
@@ -310,6 +438,11 @@ export function SandboxStatus({
   artifacts,
   commands = [],
   commandsTotal,
+  files = [],
+  filesTruncated = false,
+  fileDownloadUrl,
+  exporting = false,
+  onExportNow,
   failed,
   loading = false,
   onRefresh,
@@ -355,6 +488,7 @@ export function SandboxStatus({
           title: `${SANDBOX_LABEL} · 正在查询`,
           description: '正在查询我的电脑的状态',
           pulsing: true,
+          machineActive: false,
         }
       : describeSandboxStatus(status, failed);
 
@@ -387,6 +521,11 @@ export function SandboxStatus({
           artifacts={artifacts}
           commands={commands}
           commandsTotal={commandsTotal}
+          files={files}
+          filesTruncated={filesTruncated}
+          fileDownloadUrl={fileDownloadUrl}
+          exporting={exporting}
+          onExportNow={onExportNow}
           now={now}
           loading={loading}
           onRefresh={onRefresh}

@@ -16,8 +16,8 @@
  * 不想看这块东西」。
  */
 
-import type { SandboxArtifact, SandboxCommand, SandboxStatus } from '../../lib/sandbox';
-import { describeSandboxState } from '../../lib/sandbox';
+import type { SandboxArtifact, SandboxCommand, SandboxFile, SandboxStatus } from '../../lib/sandbox';
+import { describeSandboxState, formatSandboxArtifactSize } from '../../lib/sandbox';
 
 export type SandboxTone = 'muted' | 'ok' | 'busy' | 'warning' | 'error';
 
@@ -36,6 +36,12 @@ export interface SandboxStatusView {
   description: string;
   /** 状态点是否该做呼吸动画（正在启动/回收这类过渡态）。 */
   pulsing: boolean;
+  /**
+   * 这台机器此刻是否活着（能列文件、能立即导出）：`ready`/`paused`/`provisioning` 为真。
+   * 文件区块的空态与「立即导出」按钮的可用性都读它——列表本身为空时分不清「没启动」
+   * 和「启动了但还没生成文件」，只有租约状态能分。旧的手工构造不带这个字段时按 `false` 算。
+   */
+  machineActive?: boolean;
 }
 
 /** 组装 view；标题的拼接规则只写一次，避免各分支各拼一遍拼出不一致的标题。 */
@@ -44,6 +50,7 @@ function makeView(
   stateLabel: string,
   description: string,
   pulsing = false,
+  machineActive = false,
 ): SandboxStatusView {
   return {
     tone,
@@ -52,7 +59,17 @@ function makeView(
     title: `${SANDBOX_LABEL} · ${stateLabel}`,
     description,
     pulsing,
+    machineActive,
   };
+}
+
+/**
+ * 这台机器此刻能不能被浏览/导出：`ready`/`paused` 为在用，`provisioning` 还在建也
+ * 算活着（列表只能是空或快要出现）。其余状态（已回收/失败/未知/没查到）一律不活——
+ * 文件区块对着它们就该说「未启动」，而不是「还没有生成文件」。
+ */
+export function isSandboxMachineActive(state: string | null | undefined): boolean {
+  return state === 'ready' || state === 'paused' || state === 'provisioning';
 }
 
 /**
@@ -77,13 +94,13 @@ export function describeSandboxStatus(
 
   switch (status.state) {
     case 'ready':
-      return makeView('ok', '已就绪', '我的电脑已就绪，可以执行任务');
+      return makeView('ok', '已就绪', '我的电脑已就绪，可以执行任务', false, true);
     case 'provisioning':
-      return makeView('busy', '正在启动', '我的电脑正在启动，稍等片刻', true);
+      return makeView('busy', '正在启动', '我的电脑正在启动，稍等片刻', true, true);
     case 'destroying':
       return makeView('busy', '正在回收', '我的电脑正在回收', true);
     case 'paused':
-      return makeView('warning', '已暂停', '我的电脑已暂停，下次用到时会自动恢复');
+      return makeView('warning', '已暂停', '我的电脑已暂停，下次用到时会自动恢复', false, true);
     case 'destroyed':
       return makeView('muted', '已回收', '我的电脑已回收，闲置超时会自动回收，需要时再创建');
     case 'destroy_failed':
@@ -213,6 +230,48 @@ export function describeCommandTime(createdAt: string): string {
   const hours = String(date.getHours()).padStart(2, '0');
   const minutes = String(date.getMinutes()).padStart(2, '0');
   return `${month}月${day}日 ${hours}:${minutes}`;
+}
+
+/** 当前文件列表数量提示；截断时明说只显示了部分，不让用户以为这就是全部文件。 */
+export function describeFileCount(
+  files: readonly SandboxFile[],
+  truncated = false,
+): string {
+  if (files.length === 0) return '暂无文件';
+  const base = `${files.length} 个文件`;
+  return truncated ? `${base}（仅部分）` : base;
+}
+
+/**
+ * 文件路径展示：服务端给的是相对工作目录的路径，这里只做版面归一化——丢掉前导 `./`、
+ * 压掉重复斜杠与尾斜杠。不改所指位置；空路径渲染成空串，由组件决定要不要显示这一行。
+ */
+export function formatSandboxFilePath(path: string): string {
+  return path
+    .split('/')
+    .filter((segment) => segment !== '' && segment !== '.')
+    .join('/');
+}
+
+/** 活文件大小：与产物共用 `lib/sandbox.ts` 的格式化（同一界面两套读法会显得像两个系统）。 */
+export function describeFileSize(sizeBytes: number): string {
+  return formatSandboxArtifactSize(sizeBytes);
+}
+
+/** 活文件修改时间：本地时区的「月日 时:分」；拿不到返回空串，不编时间。 */
+export function describeFileModified(modifiedAt: string | null | undefined): string {
+  return describeCommandTime(modifiedAt ?? '');
+}
+
+/**
+ * 文件区块的空态。两句话必须分开：机器没活着时说「还没生成文件」会让用户去等一台
+ * 不存在的机器；机器活着但目录空时说「未启动」会让他以为文件丢了（与产物空态
+ * 并列、互不冒充，产物那边讲的是「导出」，这里讲的是「活文件」本身）。
+ */
+export function describeFileEmpty(machineActive: boolean): string {
+  return machineActive
+    ? '还没有文件。机器在任务里生成的文件会出现在这里，点单个文件即可下载。'
+    : '执行环境未启动，启动后可浏览文件。';
 }
 
 /** 单个产物是否已过期（行内要把「下载」灰掉）。 */

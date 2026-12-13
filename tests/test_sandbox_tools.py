@@ -37,6 +37,7 @@ from app.services.sandbox.base import (
     MAX_OUTPUT_TAIL_CHARS,
     ExecResult,
     SandboxError,
+    SandboxFileList,
     SandboxHandle,
     SandboxNotFound,
     SandboxProvider,
@@ -67,7 +68,7 @@ WORKDIR = settings.sandbox_workdir.rstrip("/")
 class FakeProvider:
     """只记录调用，不碰任何真实后端。
 
-    契约只有 6 个方法，所以假件也很小——这本身就是「契约做小」的收益：能用二十行模拟出
+    契约只有 7 个方法，所以假件也很小——这本身就是「契约做小」的收益：能用二十行模拟出
     一个完整后端，才可能给授权与生命周期写穷举测试。
 
     被调用的顺序也一并记下来（`calls`），因为「重置后先 destroy 再 create」是一个**顺序**
@@ -130,6 +131,10 @@ class FakeProvider:
         self.calls.append("get_file")
         self.reads.append({"ref": ref, "path": path, "max_bytes": max_bytes, "owner_tag": owner_tag})
         return self.file_content
+
+    async def list_files(self, ref: str, workdir: str, *, owner_tag: str | None = None) -> SandboxFileList:
+        self.calls.append("list_files")
+        return SandboxFileList()
 
     async def destroy(self, ref: str, *, owner_tag: str | None = None) -> None:
         self.calls.append("destroy")

@@ -146,7 +146,7 @@ Redis 故障时回收会保守跳过这一轮：返回 `False` 会让回收循�
 
 ## 客户端端点
 
-四个端点都在 `app/api/sandbox.py`，都要求登录；**没有直接 exec 的接口**——那会多一个必须与工具层同等严格、却只服务「自己敲命令」的授权面。
+七个端点都在 `app/api/sandbox.py`，都要求登录；**没有直接 exec 的接口**——那会多一个必须与工具层同等严格、却只服务「自己敲命令」的授权面。
 
 | 端点 | 行为 |
 | --- | --- |
@@ -154,8 +154,11 @@ Redis 故障时回收会保守跳过这一轮：返回 `False` 会让回收循�
 | `GET /api/sandbox/status` | 返回该用户最近一条租约（含已销毁的），界面据此说「已回收，产物在这里」；404 只有两种意思：「从来没有过环境」与「未启用执行环境」 |
 | `GET /api/sandbox/artifacts` | 把 `artifact_uri` 同目录下的 `workspace.tar.gz` / `manifest.txt` 探测成预签名直链，白名单写死是为了不要 `s3:ListBucket`。启用时永远 200：没产物与对象存储未配置都返回空列表 |
 | `GET /api/sandbox/commands` | 只读：返回当前用户全部租约的命令历史（联表 `sandbox_lease.user_id` 过滤；命令表没有用户列），按 `created_at DESC, id DESC` 分页（`limit` 默认 50、上限 200，`offset` 默认 0），响应带总数 `total`。沙箱未启用时 404；供「我的电脑」面板展示，不加限流 |
+| `POST /api/sandbox/export-now` | 立即导出：无活动租约（或租约还没拿到机器）404；有活动租约时走与回收完全相同的 `export_workspace` 路径（套回收的操作超时 `wait_for`），成功后落键并按 `/artifacts` 同形状返回。导出尽力而为：provider/存储失败只记 warning 并返回当前已有产物清单（200），永不 500。对象键按租约确定、同键覆盖，导出本身幂等（按钮连点不另设锁） |
+| `GET /api/sandbox/files` | 只读：枚举活机器上 `path` 子目录（可选的相对路径，默认根）下的文件，返回相对工作目录的 `path`/`size_bytes`/`modified_at` 与 `truncated`（条数上限 500 或 exec 采集截断时为真，不假装完整）。无活动租约时 200 空列表（与 `/artifacts` 同口径，面板轮询的常态不做成错误）；枚举失败同样降级空列表。`path` 收相对路径、服务端拼 `workdir + "/" + path` 后按路径段拒 `..` 与绝对路径，逃逸返回 400 且不进 provider |
+| `GET /api/sandbox/files/download` | 只读下载单个活文件（`path` 必填，相对路径、校验同上）：经 provider `get_file` 读取，上限 10 MB（整文件经 HTTP 进服务端内存，不用产物的 200 MB 归档上限）。超限 413（文案提示先在对话里让模型缩小或打包）；不存在/无活动租约 404（不透 provider 细节）；其余失败 502。响应带 `Content-Disposition: attachment`（RFC 5987 文件名） |
 
-读端点都接收 `session_id`，但都不参与查询：`/status` 只按 `Query(pattern=...)` 校验形状、不回显；`/artifacts` 与 `/commands` 原样回显。机器按用户分。
+读端点都接收 `session_id`，但都不参与查询：`/status` 只按 `Query(pattern=...)` 校验形状、不回显；`/artifacts`、`/commands`、`/files` 与 `export-now` 原样回显。机器按用户分。
 
 ## 容量
 
@@ -252,6 +255,7 @@ class SandboxProvider(Protocol):
     ) -> ExecResult: ...
     async def put_file(self, ref: str, path: str, data: bytes, *, owner_tag: str | None = None) -> None: ...
     async def get_file(self, ref: str, path: str, *, max_bytes: int, owner_tag: str | None = None) -> bytes: ...
+    async def list_files(self, ref: str, workdir: str, *, owner_tag: str | None = None) -> SandboxFileList: ...
     async def destroy(self, ref: str, *, owner_tag: str | None = None) -> None: ...
     async def is_alive(self, ref: str) -> bool: ...
 ```
@@ -284,6 +288,8 @@ OpenSandbox 实现里有两个实测坑：
 
 对象存储未配置时导出静默跳过，只告警。
 
+运行中的机器也可以手动触发同一路径：`POST /api/sandbox/export-now` 立即整包导出并落键（`set_artifact_uri` 同时接受活动租约落键，回收时仍是先落键再销毁），面板随即就能下载归档，不必等空闲回收。回收逻辑的导出时机不变，手动导出不改变机器状态。
+
 ## 不可用时的降级
 
 | 情形 | 表现 |
@@ -307,7 +313,7 @@ OpenSandbox 实现里有两个实测坑：
 - `app/services/sandbox/reaper.py` — 回收循环与强制销毁入口
 - `app/services/sandbox/opensandbox.py` — OpenSandbox 后端实现
 - `app/services/sandbox/artifacts.py` — 销毁前的产物导出
-- `app/api/sandbox.py` — 心跳 / 状态 / 产物 / 命令历史四个客户端端点
+- `app/api/sandbox.py` — 心跳 / 状态 / 产物 / 命令历史 / 立即导出 / 活文件列表与下载七个客户端端点
 - `app/tools/sandbox.py` — 四个工具的契约与渲染
 - `app/runtime/scopes.py` — 沙箱作用域的注入与读取
 - `sql/init.sql` — `sandbox_lease` / `sandbox_command` 表与唯一索引

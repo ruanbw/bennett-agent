@@ -1,4 +1,4 @@
-"""沙箱的客户端契约：心跳、状态、产物与命令历史。
+"""沙箱的客户端契约：心跳、状态、产物、命令历史、活文件浏览与立即导出。
 
 请求里只有 session_id 没有 lease_id：租约由服务端按登录态 user_id 解析，客户端拿不到可伪造的句柄。
 同一用户的会话共用一台机器，`session_id` 只校验形状并在响应里回显，不参与查询（见 `app/api/sandbox.py`）。
@@ -92,3 +92,27 @@ class SandboxCommandsResponse(BaseModel):
         description="按时间倒序的一页命令；从未执行过时为空数组",
     )
     total: int = Field(description="该用户命令总数（分页提示用）")
+
+
+class SandboxFileItem(BaseModel):
+    """活机器上的一个文件（只读浏览列表里的一条）。`path` 相对工作目录，不含绝对前缀。"""
+
+    path: str = Field(description="相对工作目录的路径")
+    size_bytes: int = Field(description="文件大小（字节）")
+    modified_at: datetime | None = Field(default=None, description="最后修改时间；拿不到时为 null")
+
+
+class SandboxFilesResponse(BaseModel):
+    """活机器文件列表（只读）。
+
+    没有活动租约时返回 200 空列表而不是 404：面板会轮询这个端点，「还没启动」是最常态，
+    做成错误会让每次轮询都变成一条错误日志（与 `/artifacts` 同口径）。
+    `truncated` 为真表示列表被条数上限或采集上限截断过，不是一份完整目录。
+    """
+
+    session_id: str = Field(description="请求里带的会话标识（仅回显，不参与查询）")
+    items: list[SandboxFileItem] = Field(
+        default_factory=list,
+        description="当前文件；没有活动租约、目录为空或枚举失败降级时为空数组",
+    )
+    truncated: bool = Field(default=False, description="列表是否被截断（不完整）")

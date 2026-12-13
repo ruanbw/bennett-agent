@@ -12,6 +12,7 @@
 import { useCallback, useState } from 'react';
 
 import { useChatSessionId } from '../../context/chat-session';
+import { sandboxFileDownloadUrl } from '../../lib/sandbox';
 import { SandboxStatus } from './SandboxStatus';
 import { useSandboxStatus } from './use-sandbox-status';
 
@@ -26,13 +27,28 @@ export function SandboxStatusIndicator({ sandboxAvailable = false }: SandboxStat
   // （展开时 20s、收起时 120s）。若让它留在组件里，就得再想办法把变化传出来。
   const [expanded, setExpanded] = useState(false);
 
-  const { status, artifacts, commands, commandsTotal, failed, loading, refresh } = useSandboxStatus(
-    sessionId,
-    sandboxAvailable,
-    expanded,
-  );
+  const {
+    status,
+    artifacts,
+    commands,
+    commandsTotal,
+    files,
+    filesTruncated,
+    failed,
+    loading,
+    refresh,
+    exporting,
+    exportNow,
+  } = useSandboxStatus(sessionId, sandboxAvailable, expanded);
 
   const handleOpenChange = useCallback((next: boolean) => setExpanded(next), []);
+
+  // 下载地址在这里拼（手里有当前会话 id）；面板组件本身不持有 id，只收拼好的地址，
+  // 这样它在测试里能脱离会话上下文直接渲染。
+  const handleFileDownloadUrl = useCallback(
+    (path: string) => sandboxFileDownloadUrl(sessionId ?? '', path),
+    [sessionId],
+  );
 
   if (!sandboxAvailable) return null;
 
@@ -42,6 +58,11 @@ export function SandboxStatusIndicator({ sandboxAvailable = false }: SandboxStat
       artifacts={artifacts}
       commands={commands}
       commandsTotal={commandsTotal}
+      files={files}
+      filesTruncated={filesTruncated}
+      fileDownloadUrl={handleFileDownloadUrl}
+      exporting={exporting}
+      onExportNow={() => void exportNow()}
       failed={failed}
       loading={loading}
       onRefresh={refresh}

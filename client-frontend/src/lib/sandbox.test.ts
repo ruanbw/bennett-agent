@@ -1,12 +1,16 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import {
+  SANDBOX_EXPORT_TIMEOUT_MS,
   SANDBOX_REQUEST_TIMEOUT_MS,
   describeSandboxState,
+  exportSandboxNow,
   fetchSandboxArtifacts,
   fetchSandboxCommands,
+  fetchSandboxFiles,
   fetchSandboxStatus,
   formatSandboxArtifactSize,
+  sandboxFileDownloadUrl,
   sendSandboxHeartbeat,
 } from './sandbox';
 
@@ -450,6 +454,147 @@ describe('fetchSandboxCommands', () => {
       total: 0,
     });
     expect(calls).toHaveLength(0);
+  });
+});
+
+describe('fetchSandboxFiles', () => {
+  it('按 session_id 查询并解析活文件列表与截断标记', async () => {
+    const calls = stubFetch({
+      status: 200,
+      json: async () => ({
+        session_id: SESSION_ID,
+        truncated: true,
+        items: [
+          { path: 'data/report.csv', size_bytes: 123, modified_at: '2026-10-28T10:00:00Z' },
+          { path: 'notes.txt', size_bytes: 'big', modified_at: 42 },
+          { size_bytes: 1 },
+          'nope',
+        ],
+      }),
+    });
+
+    await expect(fetchSandboxFiles(SESSION_ID)).resolves.toEqual({
+      truncated: true,
+      items: [
+        { path: 'data/report.csv', size_bytes: 123, modified_at: '2026-10-28T10:00:00Z' },
+        { path: 'notes.txt', size_bytes: 0, modified_at: null },
+      ],
+    });
+    expect(calls[0].url).toBe(`/api/sandbox/files?session_id=${SESSION_ID}`);
+  });
+
+  it('子路径透传到 query', async () => {
+    const calls = stubFetch({ status: 200, json: async () => ({ items: [], truncated: false }) });
+
+    await fetchSandboxFiles(SESSION_ID, 'a/b');
+
+    expect(calls[0].url).toContain('path=a%2Fb');
+  });
+
+  it('404 = 没有机器/没开沙箱，返回空列表而不是抛错', async () => {
+    stubFetch({ ok: false, status: 404 });
+
+    await expect(fetchSandboxFiles(SESSION_ID)).resolves.toEqual({ items: [], truncated: false });
+  });
+
+  it('其余非 2xx 照旧上抛，由轮询合并层降级', async () => {
+    stubFetch({ ok: false, status: 502 });
+
+    await expect(fetchSandboxFiles(SESSION_ID)).rejects.toThrow('HTTP 502');
+  });
+
+  it('空值或形状不合法的 sessionId 不发请求', async () => {
+    const calls = stubFetch();
+
+    await expect(fetchSandboxFiles('')).resolves.toEqual({ items: [], truncated: false });
+    await expect(fetchSandboxFiles('not-a-session')).resolves.toEqual({ items: [], truncated: false });
+    expect(calls).toHaveLength(0);
+  });
+});
+
+describe('sandboxFileDownloadUrl', () => {
+  it('拼出带 session_id 与相对路径的下载地址（含中文与空格编码）', () => {
+    const url = sandboxFileDownloadUrl(SESSION_ID, '报告/a b.txt');
+
+    expect(url).toContain('/api/sandbox/files/download?');
+    expect(url).toContain(`session_id=${SESSION_ID}`);
+    expect(url).toContain('path=');
+    // 不裸奔原始中文/空格：按 query 语义解回来必须逐字符等于入参
+    expect(url).not.toContain('报告');
+    expect(new URLSearchParams(url.split('?')[1]).get('path')).toBe('报告/a b.txt');
+  });
+
+  it('id 形状不合法或路径为空时返回空串，不给一个点了会整页刷新的假链接', () => {
+    expect(sandboxFileDownloadUrl('', 'a.txt')).toBe('');
+    expect(sandboxFileDownloadUrl('not-a-session', 'a.txt')).toBe('');
+    expect(sandboxFileDownloadUrl(SESSION_ID, '')).toBe('');
+  });
+});
+
+describe('exportSandboxNow', () => {
+  it('POST 到 export-now 并解析成与 artifacts 同形状的产物清单', async () => {
+    const calls = stubFetch({
+      status: 200,
+      json: async () => ({
+        session_id: SESSION_ID,
+        lease_id: 'sbx_x',
+        state: 'ready',
+        artifacts: [
+          {
+            name: 'workspace.tar.gz',
+            size_bytes: 99,
+            download_url: 'https://storage.example/x.tar.gz',
+            expires_at: '2026-10-28T10:30:00Z',
+          },
+        ],
+      }),
+    });
+
+    const result = await exportSandboxNow(SESSION_ID);
+
+    expect(result.state).toBe('ready');
+    expect(result.artifacts).toHaveLength(1);
+    expect(calls[0].url).toBe(`/api/sandbox/export-now?session_id=${SESSION_ID}`);
+    expect(calls[0].init?.method).toBe('POST');
+  });
+
+  it('404/502 照旧上抛：调用方保留旧产物清单，不清空已有的可下载文件', async () => {
+    stubFetch({ ok: false, status: 404 });
+    await expect(exportSandboxNow(SESSION_ID)).rejects.toThrow('HTTP 404');
+
+    stubFetch({ ok: false, status: 502 });
+    await expect(exportSandboxNow(SESSION_ID)).rejects.toThrow('HTTP 502');
+  });
+
+  it('空值或形状不合法的 sessionId 不发请求，返回空清单', async () => {
+    const calls = stubFetch();
+
+    await expect(exportSandboxNow('')).resolves.toEqual({ state: null, artifacts: [] });
+    await expect(exportSandboxNow('not-a-session')).resolves.toEqual({ state: null, artifacts: [] });
+    expect(calls).toHaveLength(0);
+  });
+
+  it('导出请求用导出专用超时（比后端 300s 操作预算更长），不沿用轮询的 10s', async () => {
+    expect(SANDBOX_EXPORT_TIMEOUT_MS).toBeGreaterThan(300_000);
+    vi.useFakeTimers();
+    try {
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(
+          (_url: string, init?: RequestInit) =>
+            new Promise<never>((_resolve, reject) => {
+              init?.signal?.addEventListener('abort', () => reject(init.signal?.reason));
+            }),
+        ),
+      );
+
+      const pending = exportSandboxNow(SESSION_ID);
+      const rejected = expect(pending).rejects.toThrow('等待服务器响应超时');
+      await vi.advanceTimersByTimeAsync(SANDBOX_EXPORT_TIMEOUT_MS);
+      await rejected;
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 

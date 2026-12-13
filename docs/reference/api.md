@@ -1,6 +1,6 @@
 ---
 title: HTTP 端点目录
-description: 32 个 HTTP 端点的路径、鉴权、限流与请求响应模型字段，附最小 curl 走查。
+description: 35 个 HTTP 端点的路径、鉴权、限流与请求响应模型字段，附最小 curl 走查。
 ---
 
 # HTTP 端点目录
@@ -249,9 +249,12 @@ X-RateLimit-Reset: 12
 | GET | `/api/sandbox/status` | Cookie | 无 | query → `SandboxStatusResponse` | 该用户最近一条租约（含已销毁的）；从来没有过环境 404 |
 | GET | `/api/sandbox/artifacts` | Cookie | 无 | query → `SandboxArtifactsResponse` | 把 `artifact_uri` 翻成预签名直链；恒 200（沙箱关闭时 404） |
 | GET | `/api/sandbox/commands` | Cookie | 无 | query（含 `limit`/`offset`）→ `SandboxCommandsResponse` | 只读：当前用户全部租约的命令历史（联表租约按用户过滤），`created_at DESC, id DESC` 分页，默认 `limit=50`、上限 200；沙箱关闭时 404 |
+| POST | `/api/sandbox/export-now` | Cookie | 无 | query → `SandboxArtifactsResponse` | 立即导出：走与回收相同的导出路径并在成功后落键，失败降级返回当前已有产物清单（200）；无活动租约或沙箱关闭时 404 |
+| GET | `/api/sandbox/files` | Cookie | 无 | query（含可选 `path`）→ `SandboxFilesResponse` | 只读：活机器在工作目录（或 `path` 子目录）下的文件列表，`truncated` 表示不完整；无活动租约 200 空列表，路径逃逸 400，沙箱关闭时 404 |
+| GET | `/api/sandbox/files/download` | Cookie | 无 | query（含必填 `path`）→ 文件附件 | 只读下载单个活文件（上限 10 MB）：超限 413，不存在/无租约 404，其余失败 502，路径逃逸 400 |
 
-没有直接 exec 的端点：执行只经由 Agent 的工具调用。三个 GET 都要求 `?session_id=sess_...`（≤64 字符，模式与心跳一致），但它只校验形状、不参与查询：机器按用户分，谎报别人的 id 也只能查到自己的租约。
-`SANDBOX_ENABLED=false` 时状态、产物与命令端点返回 404 `未启用执行环境`。
+没有直接 exec 的端点：执行只经由 Agent 的工具调用。状态/产物/命令/文件/导出与下载都要求 `?session_id=sess_...`（≤64 字符，模式与心跳一致），但它只校验形状、不参与查询：机器按用户分，谎报别人的 id 也只能查到自己的租约。
+`SANDBOX_ENABLED=false` 时状态、产物、命令、文件、立即导出与下载端点返回 404 `未启用执行环境`；文件列表在已启用但无活动租约时是例外，返回 200 空列表。
 
 ### `SandboxHeartbeatRequest`
 
@@ -288,6 +291,16 @@ X-RateLimit-Reset: 12
 | `total` | int | 该用户命令总数（分页提示） |
 
 `SandboxCommandEntry` 字段：`seq`（租约内序号）、`command`（命令原文）、`exit_code` / `duration_ms` / `output_bytes`（可空，拿不到时为 `null`）、`output_head`（截断后的输出头，可空）、`truncated`（是否截断）、`created_at`。查询参数 `limit` 默认 50、上限 200，`offset` 默认 0。
+
+### `SandboxFilesResponse`
+
+| 字段 | 类型 | 含义 |
+| --- | --- | --- |
+| `session_id` | str | 请求里带的会话标识，仅回显 |
+| `items` | `SandboxFileItem[]` | 活机器上的文件；无活动租约、目录为空或枚举失败降级时为空数组 |
+| `truncated` | bool | 列表是否被条数上限（500 条）或 exec 采集上限截断过；为真时不是完整目录 |
+
+`SandboxFileItem` 三个字段：`path`（相对工作目录的路径）、`size_bytes`（字节大小）、`modified_at`（修改时间，可空）。查询参数 `path` 是可选的相对子路径（默认根目录），不能包含 `..` 段或以 `/` 开头，逃逸返回 400；下载端点的 `path` 必填且同口径，单文件上限 10 MB，响应带 `Content-Disposition: attachment`。
 
 ## sync（`app/api/sync.py`，prefix `/api/sync`）
 
@@ -653,7 +666,7 @@ curl -s -b cookie.txt 'http://127.0.0.1:8000/api/sync/pull?cursor=v1:0'
 - `app/api/chat.py` — 模型列表、SSE 对话、模型与思考等级校验
 - `app/api/capabilities.py` — 能力探针
 - `app/api/usage.py` — 本人用量（`/api/usage/me`）；全站汇总在 `app/api/admin.py`
-- `app/api/sandbox.py` — 心跳、状态、产物、命令历史
+- `app/api/sandbox.py` — 心跳、状态、产物、命令历史、立即导出、活文件列表与下载
 - `app/api/sync.py` — push / pull 与游标错误映射
 - `app/api/admin.py` — 提供商、模型、用户、角色
 - `app/api/ops.py` — 健康检查与指标

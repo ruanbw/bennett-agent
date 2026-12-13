@@ -39,6 +39,7 @@ from app.services.sandbox.base import (
     ExecResult,
     SandboxCapacityError,
     SandboxError,
+    SandboxFileList,
     SandboxHandle,
     SandboxSpec,
 )
@@ -170,6 +171,9 @@ class FakeProvider:
 
     async def get_file(self, ref: str, path: str, *, max_bytes: int, owner_tag=None) -> bytes:  # noqa: ANN001, ARG002
         return b""
+
+    async def list_files(self, ref: str, workdir: str, *, owner_tag=None):  # noqa: ANN001, ANN201, ARG002
+        return SandboxFileList()
 
     async def destroy(self, ref: str, *, owner_tag=None) -> None:  # noqa: ANN001, ARG002
         if self.destroy_delay:

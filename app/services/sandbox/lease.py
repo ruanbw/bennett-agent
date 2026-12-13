@@ -609,12 +609,17 @@ async def set_artifact_uri(session: AsyncSession, lease_id: str, artifact_uri: s
     不能等 `mark_destroyed` 才写：导出成功、`destroy` 报错（超时/5xx，但服务端可能已经删了）
     时，键只存在局部变量里；下一轮 `export_workspace` 因机器不存在返回 None，终态就会被写成
     `artifact_uri=None`，用户的计算结果还在桶里却再也签不出链接。
+
+    认的状态是 `OPEN_STATES`（含活动三态）：除了回收路径（`destroying` 时先落键），
+    活机器上的手动导出（`POST /api/sandbox/export-now`）也要把键写回这条还活着的租约，
+    否则导出的归档在桶里却没有任何一行能签出下载链接。`destroyed`/`failed` 是终态，
+    不再接受落键——已销毁租约的键由 `mark_destroyed` 一次写入。
     """
     await session.execute(
         update(SandboxLease)
         .where(
             SandboxLease.id == lease_id,
-            SandboxLease.state.in_((STATE_DESTROYING, STATE_DESTROY_FAILED)),
+            SandboxLease.state.in_(OPEN_STATES),
         )
         .values(artifact_uri=artifact_uri)
     )

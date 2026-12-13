@@ -27,13 +27,17 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 
 import {
+  exportSandboxNow,
   fetchSandboxArtifacts,
   fetchSandboxCommands,
+  fetchSandboxFiles,
   fetchSandboxStatus,
   type SandboxArtifact,
   type SandboxArtifactsResult,
   type SandboxCommand,
   type SandboxCommandsResult,
+  type SandboxFile,
+  type SandboxFilesResult,
   type SandboxStatus,
 } from '../../lib/sandbox';
 
@@ -47,11 +51,19 @@ export interface SandboxStatusState {
   artifacts: SandboxArtifact[];
   commands: SandboxCommand[];
   commandsTotal: number;
+  /** 活机器上的当前文件（只读）；失败降级为空列表，不挡其他区块。 */
+  files: SandboxFile[];
+  /** 文件列表是否被截断（不完整，界面据此明说只显示了部分）。 */
+  filesTruncated: boolean;
   /** 最近一次探测是否失败（成功即清空）。 */
   failed: boolean;
   /** 首次加载中（此时不该把「还没有环境」当成结论显示）。 */
   loading: boolean;
   refresh: () => void;
+  /** 立即导出进行中：按钮据此禁用防连点。 */
+  exporting: boolean;
+  /** 立即把活机器导出成产物；成功后刷新产物列表。失败保留旧清单，只记调试日志。 */
+  exportNow: () => Promise<void>;
 }
 
 /** 一次探测的结果，连同它属于哪个会话。 */
@@ -61,6 +73,8 @@ interface LoadedSnapshot {
   artifacts: SandboxArtifact[];
   commands: SandboxCommand[];
   commandsTotal: number;
+  files: SandboxFile[];
+  filesTruncated: boolean;
   failed: boolean;
 }
 
@@ -70,6 +84,8 @@ export interface SandboxProbe {
   artifacts: SandboxArtifactsResult | null;
   commands: SandboxCommand[];
   commandsTotal: number;
+  files: SandboxFile[];
+  filesTruncated: boolean;
   failed: boolean;
 }
 
@@ -89,7 +105,9 @@ export interface SandboxProbe {
  *
  * 命令历史是第三条只读来源：它失败只降级成空列表，**不参与** `failed` 判定——
  * 「状态查不到」与「命令查不到」是两件不同的事，后者不该让整个指示器变黄。
- * 第三参可选是为了旧调用（测试）不用为没传命令结果而改签名；不传时等同失败降级。
+ * 活文件列表是第四条只读来源，口径与命令一样（失败降级空列表、不参与 `failed`）；
+ * 「未启动」与「空目录」由面板结合状态那一块自己说，这个合并函数不背那个语义。
+ * 第三/四参可选是为了旧调用（测试）不用为没传结果而改签名；不传时等同失败降级。
  */
 export function mergeSandboxProbe(
   statusResult: { ok: true; value: SandboxStatus | null } | { ok: false },
@@ -98,6 +116,9 @@ export function mergeSandboxProbe(
     | { ok: false },
   commandsResult?:
     | { ok: true; value: SandboxCommandsResult }
+    | { ok: false },
+  filesResult?:
+    | { ok: true; value: SandboxFilesResult }
     | { ok: false },
 ): SandboxProbe {
   const artifacts = artifactsResult.ok ? artifactsResult.value : null;
@@ -108,12 +129,15 @@ export function mergeSandboxProbe(
   }
 
   const commands = commandsResult?.ok ? commandsResult.value : null;
+  const files = filesResult?.ok ? filesResult.value : null;
 
   return {
     status,
     artifacts,
     commands: commands?.commands ?? [],
     commandsTotal: commands?.total ?? 0,
+    files: files?.items ?? [],
+    filesTruncated: files?.truncated ?? false,
     failed: !statusResult.ok && !artifactsResult.ok,
   };
 }
@@ -125,10 +149,11 @@ export function mergeSandboxProbe(
  * 命令那条失败更是只降级成本块的空列表。
  */
 async function loadSandbox(sessionId: string): Promise<Omit<LoadedSnapshot, 'sessionKey'>> {
-  const [statusResult, artifactsResult, commandsResult] = await Promise.allSettled([
+  const [statusResult, artifactsResult, commandsResult, filesResult] = await Promise.allSettled([
     fetchSandboxStatus(sessionId),
     fetchSandboxArtifacts(sessionId),
     fetchSandboxCommands(sessionId),
+    fetchSandboxFiles(sessionId),
   ]);
 
   if (statusResult.status === 'rejected') {
@@ -139,6 +164,9 @@ async function loadSandbox(sessionId: string): Promise<Omit<LoadedSnapshot, 'ses
   }
   if (commandsResult.status === 'rejected') {
     console.debug('查询我的电脑命令历史失败:', commandsResult.reason);
+  }
+  if (filesResult.status === 'rejected') {
+    console.debug('查询我的电脑当前文件失败:', filesResult.reason);
   }
 
   const merged = mergeSandboxProbe(
@@ -151,6 +179,7 @@ async function loadSandbox(sessionId: string): Promise<Omit<LoadedSnapshot, 'ses
     commandsResult.status === 'fulfilled'
       ? { ok: true, value: commandsResult.value }
       : { ok: false },
+    filesResult.status === 'fulfilled' ? { ok: true, value: filesResult.value } : { ok: false },
   );
 
   return {
@@ -158,6 +187,8 @@ async function loadSandbox(sessionId: string): Promise<Omit<LoadedSnapshot, 'ses
     artifacts: merged.artifacts?.artifacts ?? [],
     commands: merged.commands,
     commandsTotal: merged.commandsTotal,
+    files: merged.files,
+    filesTruncated: merged.filesTruncated,
     failed: merged.failed,
   };
 }
@@ -177,6 +208,9 @@ export function useSandboxStatus(
   const [attempt, setAttempt] = useState(0);
   /** 上一次请求的会话 id：切会话时用来丢弃在途结果。 */
   const requestSessionRef = useRef<string | null>(null);
+  const [exporting, setExporting] = useState(false);
+  /** 导出进行中的同步防重入：state 更新是异步的，连点两次时第二次还读到旧值。 */
+  const exportingRef = useRef(false);
 
   const sessionKey = sessionId ?? '';
   const probing = Boolean(sessionId) && enabled;
@@ -221,13 +255,51 @@ export function useSandboxStatus(
     setAttempt((value) => value + 1);
   }, []);
 
+  /**
+   * 立即导出：成功后先把响应里的产物清单写进当前快照（立刻可见），再触发一次常规
+   * 轮询对齐服务端落键后的状态。失败只记调试日志并保留旧清单——这次导出已经是
+   * 尽力而为，界面不该为了一个可选动作清空已有的可下载产物。
+   * 导出本身幂等（同键覆盖），这里的防重入只是省掉一次重复打包的无谓开销。
+   */
+  const exportNow = useCallback(async (): Promise<void> => {
+    if (!sessionId || !enabled || exportingRef.current) return;
+    exportingRef.current = true;
+    setExporting(true);
+    try {
+      const result = await exportSandboxNow(sessionId);
+      if (requestSessionRef.current === sessionId) {
+        setLoaded((prev) =>
+          prev && prev.sessionKey === sessionId
+            ? {
+                ...prev,
+                artifacts: result.artifacts,
+                status:
+                  prev.status ??
+                  (result.state ? { state: result.state, expires_at: null, artifact_uri: null } : prev.status),
+              }
+            : prev,
+        );
+      }
+      refresh();
+    } catch (err) {
+      console.debug('沙箱立即导出失败:', err);
+    } finally {
+      exportingRef.current = false;
+      setExporting(false);
+    }
+  }, [sessionId, enabled, refresh]);
+
   return {
     status: fresh ? loaded.status : null,
     artifacts: fresh ? loaded.artifacts : [],
     commands: fresh ? loaded.commands : [],
     commandsTotal: fresh ? loaded.commandsTotal : 0,
+    files: fresh ? loaded.files : [],
+    filesTruncated: fresh ? loaded.filesTruncated : false,
     failed: fresh ? loaded.failed : false,
     loading: probing && !fresh,
     refresh,
+    exporting,
+    exportNow,
   };
 }

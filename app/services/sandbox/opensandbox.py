@@ -7,7 +7,9 @@ exit_code==-1 + CommandExecError 而非抛异常，必须翻成 `timed_out=True`
 from __future__ import annotations
 
 import contextlib
+import shlex
 import time
+from datetime import datetime, timezone
 from typing import Any
 
 from opensandbox import Sandbox
@@ -20,9 +22,13 @@ from opensandbox.models.execd import ExecutionHandlers, RunCommandOpts
 from app.config import settings
 from app.services.sandbox.base import (
     MAX_EXEC_TIMEOUT_S,
+    MAX_FILE_LIST_ENTRIES,
     ExecResult,
     SandboxCapacityError,
     SandboxError,
+    SandboxFileEntry,
+    SandboxFileList,
+    SandboxFileTooLarge,
     SandboxHandle,
     SandboxNotFound,
     SandboxSpec,
@@ -118,6 +124,57 @@ def _memory_spec(memory_mb: int) -> str:
     if memory_mb % 1024 == 0:
         return f"{memory_mb // 1024}Gi"
     return f"{memory_mb}Mi"
+
+
+def _parse_file_list(
+    stdout: str,
+    root: str,
+    *,
+    output_truncated: bool = False,
+    limit: int = MAX_FILE_LIST_ENTRIES,
+) -> SandboxFileList:
+    """把 `find -printf '%s\\t%T@\\t%P\\n'` 的输出解析成相对 `root` 的条目（纯函数）。
+
+    坏行跳过而不是整批失败：采集层截断时头尾拼接处会出现半截行，输出里混进一行没解析
+    对不该让其余文件一起消失。`%P` 给的是相对起始目录的路径；兼容绝对路径写法（老命令/
+    替身喂数时根目录拼成绝对路径），但绝对路径不在 `root` 下一律跳过——枚举结果不许把
+    工作目录外的路径带出去。`output_truncated`（exec 采集层丢过中间输出）原样透传成
+    `truncated`：那时返回的只是头+尾两段，声称完整就是撒谎。
+    """
+    root_clean = root.rstrip("/")
+    entries: list[SandboxFileEntry] = []
+    truncated = output_truncated
+    for line in (stdout or "").splitlines():
+        parts = line.split("\t", 2)
+        if len(parts) != 3:
+            continue
+        size_text, mtime_text, raw_path = parts
+        try:
+            size = int(size_text.strip())
+        except ValueError:
+            continue
+        if size < 0:
+            continue
+        path = raw_path.strip()
+        if path.startswith("./"):
+            path = path[2:]
+        if path.startswith("/"):
+            prefix = f"{root_clean}/"
+            if not path.startswith(prefix):
+                continue
+            path = path[len(prefix) :]
+        if not path or ".." in path.split("/"):
+            continue
+        modified_at: datetime | None = None
+        try:
+            modified_at = datetime.fromtimestamp(float(mtime_text.strip()), tz=timezone.utc)
+        except (ValueError, OverflowError, OSError):
+            modified_at = None
+        if len(entries) >= limit:
+            truncated = True
+            continue
+        entries.append(SandboxFileEntry(path=path, size_bytes=size, modified_at=modified_at))
+    return SandboxFileList(entries=tuple(entries), truncated=truncated)
 
 
 class OpenSandboxProvider:
@@ -297,8 +354,39 @@ class OpenSandboxProvider:
         if len(raw) > max_bytes:
             # 不静默截断：截断的 JSON / 二进制会让模型在一个坏文件上继续推理。
             # 文案写「至少」：真实大小从没下载过，len(raw) 只是我们取回的那 max_bytes+1 字节。
-            raise SandboxError(f"文件过大：至少 {len(raw)} 字节，超过上限 {max_bytes} 字节。")
+            # 专用子类让 HTTP 层能映射 413（基类路径照常把它当作普通沙箱失败）。
+            raise SandboxFileTooLarge(
+                f"文件过大：至少 {len(raw)} 字节，超过上限 {max_bytes} 字节。",
+                size_bytes=len(raw),
+                max_bytes=max_bytes,
+            )
         return raw
+
+    async def list_files(
+        self, ref: str, workdir: str, *, owner_tag: str | None = None
+    ) -> SandboxFileList:
+        """在 `workdir` 下只读枚举文件，走既有 exec 通道、命令由服务端拼死。
+
+        路径注入面堵法：目录只能是绝对路径（调用方传 `settings.sandbox_workdir` 拼出的
+        目录，相对路径直接拒），拼命令时 `shlex.quote` 整段目录，剥离 shell 元字符的
+        解释空间；`find` 的其余参数写死，只多了 `head` 封顶行数。目录不存在/为空时
+        `find` 的 stderr 被丢掉、stdout 为空，按契约返回空列表（不区分两者）。
+        exec 的工作目录不跟随被枚举目录：`find` 用绝对路径，目录不存在时也不会让
+        execd 的 chdir 先一步失败、把「空目录」说成「环境坏了」。
+        """
+        if not workdir.startswith("/"):
+            raise SandboxError("列文件失败：工作目录必须是绝对路径。")
+        command = (
+            f"find {shlex.quote(workdir)} -type f -printf '%s\\t%T@\\t%P\\n' "
+            f"2>/dev/null | head -n {MAX_FILE_LIST_ENTRIES + 1}"
+        )
+        result = await self.exec(ref, command, timeout_s=30, owner_tag=owner_tag)
+        # `_parse_file_list` 里超限行数也会把 truncated 置真；采集截断/超时同理。
+        return _parse_file_list(
+            result.stdout,
+            workdir,
+            output_truncated=result.output_truncated or result.timed_out,
+        )
 
     async def destroy(self, ref: str, *, owner_tag: str | None = None) -> None:
         """幂等：机器已经不在时正常返回（回收循环会重复调用）。"""

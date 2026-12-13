@@ -29,10 +29,16 @@ import {
   describeCommandDuration,
   describeCommandExitCode,
   describeCommandTime,
+  describeFileCount,
+  describeFileEmpty,
+  describeFileModified,
+  describeFileSize,
   describeSandboxStatus,
+  formatSandboxFilePath,
+  isSandboxMachineActive,
   truncateCommand,
 } from './view';
-import type { SandboxArtifact, SandboxCommand } from '../../lib/sandbox';
+import type { SandboxArtifact, SandboxCommand, SandboxFile } from '../../lib/sandbox';
 
 const NOW = Date.parse('2026-10-28T10:00:00Z');
 
@@ -59,12 +65,24 @@ const command = (overrides: Partial<SandboxCommand> = {}): SandboxCommand => ({
 
 const status = (state: string) => ({ state, expires_at: null, artifact_uri: null });
 
+const file = (overrides: Partial<SandboxFile> = {}): SandboxFile => ({
+  path: 'data/report.csv',
+  size_bytes: 2048,
+  modified_at: '2026-10-28T10:05:00',
+  ...overrides,
+});
+
 /** 渲染面板内容（弹层里的那一块）。 */
 function renderPanel({
   view = describeSandboxStatus(status('ready')),
   artifacts = [] as SandboxArtifact[],
   commands = [] as SandboxCommand[],
   commandsTotal,
+  files = [] as SandboxFile[],
+  filesTruncated = false,
+  fileDownloadUrl,
+  exporting = false,
+  onExportNow,
   loading = false,
   onRefresh,
 }: {
@@ -72,6 +90,11 @@ function renderPanel({
   artifacts?: SandboxArtifact[];
   commands?: SandboxCommand[];
   commandsTotal?: number;
+  files?: SandboxFile[];
+  filesTruncated?: boolean;
+  fileDownloadUrl?: (path: string) => string;
+  exporting?: boolean;
+  onExportNow?: () => void;
   loading?: boolean;
   onRefresh?: () => void;
 } = {}) {
@@ -81,6 +104,12 @@ function renderPanel({
       artifacts,
       commands,
       commandsTotal,
+      files,
+      filesTruncated,
+      fileDownloadUrl:
+        fileDownloadUrl ?? ((path: string) => `/api/sandbox/files/download?session_id=sess_x&path=${encodeURIComponent(path)}`),
+      exporting,
+      onExportNow,
       now: NOW,
       loading,
       onRefresh,
@@ -481,5 +510,175 @@ describe('mergeSandboxProbe：两条请求互相降级', () => {
 
     expect(merged.commands).toEqual([]);
     expect(merged.commandsTotal).toBe(0);
+  });
+
+  it('文件成功时原样带上列表与截断标记', () => {
+    const merged = mergeSandboxProbe(
+      { ok: true, value: ready },
+      { ok: true, value: { state: 'ready', artifacts: [] } },
+      { ok: true, value: { commands: [], total: 0 } },
+      { ok: true, value: { items: [file()], truncated: true } },
+    );
+
+    expect(merged.files).toHaveLength(1);
+    expect(merged.filesTruncated).toBe(true);
+    expect(merged.failed).toBe(false);
+  });
+
+  it('文件失败只降级成空列表：不挡状态与产物，不算整体探测失败', () => {
+    const merged = mergeSandboxProbe(
+      { ok: true, value: ready },
+      { ok: true, value: { state: 'ready', artifacts: artifactList } },
+      { ok: true, value: { commands: [command()], total: 1 } },
+      { ok: false },
+    );
+
+    expect(merged.files).toEqual([]);
+    expect(merged.filesTruncated).toBe(false);
+    expect(merged.commands).toHaveLength(1);
+    expect(merged.artifacts?.artifacts).toHaveLength(1);
+    expect(merged.failed).toBe(false);
+  });
+
+  it('不传文件结果时等同降级为空列表（旧调用不变）', () => {
+    const merged = mergeSandboxProbe(
+      { ok: true, value: ready },
+      { ok: true, value: { state: 'ready', artifacts: [] } },
+    );
+
+    expect(merged.files).toEqual([]);
+    expect(merged.filesTruncated).toBe(false);
+  });
+});
+
+describe('当前文件纯函数', () => {
+  it('机器活跃判定：ready/paused/provisioning 为真，其余为假', () => {
+    expect(isSandboxMachineActive('ready')).toBe(true);
+    expect(isSandboxMachineActive('paused')).toBe(true);
+    expect(isSandboxMachineActive('provisioning')).toBe(true);
+    expect(isSandboxMachineActive('destroyed')).toBe(false);
+    expect(isSandboxMachineActive('destroying')).toBe(false);
+    expect(isSandboxMachineActive('failed')).toBe(false);
+    expect(isSandboxMachineActive(null)).toBe(false);
+    expect(isSandboxMachineActive(undefined)).toBe(false);
+    expect(isSandboxMachineActive('migrating')).toBe(false);
+  });
+
+  it('相对路径展示：压掉 ./、重复斜杠与尾斜杠，普通路径原样', () => {
+    expect(formatSandboxFilePath('a/b.txt')).toBe('a/b.txt');
+    expect(formatSandboxFilePath('./a//b.txt/')).toBe('a/b.txt');
+    expect(formatSandboxFilePath('a/./b')).toBe('a/b');
+    expect(formatSandboxFilePath('')).toBe('');
+  });
+
+  it('大小格式化与产物共用同一套读法', () => {
+    expect(describeFileSize(0)).toBe('空文件');
+    expect(describeFileSize(2048)).toBe('2 KB');
+    expect(describeFileSize(-1)).toBe('未知大小');
+  });
+
+  it('修改时间：本地「月日 时:分」，拿不到返回空串', () => {
+    expect(describeFileModified('2026-10-28T10:05:00')).toBe('10月28日 10:05');
+    expect(describeFileModified(null)).toBe('');
+    expect(describeFileModified(undefined)).toBe('');
+    expect(describeFileModified('not-a-date')).toBe('');
+  });
+
+  it('数量提示：截断时明说仅部分', () => {
+    expect(describeFileCount([file(), file()])).toBe('2 个文件');
+    expect(describeFileCount([file()], true)).toBe('1 个文件（仅部分）');
+    expect(describeFileCount([])).toBe('暂无文件');
+  });
+
+  it('空态两句互不冒充：未启动说未启动，活着但空说还没生成', () => {
+    expect(describeFileEmpty(false)).toContain('执行环境未启动');
+    expect(describeFileEmpty(true)).toContain('还没有文件');
+    expect(describeFileEmpty(true)).not.toContain('未启动');
+  });
+
+  it('describeSandboxStatus 把活跃状态带进 view，文件区块据此选空态', () => {
+    expect(describeSandboxStatus(status('ready')).machineActive).toBe(true);
+    expect(describeSandboxStatus(status('destroyed')).machineActive).toBe(false);
+    expect(describeSandboxStatus(null).machineActive).toBe(false);
+  });
+});
+
+describe('SandboxPanelContent 当前文件区块与立即导出', () => {
+  it('列出活文件（路径、大小、修改时间）并给本站下载链接', () => {
+    const html = renderPanel({ files: [file()] });
+
+    expect(html).toContain('当前文件');
+    expect(html).toContain('1 个文件');
+    expect(html).toContain('data/report.csv');
+    expect(html).toContain('2 KB');
+    expect(html).toContain('10月28日 10:05');
+    expect(html).toContain('/api/sandbox/files/download?session_id=sess_x&amp;path=data%2Freport.csv');
+    expect(html).toContain('aria-label="下载 data/report.csv"');
+  });
+
+  it('截断时明说只显示了部分文件', () => {
+    const html = renderPanel({ files: [file()], filesTruncated: true });
+
+    expect(html).toContain('1 个文件（仅部分）');
+    expect(html).toContain('只显示了部分文件');
+  });
+
+  it('机器活着但没有文件时是活文件自己的空态，不冒充产物空态', () => {
+    const html = renderPanel({ files: [], artifacts: [] });
+
+    expect(html).not.toContain('执行环境未启动，启动后可浏览文件');
+    expect(html).toContain('还没有文件');
+    expect(html).toContain('还没有产出文件');
+    expect(html).toContain('点「立即导出」');
+  });
+
+  it('机器未启动时文件区块说未启动，与产物空态并列存在', () => {
+    const html = renderPanel({ files: [], artifacts: [], view: describeSandboxStatus(null) });
+
+    expect(html).toContain('执行环境未启动，启动后可浏览文件');
+    expect(html).toContain('还没有产出文件');
+  });
+
+  it('已回收机器同样说未启动（文件列表为空但机器曾经存在过）', () => {
+    const html = renderPanel({ files: [], view: describeSandboxStatus(status('destroyed')) });
+
+    expect(html).toContain('执行环境未启动，启动后可浏览文件');
+  });
+
+  it('产物空态指向立即导出（新能力已上线，不在等回收）', () => {
+    const html = renderPanel({ artifacts: [] });
+
+    expect(html).toContain('还没有产出文件');
+    expect(html).toContain('立即导出');
+    expect(html).toContain('回收时自动导出');
+  });
+
+  it('「立即导出」按钮在产物区块旁；进行中禁用防连点', () => {
+    // 刷新按钮无回调时也会 disabled，所以两个按钮都给回调后才断言 idle 全站无 disabled
+    const idle = renderPanel({ onExportNow: vi.fn(), onRefresh: vi.fn() });
+    expect(idle).toContain('立即导出');
+    expect(idle).not.toContain('disabled=""');
+
+    const busy = renderPanel({ onExportNow: vi.fn(), onRefresh: vi.fn(), exporting: true });
+    expect(busy).toContain('disabled=""');
+  });
+
+  it('没有可导出回调或机器未启动时导出按钮禁用', () => {
+    expect(renderPanel({})).toContain('disabled=""');
+    expect(renderPanel({ onExportNow: vi.fn(), view: describeSandboxStatus(null) })).toContain('disabled=""');
+  });
+
+  it('没有下载地址拼装函数时文件行渲染不可点的下载占位而不是假链接', () => {
+    const html = renderToStaticMarkup(
+      createElement(SandboxPanelContent, {
+        view: describeSandboxStatus(status('ready')),
+        artifacts: [],
+        files: [file()],
+        now: NOW,
+      }),
+    );
+
+    expect(html).toContain('aria-disabled="true"');
+    expect(html).not.toContain('/files/download');
   });
 });
