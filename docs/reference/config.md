@@ -152,6 +152,7 @@ Redis 故障时的行为由限流那两个字段决定（见下一节），缓�
 | 变量 | 类型 | 默认值 | 说明 |
 | --- | --- | --- | --- |
 | `CHAT_RATE_LIMIT_PER_MINUTE` | int | `30` | 单个**账号**每分钟的对话/标题请求数（≥0，0 = 不限流）。 |
+| `USAGE_MONTHLY_TOKEN_BUDGET_PER_USER` | int | `0` | 单个用户每个自然月（UTC）的 token 预算（≥0，0 = 不限制）。口径是账本 `prompt_tokens + completion_tokens`（计费口径），`cache_read_tokens` 是 prompt 子集不重复计。全局一个数、不按角色分级，`superadmin` 豁免；只在对话入口的下一轮开始前拦截（在飞轮次可冲过预算，不做流中途掐断），标题/建议等内部调用不拦。后端「系统配置」里可改，改完对新请求立刻生效。 |
 | `AUTH_RATE_LIMIT_PER_MINUTE` | int | `10` | 单个**来源 IP** 每分钟的登录 / 注册请求数（≥0）。登录与注册各自一个桶（桶名取路径末段，`app/api/rate_limit.py:401`）。 |
 | `CHANGE_PASSWORD_RATE_LIMIT_PER_MINUTE` | int | `5` | 单个**账号**每分钟的改密请求数（≥0）。每次校验当前密码都是一次 Argon2 计算（`app/api/auth.py:147`）。 |
 | `ACCOUNT_LOGIN_FAILURE_LIMIT_PER_HOUR` | int | `20` | 单个**账号**每小时允许的登录失败次数（≥0，0 = 不限）。按 IP 的桶换个出口就能绕过，分布式凭据填充只能按账号拦（ASVS 2.2.1 的上限是每小时 100 次，这里更严）。只在失败分支累加，所以正确密码永远能登录，被锁住的只是「继续猜」；超限返回 429 带 `Retry-After`。 |

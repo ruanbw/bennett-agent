@@ -431,8 +431,10 @@ Redis 不可用时的三种降级都会告警并计入 `redis_unavailable_total`
    跨进程的写入唤不醒等待方，只会静默等到超时。需要换成 Redis pub/sub。
 6. **沙箱隔离强度取决于 provider**。本地是 Docker 运行时，生产是 K8s + Firecracker；
    `prompt-lab` 的沙箱只是解释器，不测隔离强度。
-7. **限流不是配额系统**。默认 30 次/分钟挡的是失控客户端，不是成本控制；
-   上游额度仍需靠提供商侧的配额与账单。
+7. **限流不是配额系统，月度预算只是可选兜底**。默认 30 次/分钟挡的是失控客户端；
+   `USAGE_MONTHLY_TOKEN_BUDGET_PER_USER` 可按自然月（UTC）在下一轮对话开始前拦截已超限的用户
+   （账本 `prompt+completion` 口径，默认 0 不限制，`superadmin` 豁免，在飞轮次可冲过预算），
+   但这仍不是按提供商价格计费的配额系统，上游额度与账单仍需靠提供商侧的配额。
 8. **`AUTH_SECRET` 轮换有代价**。已加密的 API Key 全部需要重填，
    旧明文行不受影响。
 9. **注册默认开放**。私有部署必须设 `REGISTRATION_ENABLED=false`，

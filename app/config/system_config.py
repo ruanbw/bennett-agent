@@ -171,6 +171,8 @@ _SPEC_TABLE: tuple[tuple[str, tuple[_Entry, ...]], ...] = (
         "limits",
         (
             _Entry("CHAT_RATE_LIMIT_PER_MINUTE", "对话限流（次/分钟）"),
+            # 每轮对话开始前现读 settings，改完对新请求立刻生效，不需要重启。
+            _Entry("USAGE_MONTHLY_TOKEN_BUDGET_PER_USER", "月度 token 预算（每用户）"),
             _Entry("AUTH_RATE_LIMIT_PER_MINUTE", "认证限流（次/分钟）"),
             _Entry("ACCOUNT_LOGIN_FAILURE_LIMIT_PER_HOUR", "账号登录失败上限（次/小时）"),
             _Entry("ATTACHMENT_RATE_LIMIT_PER_MINUTE", "上传限流（次/分钟）"),

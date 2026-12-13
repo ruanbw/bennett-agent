@@ -1,7 +1,8 @@
 """用量账本服务：把一轮的真实用量落库，并按月汇总供读取接口使用。
 
 与进程内计数器（`chat_service._record_token_usage`）并列调用、互不替代：
-计数器是进程内观测（重启归零、没有用户维度），账本是权威记录。
+计数器是进程内观测（重启归零、没有用户维度），账本是权威记录。按月汇总
+（`summarize_*`）供读取接口使用，`get_month_spend` 供对话入口的月度预算拦截读当月已用。
 落库是 **best-effort**：已完成的对话轮次绝不能因为记账失败而失败——
 本模块的写入函数吞掉一切数据库异常只记日志，调用方无需再包一层 try。
 （`CancelledError` 除外：客户端断开时必须原样上抛，否则取消语义被吞掉。）
@@ -158,6 +159,36 @@ def _totals_from_row(row) -> TokenTotals:  # noqa: ANN001
 
 def _window_conditions(start: datetime, end: datetime):
     return (UsageLedger.created_at >= start, UsageLedger.created_at < end)
+
+
+async def get_month_spend(
+    session: AsyncSession,
+    user_id: uuid.UUID,
+    start: datetime,
+    end: datetime,
+) -> int:
+    """某用户在 `[start, end)` 内的已用 token 总量：`prompt_tokens + completion_tokens`。
+
+    这是月度预算拦截的判据（见 `app/api/chat.py` 的 `enforce_monthly_token_budget`），
+    口径与汇总端点同源、与 `USAGE_MONTHLY_TOKEN_BUDGET_PER_USER` 的说明一致：
+    `prompt_tokens` 是计费口径（本轮所有请求的 prompt 之和），`completion_tokens`
+    是输出之和；`cache_read_tokens` 是 prompt 的子集、加进来就是双计，刻意不加；
+    `context_tokens` 是单轮快照不可累加，同样不在内。没落过账的月份 `SUM` 为 NULL，
+    coalesce 兜成 0。单条语句，条件形状与 `summarize_user_month` 相同，命中
+    `(user_id, created_at)` 索引的前缀范围扫描。
+    """
+    conditions = (UsageLedger.user_id == user_id, *_window_conditions(start, end))
+    row = (
+        await session.execute(
+            select(
+                func.coalesce(
+                    func.sum(UsageLedger.prompt_tokens + UsageLedger.completion_tokens),
+                    0,
+                )
+            ).where(*conditions)
+        )
+    ).one()
+    return _as_int(row[0])
 
 
 async def summarize_user_month(

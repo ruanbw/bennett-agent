@@ -120,6 +120,26 @@ def test_enum_choices_come_from_the_literal_and_put_the_default_first():
     assert GUARD_MODE.choices[0] == Settings.model_fields[GUARD_MODE.field].default
 
 
+def test_monthly_token_budget_is_registered_as_a_hot_tunable_limit():
+    """月度预算必须落在「限流与配额」组且改完立刻生效（每轮现读，不标 restart_required）。
+
+    默认 0 = 不限制、负数被 `ge=0` 挡下：这两条是后台保存路径的唯一校验，
+    `coerce` 与启动加载共用，所以在这里锁住就等于锁住了两条路径。
+    """
+    spec = SPEC_BY_KEY["USAGE_MONTHLY_TOKEN_BUDGET_PER_USER"]
+
+    assert spec.group == "limits"
+    assert spec.field == "usage_monthly_token_budget_per_user"
+    assert spec.kind == "int"
+    assert spec.default == 0
+    assert spec.default_text == "0"
+    assert not spec.restart_required
+    assert coerce(spec, "100000") == 100000
+    assert coerce(spec, "0") == 0
+    with pytest.raises(SystemConfigError):
+        coerce(spec, "-1")
+
+
 def test_numeric_bounds_are_read_from_the_field_definition():
     """边界只能有一个来源：字段上的 `Field(ge=/gt=/le=/lt=)`。"""
     assert SANDBOX_CPU.minimum == 0  # 字段上是 gt=0

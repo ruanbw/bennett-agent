@@ -12,7 +12,8 @@ from sse_starlette.sse import EventSourceResponse
 
 from app.api.rate_limit import inflight_stream_slot, make_limiter, too_many
 from app.config import settings
-from app.db import User
+from app.db import User, async_session_maker
+from app.roles import Role
 from app.schemas.chat import (
     ChatRequest,
     ModelListResponse,
@@ -25,6 +26,7 @@ from app.services.agent_factory import normalize_reasoning_effort
 from app.services.auth import current_active_user
 from app.services.chat_service import generate_start_suggestions, generate_title_from_prompt, stream_chat_events
 from app.services.model_service import ChatModelSnapshot, fetch_available_models, resolve_chat_model
+from app.services.usage_ledger import get_month_spend, month_range
 
 router = APIRouter(prefix="/api", tags=["chat"])
 
@@ -120,6 +122,46 @@ async def enforce_chat_rate_limit(user: User = Depends(current_active_user)) -> 
     if not allowed:
         # 限流器不是全局单例，too_many 自己拿不到配额，不显式传就不会发 X-RateLimit-Limit。
         raise too_many(retry_after, limit=get_chat_limiter().limit)
+
+
+async def enforce_monthly_token_budget(
+    user: User,
+    *,
+    session_factory=None,  # noqa: ANN001 - async_session_maker 或其替身，须返回异步上下文管理器
+) -> None:
+    """月度 token 预算：当月已用达到预算就拒绝本轮（429），在解析模型之前拦下。
+
+    只挂在用户对话入口（`chat_stream` 首行，限流依赖之后）：
+
+    - 预算为 0（默认）直接返回：不开 session、不查账本，未启用预算时本检查零开销、
+      行为与之前一致。查账本用一条短命自有 session，查完即关，绝不能用请求级 session
+      挂着整个 SSE 流（那会把连接池的一条连接占到流结束）；
+    - `superadmin` 豁免：运营账号要始终能进对话排查问题，被自己的预算锁在门外是最难受的
+      故障形态。按 `role` 解析等级（唯一权限判据），不读派生的 `is_superuser`——
+      与 `current_admin` 同理，镜像漏同步一次就会误拦超管；
+    - 已知取舍：在飞的一轮可能把当月用量冲过预算，这里只保证「下一轮开始前」生效，
+      不做流中途掐断（与限流的定位一致）；标题生成、起步建议等内部模型调用不在拦截
+      范围，只拦用户对话入口。查账本失败直接上抛：紧接着的模型解析同样要读库，
+      库不可用时它也会失败，不会多挡一条本来能走的路。
+
+    拒绝走 `HTTPException` 而不是 SSE `error` 事件：本检查在响应头发出之前，与同端点
+    前置拒绝（`resolve_request_model` 的 400/503）同一形状；流开始后状态码已定，
+    超限就只能变成 200 + 断流。
+    """
+    budget = settings.usage_monthly_token_budget_per_user
+    if budget <= 0:
+        return
+    if Role.parse(getattr(user, "role", None)) >= Role.SUPERADMIN:
+        return
+    start, end, _label = month_range(None)
+    factory = session_factory if session_factory is not None else async_session_maker
+    async with factory() as session:
+        spend = await get_month_spend(session, user.id, start, end)
+    if spend >= budget:
+        raise HTTPException(
+            status_code=429,
+            detail=f"本月 token 用量已达上限（预算 {budget}），请联系管理员调整额度或下月再试。",
+        )
 
 
 def to_sse_frame(event: ChatEvent) -> ServerSentEvent:
@@ -222,6 +264,9 @@ async def generate_suggestions(
 )
 async def chat_stream(request: ChatRequest, user: User = Depends(current_active_user)):  # noqa: B008
     """逐字返回思考过程、工具调用与生成内容；客户端无状态上传完整历史，服务端不留会话状态。"""
+    # 月度预算在解析模型/开流之前拦（限流依赖已在上面先跑）：已超限时连一次模型解析
+    # 都不做。前置拒绝走 HTTPException，与下面 resolve_request_model 的 400/503 同一形状。
+    await enforce_monthly_token_budget(user)
     snapshot = await resolve_request_model(request.model)
     validate_reasoning_effort(snapshot, request.reasoning_effort)
 

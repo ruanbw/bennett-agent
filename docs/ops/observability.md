@@ -97,7 +97,9 @@ curl -s http://127.0.0.1:8000/api/metrics | head -20
 
 落库是 **best-effort**：写失败（库抖动、约束冲突）只记日志（`用量落账本失败`），绝不让已完成的对话轮次失败 interval，`usage` 事件与 `done` 照常下发。上游没回 usage 的轮次与计数器一样整轮跳过、不补 0 行；没有登录身份的非 HTTP 调用没有用户可归因，直接不落账。
 
-读取：用户查自己用 `GET /api/usage/me?month=YYYY-MM`（不传为当前月 UTC，返回合计与按模型拆分），管理员查全站用 `GET /api/admin/usage/summary`（同口径，另带按用户拆分）。注意限流仍不是配额系统：账本目前只记账与汇总，不做预算拦截（见 [安全设计](../design/security.md) 的已知限制）。
+读取：用户查自己用 `GET /api/usage/me?month=YYYY-MM`（不传为当前月 UTC，返回合计与按模型拆分），管理员查全站用 `GET /api/admin/usage/summary`（同口径，另带按用户拆分）。
+
+预算拦截：配置 `USAGE_MONTHLY_TOKEN_BUDGET_PER_USER` 大于 0 后，每轮用户对话在解析模型之前先查当月 `prompt+completion` 合计（`get_month_spend`，同一自然月窗口），已用达到预算就以 429 拒绝本轮；预算为 0 时短路放行、不查账本，`superadmin` 豁免。拦截只保证下一轮开始前生效——在飞的一轮可冲过预算，不做流中途掐断，标题生成等内部模型调用也不拦（见 [安全设计](../design/security.md) 的已知限制）。
 
 ## 请求关联 ID
 

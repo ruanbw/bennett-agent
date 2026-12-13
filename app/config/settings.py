@@ -364,6 +364,18 @@ class Settings(BaseSettings):
         ge=0,
         description="单个**账号**每分钟可发起的对话/标题请求数；0 表示不限流。",
     )
+    usage_monthly_token_budget_per_user: int = Field(
+        default=0,
+        ge=0,
+        description=(
+            "单个用户每个自然月（UTC，与用量账本 `month_range` 同一窗口）允许消耗的 token 总量上限，"
+            "口径是账本的 `prompt_tokens + completion_tokens`（计费口径的 prompt，不是单轮快照的 "
+            "`context_tokens`）。`cache_read_tokens` 是 prompt 的子集，不重复计入。"
+            "0 表示不限制（默认，行为与未启用预算时一致）。全局一个数，不按角色分级；"
+            "`superadmin` 豁免拦截（运营账号需要始终可用）。只在用户对话入口、下一轮开始前检查："
+            "在飞的一轮可能把当月用量冲过预算，不做流中途掐断，标题生成等内部模型调用也不拦。"
+        ),
+    )
     auth_rate_limit_per_minute: int = Field(
         default=10,
         ge=0,

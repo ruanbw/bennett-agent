@@ -19,9 +19,10 @@ from fastapi import HTTPException
 
 from app import server
 from app.api import admin as admin_api
+from app.api import chat as chat_api
 from app.api import usage as usage_api
 from app.db import UsageLedger
-from app.schemas.chat import ChatMessage
+from app.schemas.chat import ChatMessage, ChatRequest
 from app.services import chat_service, usage_ledger
 from app.services.auth import current_admin
 from app.services.usage import TurnUsage
@@ -30,6 +31,7 @@ from app.services.usage_ledger import (
     TokenTotals,
     UserMonthSummary,
     UserUsage,
+    get_month_spend,
     month_range,
     record_turn_usage,
     summarize_admin_month,
@@ -259,6 +261,47 @@ async def test_summarize_user_month_shapes_totals_and_by_model():
         sql = str(statement.compile(compile_kwargs={"literal_binds": True})).lower()
         assert "usage_ledger" in sql
         assert "user_id" in sql, sql
+
+
+async def test_get_month_spend_sums_prompt_and_completion_for_the_user_in_window():
+    """预算判据的查询形状：单条语句、只算本人 `[start, end)` 窗口内的 prompt+completion。
+
+    漏 user_id 会把别人的用量算给本人（误拦）；把 cache_read（prompt 子集）加进来是双计，
+    把 context_tokens（单轮快照）求和是拿快照冒充增量——三条都要锁在 SQL 文本上，
+    因为假 session 回放的数值本身证明不了「SQL 算的是哪几列」。
+    """
+    user_id = uuid.uuid4()
+    start = datetime(2026, 2, 1, tzinfo=timezone.utc)
+    end = datetime(2026, 3, 1, tzinfo=timezone.utc)
+    session = _FakeSummarySession([_FakeResult(one=(2_450,))])
+
+    spend = await get_month_spend(cast(Any, session), user_id, start, end)
+
+    assert spend == 2_450
+    assert len(session.statements) == 1
+    statement = session.statements[0]
+    sql = str(statement.compile(compile_kwargs={"literal_binds": True})).lower()
+    assert "usage_ledger" in sql
+    assert "prompt_tokens" in sql and "completion_tokens" in sql
+    assert "cache_read" not in sql, sql  # prompt 的子集，不重复计
+    assert "context_tokens" not in sql, sql  # 单轮快照，不可累加
+    params = statement.compile().params
+    assert user_id in params.values()
+    assert start in params.values() and end in params.values()
+
+
+async def test_get_month_spend_returns_zero_when_month_has_no_rows():
+    """空月份整形为 0：SQL 侧是 coalesce 兜 SUM 的 NULL，整形层再兜一道 None。"""
+    session = _FakeSummarySession([_FakeResult(one=(None,))])
+
+    spend = await get_month_spend(
+        cast(Any, session),
+        uuid.uuid4(),
+        datetime(2026, 2, 1, tzinfo=timezone.utc),
+        datetime(2026, 3, 1, tzinfo=timezone.utc),
+    )
+
+    assert spend == 0
 
 
 async def test_summarize_admin_month_shapes_by_model_and_by_user():
@@ -496,3 +539,102 @@ async def test_ledger_write_failure_does_not_fail_the_completed_turn(monkeypatch
     produced = await _drive_usage_stream(monkeypatch, user_id=uuid.uuid4(), session_id="sess_ledger-9")
 
     assert [event.type for event in produced] == ["usage", "done"]
+
+
+# ---------------------------------------------------------------------
+# 月度预算拦截（app/api/chat.py:enforce_monthly_token_budget）
+# ---------------------------------------------------------------------
+def _stub_budget(monkeypatch, *, budget: int, spend: int):
+    """把预算拦截的三个外部点换成桩：settings 值、session 工厂、已用量查询。"""
+    from app.config import settings as app_settings
+
+    calls: dict[str, Any] = {"factory": 0, "spend_args": []}
+
+    class _BudgetSessionContext:
+        async def __aenter__(self):  # noqa: ANN204
+            return object()
+
+        async def __aexit__(self, *_exc: Any) -> bool:
+            return False
+
+    def factory():  # noqa: ANN202
+        calls["factory"] += 1
+        return _BudgetSessionContext()
+
+    async def fake_spend(_session, user_id, start, end):  # noqa: ANN001, ANN202
+        calls["spend_args"].append((user_id, start, end))
+        return spend
+
+    monkeypatch.setattr(app_settings, "usage_monthly_token_budget_per_user", budget)
+    monkeypatch.setattr(chat_api, "async_session_maker", factory)
+    monkeypatch.setattr(chat_api, "get_month_spend", fake_spend)
+    return calls
+
+
+async def test_budget_zero_short_circuits_without_opening_a_session(monkeypatch):
+    """预算=0 默认放行且零开销：连 session 都不开，更不查账本。"""
+    calls = _stub_budget(monkeypatch, budget=0, spend=10**12)
+
+    # 不抛即通过；计数断言证明短路在开 session 之前。
+    await chat_api.enforce_monthly_token_budget(make_user("user"))
+
+    assert calls["factory"] == 0
+    assert calls["spend_args"] == []
+
+
+async def test_budget_at_limit_rejects_with_429_naming_the_budget(monkeypatch):
+    """已用 == 预算即拒绝（`>=`）：429 且 detail 带上限数字（预算值进错误文案）。"""
+    calls = _stub_budget(monkeypatch, budget=1_000, spend=1_000)
+
+    with pytest.raises(HTTPException) as exc:
+        await chat_api.enforce_monthly_token_budget(make_user("user"))
+
+    assert exc.value.status_code == 429
+    assert "1000" in str(exc.value.detail)
+    assert "已达上限" in str(exc.value.detail)
+    assert calls["factory"] == 1
+
+
+async def test_budget_under_limit_allows_and_queries_the_current_month(monkeypatch):
+    """未达上限放行，且查询窗口是当前自然月（UTC）、对象是本人。"""
+    calls = _stub_budget(monkeypatch, budget=1_000, spend=999)
+    user = make_user("user")
+    start, end, _label = month_range(None)
+
+    await chat_api.enforce_monthly_token_budget(user)
+
+    assert calls["spend_args"] == [(user.id, start, end)]
+
+
+async def test_budget_superadmin_is_exempt_without_querying(monkeypatch):
+    """superadmin 超限仍放行（运营需要），且在查账本之前就豁免：不为豁免者多跑一次 SQL。"""
+    calls = _stub_budget(monkeypatch, budget=1_000, spend=10**9)
+
+    await chat_api.enforce_monthly_token_budget(make_user("superadmin"))
+
+    assert calls["factory"] == 0
+    assert calls["spend_args"] == []
+
+
+async def test_chat_stream_over_budget_rejects_before_resolving_the_model(monkeypatch):
+    """拦截点位：超限在解析模型之前拒绝，连一次模型解析都不做。
+
+    只断言前置拒绝与 `resolve_request_model` 未被调用——若检查被挪到开流之后，
+    这条会先撞上未桩的真实解析（或至少让 resolved 非空）。
+    """
+    _stub_budget(monkeypatch, budget=500, spend=500)
+    resolved: list[Any] = []
+
+    async def fake_resolve(model):  # noqa: ANN001, ANN202
+        resolved.append(model)
+        raise AssertionError("预算拦截必须在模型解析之前")
+
+    monkeypatch.setattr(chat_api, "resolve_request_model", fake_resolve)
+    request = ChatRequest(messages=[ChatMessage(role="user", content="你好")])
+
+    with pytest.raises(HTTPException) as exc:
+        await chat_api.chat_stream(request, user=make_user("user"))
+
+    assert exc.value.status_code == 429
+    assert "500" in str(exc.value.detail)
+    assert resolved == []
