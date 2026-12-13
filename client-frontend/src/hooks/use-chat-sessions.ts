@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 
 import { db } from '../db';
 import { loadSessionMessages } from '../lib/chat-persistence';
+import { getDraftStorage, readDraft } from '../lib/composer-draft';
 import { DEFAULT_REASONING_EFFORT, newSessionId } from '../lib/constants';
 import {
   archiveFileName,
@@ -138,12 +139,15 @@ export function useChatSessions({
   // -------------------------------------------------------------------
   /** 会话是否只是「开了没聊」的空占位（规则本身在 `isBlankDraft`，可单测）。 */
   const isBlankSession = useCallback(async (sessionId: string): Promise<boolean> => {
-    const [session, messageCount] = await Promise.all([
+    const [session, messageCount, draft] = await Promise.all([
       db.sessions.get(sessionId),
       db.messages.where('sessionId').equals(sessionId).count(),
+      // 草稿只在 localStorage 里、不进消息表：与读库同一拍取，否则只凭条数会把
+      // 「写了一半但没发」的会话判成空占位收走。这是同步读，不等待防抖中的写入。
+      readDraft(getDraftStorage(), sessionId),
     ]);
     // run 状态在读库**之后**取：刚开始的那一轮回答还在内存里，先读会把它误判成空
-    return isBlankDraft(session, messageCount, isRunActive(sessionId));
+    return isBlankDraft(session, messageCount, isRunActive(sessionId), draft.trim().length > 0);
   }, []);
 
   /**

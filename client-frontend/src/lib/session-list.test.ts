@@ -108,6 +108,21 @@ describe('isBlankDraft', () => {
   it('会话行不存在时不当作空占位', () => {
     expect(isBlankDraft(undefined, 0, false)).toBe(false)
   })
+
+  it('有未发送的草稿时不算空占位：草稿是用户正在组织的内容', () => {
+    expect(isBlankDraft(session('s1', 100), 0, false, true)).toBe(false)
+  })
+
+  it('草稿不覆盖墓碑 / 正在生成 / 已置顶的判定（它们本来就不是空占位）', () => {
+    expect(isBlankDraft(session('s1', 100, { deleted: true }), 0, false, true)).toBe(false)
+    expect(isBlankDraft(session('s1', 100), 0, true, true)).toBe(false)
+    expect(isBlankDraft(session('s1', 100, { isPinned: 1 }), 0, false, true)).toBe(false)
+  })
+
+  it('纯空白草稿由调用方 trim 后传 false，仍按空占位处理', () => {
+    // 纯函数只认布尔值：hook 里 `draft.trim().length > 0` 已经把空白判成没有内容
+    expect(isBlankDraft(session('s1', 100), 0, false, false)).toBe(true)
+  })
 })
 
 describe('visibleSelection', () => {

@@ -78,19 +78,23 @@ export function pinChange(pinned: boolean): { isPinned: number } {
  * （否则列表里攒出一串同名「新对话」）；切到历史会话时把空占位收走（它没有任何内容，
  * 不值得留作占位）。
  *
- * 三个排除项都是「已经表达了内容意图」的信号：
+ * 四个排除项都是「已经表达了内容意图」的信号：
  *   - 墓碑：已经删掉的行不该再被判定一次；
  *   - 正在生成：流式回答先进内存、后落库，只数消息条数会把它误判为空；
- *   - 已置顶：置顶是显式的「留着」动作，删掉它与用户意图相反。
+ *   - 已置顶：置顶是显式的「留着」动作，删掉它与用户意图相反；
+ *   - 有未发送的草稿：草稿是用户正在组织的内容，只存在 localStorage、不进消息表，
+ *     只看消息条数会把它连同那句话一起收走。
  */
 export function isBlankDraft(
   session: Pick<SessionRecord, 'deleted' | 'isPinned'> | undefined,
   messageCount: number,
   runActive: boolean,
+  hasDraft = false,
 ): boolean {
   if (!session || session.deleted) return false;
   if (runActive) return false;
   if (session.isPinned) return false;
+  if (hasDraft) return false;
   return messageCount === 0;
 }
 
