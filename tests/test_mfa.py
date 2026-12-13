@@ -124,6 +124,7 @@ class _FakeStrategy:
 
 def _manager(db: _FakeUserDB, *, valid: bool = True) -> UserManager:
     manager = UserManager(cast(Any, db), _FakePasswordHelper(valid=valid))
+
     # 真 `on_after_login` 会去连库清理过期会话；接线测试把这一副作用短路（清理失败本就被它自己吞掉，
     # 短路只是免去连不上库时连接超时拖慢用例）。发会话本体（write_token + cookie）不在此列。
     async def _noop_login_hook(_user, _request=None, _response=None) -> None:
@@ -271,9 +272,7 @@ async def test_disable_requires_both_password_and_code():
 
     # 密码对、码错：不关
     with pytest.raises(HTTPException) as excinfo:
-        await mfa_disable(
-            MfaDisableRequest(password="right-password", code=_wrong_code(secret)), None, user, manager
-        )
+        await mfa_disable(MfaDisableRequest(password="right-password", code=_wrong_code(secret)), None, user, manager)
     assert excinfo.value.status_code == 400
     assert excinfo.value.detail == "MFA_BAD_CODE"
     assert user.totp_enabled is True and user.totp_secret == secret
@@ -288,9 +287,7 @@ async def test_disable_requires_both_password_and_code():
 
     # 双对：清 secret + 关启用位
     manager.password_helper.valid = True  # type: ignore[attr-defined]
-    response = await mfa_disable(
-        MfaDisableRequest(password="right-password", code=_code(secret)), None, user, manager
-    )
+    response = await mfa_disable(MfaDisableRequest(password="right-password", code=_code(secret)), None, user, manager)
     assert response.status_code == 204
     assert user.totp_enabled is False
     assert user.totp_secret is None
@@ -441,9 +438,7 @@ async def test_verify_fails_closed_when_secret_cannot_be_decrypted():
     manager = _manager(db, valid=True)
     strategy = _FakeStrategy()
     with pytest.raises(HTTPException) as excinfo:
-        await mfa_verify(
-            MfaVerifyRequest(mfa_token=issue_mfa_token(user.id), code="123456"), None, manager, strategy
-        )
+        await mfa_verify(MfaVerifyRequest(mfa_token=issue_mfa_token(user.id), code="123456"), None, manager, strategy)
     assert excinfo.value.status_code == 401
     assert strategy.written_for == []
 

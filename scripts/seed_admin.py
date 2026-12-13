@@ -119,8 +119,7 @@ async def _reset_password(user: User, password: str) -> User:
         await session.refresh(updated)
         if had_mfa:
             print(
-                "  该账号的两步验证（TOTP）已一并关闭，下次登录只验新密码；"
-                "如需恢复两步验证请登录后在设置页重新启用。"
+                "  该账号的两步验证（TOTP）已一并关闭，下次登录只验新密码；如需恢复两步验证请登录后在设置页重新启用。"
             )
         return updated
 

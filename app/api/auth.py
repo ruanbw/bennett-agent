@@ -116,7 +116,7 @@ router.include_router(_auth_router)
     description=(
         "请求体是**表单编码**（`application/x-www-form-urlencoded`，字段 `username` / `password`），"
         "不是 JSON：这是 OAuth2 密码流的标准形状。未启用两步验证时成功返回 204 并设置 HttpOnly 会话 cookie；"
-        "已启用两步验证时密码正确也**不发 cookie**，改回 200 `{\"mfa_required\": true, \"mfa_token\": \"...\"}`，"
+        '已启用两步验证时密码正确也**不发 cookie**，改回 200 `{"mfa_required": true, "mfa_token": "..."}`，'
         "客户端凭该半程令牌 + 六位验证码调 `POST /api/auth/mfa/verify` 完成登录。"
         "失败返回 400（凭据错误）。同一来源 IP 有请求频率上限。"
     ),
