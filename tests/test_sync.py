@@ -25,7 +25,10 @@
    顺序相反会成环，PG 挑一个 abort，而 push 只捕获 `IntegrityError`，客户端拿到 500；
 10. payload 里的 `NaN`/`Infinity` 在**入口**就变成 422：`json.loads` 收下它们、`json.dumps` 也
    算得出大小，一直要到 asyncpg 写 JSONB 才被 PG 拒绝（`DataError`，不是 `IntegrityError`），
-   一个毒丸行于是能让整批 push 永远 500。
+   一个毒丸行于是能让整批 push 永远 500；
+11. 同批「删存量活会话 + 建新会话」的配额回补：`live_count` 是删除落库前的存量，不回补的话
+    处于上限的新行会被先拒 `quota_exceeded`（前端标 error 不再重试）；回补只认真实存量活会话、
+    按 id 去重（替身 session 驱动 `push` 的内存判定段，真库形状仍归集成用例）。
 
 墓碑回收那几条用替身 session（把 `async_session_maker` 换掉）验语句形状与顺序：真库才会暴露的
 是「这几条语句能不能跑」，而这里要锁的是「删的是哪一批行、记的是哪个版本、按什么顺序加锁」。
@@ -885,3 +888,221 @@ async def test_purge_racing_the_row_query_still_reports_stale(monkeypatch):
 
     with pytest.raises(sync_service.StaleCursor):
         await sync_service.pull(uuid.uuid4(), since=6)
+
+
+# ---------------------------------------------------------------------
+# 同批「删存量活会话 + 建新会话」的配额回补（替身驱动 `push` 的内存判定段）
+# ---------------------------------------------------------------------
+#
+# 缺陷：`live_count` 按删除执行前的存量算、删除在主循环之后才落库，同批删+建时新行先被
+# `quota_exceeded` 拒绝，而前端把该原因标为不再重试。真库用例在 `test_db_integration.py`
+# （无 DSN 整文件跳过），这里用按语句形状分发的替身 session 把 `_push_once` 的内存判定段
+# （回补、去重、逐行拒绝原因）完整跑一遍；SQL 形状本身仍由上面的编译断言与真库用例锁着。
+
+
+class _PushQuotaTransaction:
+    """`session.begin()` 的替身：进入事务即交出 session 本身。"""
+
+    def __init__(self, session: "_PushQuotaSession") -> None:
+        self._session = session
+
+    async def __aenter__(self):  # noqa: ANN204, ANN201
+        return self._session
+
+    async def __aexit__(self, *_exc) -> bool:  # noqa: ANN002
+        return False
+
+
+class _PushQuotaSession:
+    """替身 session：按语句形状回答 `_push_once` 用到的每一类查询，不连真库。
+
+    - advisory lock / 删消息：空结果；
+    - 存量会话查询（`SELECT conversation.id ...`）：按编译参数里的 id 列表返回种子行；
+    - 活会话计数（`session.scalar(count(*))`）：返回种子 `live_count`；
+    - 版本号块发号（`INSERT INTO sync_counter`）：按 `_only_int` 的增量推进计数器；
+    - 会话/消息批量 upsert：把参数里 `id_m*` 的行当作已写入行 RETURNING 回去；
+    - head 版本（`session.scalar(sync_counter.version)`）：返回计数器当前值。
+    """
+
+    def __init__(self, existing: dict[str, tuple], live_count: int) -> None:
+        self._existing = existing
+        self._live_count = live_count
+        self._version = 0
+
+    async def execute(self, statement, parameters=None):  # noqa: ANN001, ANN201
+        sql = " ".join(str(statement).split())
+        if "pg_advisory_xact_lock" in sql:
+            return SimpleNamespace(rowcount=0)
+        if sql.startswith("INSERT INTO sync_counter"):
+            self._version += _only_int(statement)
+            high = self._version
+            return SimpleNamespace(scalar_one=lambda: high, scalar_one_or_none=lambda: high)
+        if sql.startswith(("INSERT INTO conversation", "INSERT INTO message")):
+            params = statement.compile(dialect=postgresql.dialect()).params
+            written = [value for key, value in params.items() if key.startswith("id_m")]
+            return SimpleNamespace(scalars=lambda: SimpleNamespace(all=lambda: written))
+        if sql.startswith("DELETE FROM message"):
+            return SimpleNamespace(rowcount=0)
+        if sql.startswith("SELECT conversation.id"):
+            params = statement.compile(dialect=postgresql.dialect()).params
+            rows = [self._existing[row_id] for row_id in params.get("id_1", []) if row_id in self._existing]
+            return SimpleNamespace(all=lambda: rows)
+        if sql.startswith("SELECT message.id"):
+            return SimpleNamespace(all=list)
+        return SimpleNamespace(rowcount=0, all=list)
+
+    async def scalar(self, statement):  # noqa: ANN001, ANN201
+        sql = " ".join(str(statement).split())
+        if "count(*)" in sql:
+            return self._live_count
+        if "sync_counter.version" in sql:
+            return self._version
+        return None
+
+    def begin(self):  # noqa: ANN201
+        return _PushQuotaTransaction(self)
+
+    async def __aenter__(self):  # noqa: ANN204, ANN201
+        return self
+
+    async def __aexit__(self, *_exc) -> bool:  # noqa: ANN002
+        return False
+
+
+def _existing_conversation_row(
+    user_id: uuid.UUID, session_id: str, *, deleted: bool = False, client_rev: int = 1
+) -> tuple:
+    """`_existing_conversations` 的一行种子：字段序与该查询的 SELECT 列序一致。"""
+    return (session_id, user_id, deleted, client_rev, "标题", "auto/x", "medium", False, 0)
+
+
+def _install_push_quota_fake(monkeypatch, user_id: uuid.UUID, existing: dict[str, tuple], live_count: int) -> None:  # noqa: ANN001
+    """把配额压到 `live_count` 即上限、并换上替身 session 与空唤醒（不碰 Redis）。"""
+    session = _PushQuotaSession(existing, live_count)
+    monkeypatch.setattr(settings, "sync_max_conversations_per_user", 1)
+    monkeypatch.setattr(sync_service, "async_session_maker", lambda: session)
+    monkeypatch.setattr(sync_service, "notify_change", lambda _user_id: None)
+
+
+async def test_same_batch_delete_of_a_live_conversation_frees_quota_for_a_new_one(monkeypatch):
+    """核心回归：处于上限时同批「删存量活会话 + 建新会话」→ 新会话被接受。
+
+    没有回补时，`quota_left` 按删除前的存量算成 0，新行先走 `quota_exceeded`；
+    前端把该原因标 error 不再重试，新会话于是永久停在「无法同步」直到被再次编辑。
+    """
+    user_id = uuid.uuid4()
+    _install_push_quota_fake(
+        monkeypatch,
+        user_id,
+        {"sess_old": _existing_conversation_row(user_id, "sess_old")},
+        live_count=1,
+    )
+
+    result = await sync_service.push(
+        user_id,
+        PushRequest(
+            conversations=[
+                conversation("sess_old", deleted=True, client_rev=2),
+                conversation("sess_new"),
+            ]
+        ),
+    )
+
+    assert result.rejected == []
+    assert result.accepted.conversations == 2
+
+
+async def test_same_batch_create_without_delete_still_exceeds_quota_at_the_limit(monkeypatch):
+    """防过度放行：处于上限、同批只建不删 → 仍被拒 `quota_exceeded`，行为与修复前一致。"""
+    user_id = uuid.uuid4()
+    _install_push_quota_fake(
+        monkeypatch,
+        user_id,
+        {"sess_old": _existing_conversation_row(user_id, "sess_old")},
+        live_count=1,
+    )
+
+    result = await sync_service.push(
+        user_id,
+        PushRequest(conversations=[conversation("sess_new")]),
+    )
+
+    assert [(row.id, row.reason) for row in result.rejected] == [("sess_new", "quota_exceeded")]
+    assert result.accepted.conversations == 0
+
+
+async def test_same_batch_delete_of_an_unknown_id_does_not_refund_quota(monkeypatch):
+    """回补只认存量活会话：删一个服务端不存在的 id（照常落墓碑）不产生回补，新行仍被拒。"""
+    user_id = uuid.uuid4()
+    _install_push_quota_fake(
+        monkeypatch,
+        user_id,
+        {"sess_old": _existing_conversation_row(user_id, "sess_old")},
+        live_count=1,
+    )
+
+    result = await sync_service.push(
+        user_id,
+        PushRequest(
+            conversations=[
+                conversation("sess_ghost", deleted=True, client_rev=2),
+                conversation("sess_new"),
+            ]
+        ),
+    )
+
+    assert [(row.id, row.reason) for row in result.rejected] == [("sess_new", "quota_exceeded")]
+    # 未知 id 的墓碑本身照常接受（离线新建又删的删除信号，见既有语义）。
+    assert result.accepted.conversations == 1
+
+
+async def test_same_batch_duplicate_delete_of_one_conversation_refunds_at_most_once(monkeypatch):
+    """同批对同一存量活会话重复删两次 + 建两个 → 至多回补一次，第二个新行仍被拒。"""
+    user_id = uuid.uuid4()
+    _install_push_quota_fake(
+        monkeypatch,
+        user_id,
+        {"sess_old": _existing_conversation_row(user_id, "sess_old")},
+        live_count=1,
+    )
+
+    result = await sync_service.push(
+        user_id,
+        PushRequest(
+            conversations=[
+                conversation("sess_old", deleted=True, client_rev=2),
+                conversation("sess_old", deleted=True, client_rev=2),
+                conversation("sess_new_1"),
+                conversation("sess_new_2"),
+            ]
+        ),
+    )
+
+    assert [(row.id, row.reason) for row in result.rejected] == [("sess_new_2", "quota_exceeded")]
+    assert result.accepted.conversations == 2
+
+
+async def test_same_batch_delete_of_an_existing_tombstone_does_not_refund_quota(monkeypatch):
+    """删一条已是墓碑的行不回补：它本就不计入 `live_count`，回补等于凭空多出一份额度。"""
+    user_id = uuid.uuid4()
+    _install_push_quota_fake(
+        monkeypatch,
+        user_id,
+        {
+            "sess_old": _existing_conversation_row(user_id, "sess_old"),
+            "sess_gone": _existing_conversation_row(user_id, "sess_gone", deleted=True),
+        },
+        live_count=1,
+    )
+
+    result = await sync_service.push(
+        user_id,
+        PushRequest(
+            conversations=[
+                conversation("sess_gone", deleted=True, client_rev=2),
+                conversation("sess_new"),
+            ]
+        ),
+    )
+
+    assert [(row.id, row.reason) for row in result.rejected] == [("sess_new", "quota_exceeded")]

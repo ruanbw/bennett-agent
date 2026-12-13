@@ -624,6 +624,28 @@ async def _push_once(user_id: uuid.UUID, request: PushRequest) -> PushResult:
         )
         quota_left = settings.sync_max_conversations_per_user - live_count
 
+        # 同批「删一个存量活会话 + 建一个新会话」必须能一起过：`live_count` 是删除执行前的
+        # 存量，而删除要到下面的批量 upsert 才落库，若不预扫回补，额度为 0 时新会话行会被
+        # 先按 `quota_exceeded` 拒绝（前端把该原因标为不再重试，离线删除+新建于是永久卡住）。
+        # 只回补本批确实要删、且当前是本用户存量活会话的行：不存在的 id（本批新建又删的行
+        # 去重后也是不在存量里，墓碑不占额、无可回补）、已是墓碑的行（本就不计入 `live_count`）、
+        # 别人的行、以及修订号比存量旧而会被 `stale` 拒掉的删除行都不回补；按 id 去重后
+        # 同一会话重复删也只回补一次。上限封顶在配额本身，防止存量异常时回补溢出成超额放行。
+        refunded_ids = {
+            row.id
+            for row in conversation_rows
+            if row.deleted
+            and (meta := existing_conversations.get(row.id)) is not None
+            and meta.user_id == user_id
+            and not meta.deleted
+            and meta.client_rev <= row.client_rev
+        }
+        if refunded_ids:
+            quota_left = min(
+                settings.sync_max_conversations_per_user,
+                quota_left + len(refunded_ids),
+            )
+
         # 批量化的分界：先在内存里把每一行判定完（所有拒绝原因都来自这里），只把确定要写的
         # 行收进 `conversation_writes`，最后用一条多值 upsert 一次写掉。拒绝顺序要与逐行版
         # 一致（结果里可观察），所以内存拒绝和「RETURNING 差集还原的拒绝」都记下行在排序后
