@@ -172,7 +172,7 @@ CREATE INDEX IF NOT EXISTS ix_sandbox_command_lease ON sandbox_command (lease_id
 -- 开发默认账号：建表即存在，不用再跑 scripts/seed_admin.py
 -- ---------------------------------------------------------------------------
 -- 两个账号覆盖两套前端：admin@example.com 是 superadmin（管理后台 5174 端口），
--- user@example.com 是普通用户（用户端 5173 端口）。开发口令：__DEV_PASSWORD__
+-- user@example.com 是普通用户（用户端 5173 端口）。开发口令：bennett-dev-2026
 --
 -- 哈希是 fastapi-users 的 PasswordHelper（argon2id, m=64M t=3 p=4）生成的，与登录校验
 -- 同一套算法。别手改成 bcrypt 或自己拼一个——校验会直接失败，而症状只是「密码错误」。
@@ -185,8 +185,8 @@ CREATE INDEX IF NOT EXISTS ix_sandbox_command_lease ON sandbox_command (lease_id
 INSERT INTO "user" (id, email, hashed_password, is_active, is_superuser, is_verified, role)
 SELECT gen_random_uuid(), v.email, v.hashed_password, true, v.is_superuser, true, v.role
 FROM (VALUES
-        ('admin@example.com', '$argon2id$v=19$m=65536,t=3,p=4$v4AAzkbfXIgiN41aqOAfGA$PNx8sUjJmY3v8o2MWvFTZy4CZSIM1/CAFKotDbLvDDU', true,  'superadmin'),
-        ('user@example.com',  '$argon2id$v=19$m=65536,t=3,p=4$v4AAzkbfXIgiN41aqOAfGA$PNx8sUjJmY3v8o2MWvFTZy4CZSIM1/CAFKotDbLvDDU', false, 'user')
+        ('admin@example.com', '$argon2id$v=19$m=65536,t=3,p=4$0/i5KFMmfNyVfOPHGYf9bg$7k/g6BRj9uTRfeNB1O76Re9ot9TigjJEENIz2tK3Ag4', true,  'superadmin'),
+        ('user@example.com',  '$argon2id$v=19$m=65536,t=3,p=4$0/i5KFMmfNyVfOPHGYf9bg$7k/g6BRj9uTRfeNB1O76Re9ot9TigjJEENIz2tK3Ag4', false, 'user')
      ) AS v (email, hashed_password, is_superuser, role)
 WHERE coalesce(current_setting('bennett.app_env', true), 'development') NOT IN ('production', 'staging')
 ON CONFLICT (email) DO NOTHING;
