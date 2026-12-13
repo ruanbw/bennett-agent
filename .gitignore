@@ -28,11 +28,12 @@ frontend/brand/.*.png
 # Environments
 # .env* 一次性覆盖所有环境文件（.env、.env.staging、.env.test、.env.*.local…）。
 # 逐个枚举会在新增环境时漏掉，导致真实密钥被提交。
+#
+# 每个应用（仓库根 / frontend / admin-frontend）都只有 **示例文件** 进版本库：
+# 新克隆的仓库靠它知道有哪些字段，真实 .env 一律留在本地——正因为不提交，
+# 本地 .env 里可以直接写明文密钥与调试地址，不必再绕一圈环境变量。
 .env*
-# 例外：模板与前端 .env 不含密钥，必须进版本库——否则新克隆的仓库既没有配置样例，
-# 前端也没有后端地址可用（本地覆盖仍走 frontend/.env.local，它由 .env* 继续忽略）。
 !.env.example
-!frontend/.env
 
 # 部署密钥目录（docker-compose.secrets.yml 把这里的内容挂成 /run/secrets）。
 # 生产密钥是**文件**而不是 .env 里的一行：文件可以 chmod 600、不进进程环境、不进镜像层。
