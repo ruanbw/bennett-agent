@@ -175,6 +175,8 @@ export interface AuthenticatedShellProps {
   userEmail: string | null;
   /** 当前账号角色（`user` / `admin` / `superadmin`），设置页里展示。 */
   userRole: string | null;
+  /** 当前账号是否已启用两步验证（`/api/auth/me` 的 `totp_enabled`），设置页 MFA 块展示用。 */
+  userTotpEnabled: boolean | null;
   /** 服务端已使本会话失效（改密）：切回未登录并说明原因。 */
   onSessionExpired: (message: string) => void;
   onLogout: () => void | Promise<unknown>;
@@ -265,6 +267,7 @@ function useMobileDrawerA11y(isMobile: boolean, isOpen: boolean, onClose: () => 
 function AuthenticatedShell({
   userEmail,
   userRole,
+  userTotpEnabled,
   onSessionExpired,
   onLogout,
 }: AuthenticatedShellProps) {
@@ -508,6 +511,7 @@ function AuthenticatedShell({
             onClose={handleCloseSettings}
             userEmail={userEmail}
             userRole={userRole}
+            userTotpEnabled={userTotpEnabled}
             onPasswordChanged={() => onSessionExpired('密码已修改，请用新密码重新登录')}
           />
         </Suspense>
@@ -534,6 +538,9 @@ export function App() {
     probeFailed,
     retryProbe,
     login,
+    mfaToken,
+    verifyMfa,
+    cancelMfa,
     register,
     logout,
     expireSession,
@@ -590,6 +597,9 @@ export function App() {
         <LoginPage
           onLogin={login}
           onRegister={register}
+          mfaToken={mfaToken}
+          onVerifyMfa={verifyMfa}
+          onCancelMfa={cancelMfa}
           pending={pending}
           error={error}
           notice={resetNotice}
@@ -601,6 +611,7 @@ export function App() {
         <AuthenticatedShell
           userEmail={user?.email ?? null}
           userRole={user?.role ?? null}
+          userTotpEnabled={user?.totp_enabled ?? false}
           onSessionExpired={expireSession}
           onLogout={logout}
         />

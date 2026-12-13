@@ -63,6 +63,44 @@ describe('LoginPage', () => {
   });
 });
 
+describe('两步验证第二步', () => {
+  it('有半程令牌时切到验证码步骤：六位输入框 + 验证按钮，不再渲染密码表单', () => {
+    const html = render({
+      mfaToken: 'tok.mfa.value',
+      onVerifyMfa: vi.fn(async () => true),
+      onCancelMfa: vi.fn(),
+    });
+
+    expect(html).toContain('id="auth-mfa-code"');
+    expect(html).toContain('autoComplete="one-time-code"');
+    expect(html).toContain('inputMode="numeric"');
+    expect(html).toContain('验证码');
+    expect(html).toContain('验证并登录');
+    expect(html).toContain('返回重新登录');
+    expect(html).not.toContain('id="auth-password"');
+    expect(html).not.toContain('id="auth-email"');
+  });
+
+  it('第二步错误留在本页 role=alert 呈现，不跳登录页（输入框挂 describedby）', () => {
+    const html = render({
+      mfaToken: 'tok.mfa.value',
+      onVerifyMfa: vi.fn(async () => false),
+      error: '验证码不正确或登录已过期，请重试或重新登录',
+    });
+
+    expect(html).toContain('role="alert"');
+    expect(html).toContain('验证码不正确或登录已过期');
+    expect(html).toContain('aria-describedby="auth-error"');
+  });
+
+  it('没有半程令牌时不进入第二步（既有密码表单不变）', () => {
+    const html = render({ onVerifyMfa: vi.fn(async () => true) });
+
+    expect(html).toContain('id="auth-password"');
+    expect(html).not.toContain('id="auth-mfa-code"');
+  });
+});
+
 describe('启动时探测失败', () => {
   it('只是没探到会话时提供「重试检查登录状态」，而不是让用户重输密码', () => {
     const html = render({ error: '网络连接中断，请检查网络后重试', probeFailed: true, onRetryProbe: vi.fn() });

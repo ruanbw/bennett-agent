@@ -32,6 +32,7 @@ import {
   ListTree,
   Moon,
   Rows3,
+  ShieldCheck,
   Sun,
   UnfoldVertical,
   User,
@@ -47,7 +48,9 @@ import { useDetailLevel } from '../context/detail-level-context';
 import { usePerformanceUsageState } from '../context/performance-usage-context';
 import { useMessageQueuePref } from '../context/message-queue-pref-context';
 import { useIsMobileViewport } from '../hooks/use-media-query';
-import { ROLE_LABELS } from '../lib/auth';
+import { ROLE_LABELS, confirmMfa, disableMfa, setupMfa, type MfaSetupData } from '../lib/auth';
+import { Input } from './ui/input';
+import { isTotpCodeComplete, sanitizeTotpCode } from '../lib/mfa';
 import {
   COLLAPSE_TIMING_OPTIONS,
   DETAIL_LEVEL_OPTIONS,
@@ -374,6 +377,8 @@ export interface AccountSectionProps {
   userEmail: string | null;
   /** 当前账号角色（`user` / `admin` / `superadmin`）。未知/未传时不显示徽标。 */
   userRole?: string | null;
+  /** 当前账号是否已启用两步验证（来自 `/api/auth/me` 的 `totp_enabled`）。缺省按未启用渲染。 */
+  userTotpEnabled?: boolean | null;
   /** 密码修改成功后调用：服务端已失效所有会话，App 负责退回登录页。 */
   onPasswordChanged?: () => void;
 }
@@ -457,10 +462,278 @@ function MonthlyUsageBlock() {
   );
 }
 
-/** 账号与安全：登录身份 + 本月用量 + 修改密码。 */
+/**
+ * 两步验证（TOTP）管理块：与本月用量块同住账号区、同一套 `SettingBlock` 外壳。
+ *
+ * 状态机只有本组件的局部 state：`idle`（看状态、给入口）→ `setup`（展示待确认 secret 并
+ * 收确认码）/ `disable`（收密码+验证码）。启用态以 prop（`/me` 的 `totp_enabled`）为初值，
+ * 本地确认/关闭成功后立即翻转展示，不等整页刷新；prop 后续变化时在渲染期对齐回来。
+ *
+ * 二维码取舍：本前端没有二维码库，本批不为扫码硬加依赖——setup 阶段只展示 otpauth URI
+ * 文本与 secret 手动录入码（验证器 App 都支持手动输入）。二维码扫码是后续项，
+ * 见 docs/features/accounts.md 的 MFA 一节。secret 明文只活在本组件 state 里，
+ * 确认成功或取消后立即清掉，不写任何持久化。
+ */
+function MfaBlock({ initialEnabled }: { initialEnabled: boolean }) {
+  const [enabled, setEnabled] = useState(initialEnabled);
+  const [stage, setStage] = useState<'idle' | 'setup' | 'disable'>('idle');
+  const [setupData, setSetupData] = useState<MfaSetupData | null>(null);
+  const [confirmCode, setConfirmCode] = useState('');
+  const [disablePassword, setDisablePassword] = useState('');
+  const [disableCode, setDisableCode] = useState('');
+  const [pending, setPending] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+
+  // prop 是服务端权威值（重新登录/探测后会刷新）：prop 变化时在渲染期对齐到新值，
+  // 不用 effect_setState（会多一轮提交）；本地 confirm/disable 成功已先行翻转同一份 state
+  const [prevInitialEnabled, setPrevInitialEnabled] = useState(initialEnabled);
+  if (initialEnabled !== prevInitialEnabled) {
+    setPrevInitialEnabled(initialEnabled);
+    setEnabled(initialEnabled);
+  }
+
+  const resetMessages = () => {
+    setError(null);
+    setNotice(null);
+  };
+
+  const handleStartSetup = async () => {
+    if (pending) return;
+    setPending(true);
+    resetMessages();
+    const result = await setupMfa();
+    setPending(false);
+    if (!result.ok) {
+      setError(result.message);
+      return;
+    }
+    setSetupData(result.data);
+    setConfirmCode('');
+    setStage('setup');
+  };
+
+  const handleConfirm = async () => {
+    if (pending || !isTotpCodeComplete(confirmCode)) return;
+    setPending(true);
+    resetMessages();
+    const result = await confirmMfa(confirmCode);
+    setPending(false);
+    if (!result.ok) {
+      setError(result.message);
+      return;
+    }
+    setEnabled(true);
+    setStage('idle');
+    setSetupData(null);
+    setConfirmCode('');
+    setNotice('两步验证已启用，下次登录时需要输入验证器验证码。');
+  };
+
+  const handleDisable = async () => {
+    if (pending || !isTotpCodeComplete(disableCode) || !disablePassword) return;
+    setPending(true);
+    resetMessages();
+    const result = await disableMfa(disablePassword, disableCode);
+    setPending(false);
+    // 密码只为本次请求而存在：无论成败都清掉，不留在输入框/内存状态里
+    setDisablePassword('');
+    if (!result.ok) {
+      setError(result.message);
+      return;
+    }
+    setEnabled(false);
+    setStage('idle');
+    setDisableCode('');
+    setNotice('两步验证已关闭，下次登录只需密码。');
+  };
+
+  const cancelStage = () => {
+    setStage('idle');
+    setSetupData(null);
+    setConfirmCode('');
+    setDisablePassword('');
+    setDisableCode('');
+    setError(null);
+  };
+
+  return (
+    <SettingBlock
+      Icon={ShieldCheck}
+      title="两步验证"
+      description={
+        enabled
+          ? '已启用：每次登录密码正确后，还需要输入验证器 App 的六位验证码才能进入。'
+          : '未启用：登录只需密码。启用后每次登录还需验证器 App 的六位验证码，密码泄露也进不来。'
+      }
+    >
+      <div className="space-y-4">
+        <p className="text-sm text-foreground">
+          当前状态：
+          <span className="ml-1 font-medium">{enabled ? '已启用' : '未启用'}</span>
+        </p>
+
+        {notice ? (
+          <p
+            role="status"
+            className="rounded-md border border-emerald-500/30 bg-emerald-500/10 px-3 py-2.5 text-sm text-emerald-700 dark:text-emerald-300"
+          >
+            {notice}
+          </p>
+        ) : null}
+        {error ? (
+          <p role="alert" className="text-sm text-destructive">
+            {error}
+          </p>
+        ) : null}
+
+        {stage === 'idle' && !enabled && (
+          <div className="flex justify-end">
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              onClick={() => void handleStartSetup()}
+              disabled={pending}
+              className="text-[11px]"
+            >
+              启用两步验证
+            </Button>
+          </div>
+        )}
+
+        {stage === 'idle' && enabled && (
+          <div className="flex justify-end">
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              onClick={() => {
+                resetMessages();
+                setStage('disable');
+              }}
+              disabled={pending}
+              className="text-[11px]"
+            >
+              关闭两步验证
+            </Button>
+          </div>
+        )}
+
+        {stage === 'setup' && setupData && (
+          <div className="space-y-3">
+            <p className="text-sm leading-relaxed text-muted-foreground">
+              用验证器 App 扫码，或手动输入下面的密钥完成添加。当前版本未提供二维码，请使用下方
+              otpauth URI 或手动密钥导入验证器（两者是同一份 secret 的两种交付方式）。
+            </p>
+            <div className="space-y-1.5">
+              <span className="text-sm font-medium text-foreground">手动输入密钥</span>
+              <code className="block rounded-md border border-border/70 bg-background px-3 py-2 text-sm break-all select-all">
+                {setupData.secret}
+              </code>
+            </div>
+            <div className="space-y-1.5">
+              <span className="text-sm font-medium text-foreground">otpauth URI</span>
+              <code className="block rounded-md border border-border/70 bg-background px-3 py-2 text-xs break-all select-all">
+                {setupData.otpauthUri}
+              </code>
+            </div>
+            <div className="space-y-1.5">
+              <label htmlFor="settings-mfa-confirm-code" className="text-sm font-medium text-foreground">
+                验证器上的六位验证码
+              </label>
+              <Input
+                id="settings-mfa-confirm-code"
+                type="text"
+                inputMode="numeric"
+                autoComplete="one-time-code"
+                autoCapitalize="none"
+                autoCorrect="off"
+                spellCheck={false}
+                placeholder="六位验证码"
+                value={confirmCode}
+                onChange={(event) => setConfirmCode(sanitizeTotpCode(event.target.value))}
+              />
+            </div>
+            <div className="flex justify-end gap-2">
+              <Button type="button" size="sm" variant="ghost" onClick={cancelStage} disabled={pending} className="text-[11px]">
+                取消
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                onClick={() => void handleConfirm()}
+                disabled={pending || !isTotpCodeComplete(confirmCode)}
+                className="text-[11px]"
+              >
+                确认启用
+              </Button>
+            </div>
+          </div>
+        )}
+
+        {stage === 'disable' && (
+          <div className="space-y-3">
+            <p className="text-sm leading-relaxed text-muted-foreground">
+              关闭需要同时输入当前密码与验证器验证码，两项都对才会关闭。
+            </p>
+            <div className="space-y-1.5">
+              <label htmlFor="settings-mfa-disable-password" className="text-sm font-medium text-foreground">
+                当前密码
+              </label>
+              <Input
+                id="settings-mfa-disable-password"
+                type="password"
+                autoComplete="current-password"
+                value={disablePassword}
+                onChange={(event) => setDisablePassword(event.target.value)}
+              />
+            </div>
+            <div className="space-y-1.5">
+              <label htmlFor="settings-mfa-disable-code" className="text-sm font-medium text-foreground">
+                验证器验证码
+              </label>
+              <Input
+                id="settings-mfa-disable-code"
+                type="text"
+                inputMode="numeric"
+                autoComplete="one-time-code"
+                autoCapitalize="none"
+                autoCorrect="off"
+                spellCheck={false}
+                placeholder="六位验证码"
+                value={disableCode}
+                onChange={(event) => setDisableCode(sanitizeTotpCode(event.target.value))}
+              />
+            </div>
+            <div className="flex justify-end gap-2">
+              <Button type="button" size="sm" variant="ghost" onClick={cancelStage} disabled={pending} className="text-[11px]">
+                取消
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                onClick={() => void handleDisable()}
+                disabled={pending || !disablePassword || !isTotpCodeComplete(disableCode)}
+                className="text-[11px]"
+              >
+                确认关闭
+              </Button>
+            </div>
+          </div>
+        )}
+      </div>
+    </SettingBlock>
+  );
+}
+
+/** 账号与安全：登录身份 + 本月用量 + 两步验证 + 修改密码。 */
 export function AccountSection({
   userEmail,
   userRole = null,
+  userTotpEnabled = null,
   onPasswordChanged,
 }: AccountSectionProps) {
   // 从邮箱派生昵称与头像首字母
@@ -499,6 +772,9 @@ export function AccountSection({
 
       {/* 本月用量：取数失败/未回来时整节不渲染（见 MonthlyUsageBlock） */}
       <MonthlyUsageBlock />
+
+      {/* 两步验证：状态由 /me 的 totp_enabled 驱动，操作在本块内完成 */}
+      <MfaBlock initialEnabled={userTotpEnabled === true} />
 
       {/* 修改密码：成功会让所有设备下线，由 App 统一退回登录页 */}
       <SettingBlock Icon={KeyRound} title="修改密码" description="修改成功后会自动退出当前登录，需要重新登录。">
@@ -650,6 +926,8 @@ export function ConversationSection() {
 export interface SettingsPageProps {
   userEmail: string | null;
   userRole?: string | null;
+  /** 当前账号是否已启用两步验证（透传给账号区的 MFA 管理块）。 */
+  userTotpEnabled?: boolean | null;
   /** 返回主界面（关闭设置）。 */
   onClose: () => void;
   onPasswordChanged?: () => void;
@@ -666,6 +944,7 @@ export interface SettingsPageProps {
 export function SettingsPage({
   userEmail,
   userRole = null,
+  userTotpEnabled = null,
   onClose,
   onPasswordChanged,
   defaultSection = DEFAULT_SETTINGS_SECTION,
@@ -829,6 +1108,7 @@ export function SettingsPage({
                     <AccountSection
                       userEmail={userEmail}
                       userRole={userRole}
+                      userTotpEnabled={userTotpEnabled}
                       onPasswordChanged={onPasswordChanged}
                     />
                   )}

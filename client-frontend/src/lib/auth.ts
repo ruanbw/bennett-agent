@@ -10,6 +10,7 @@
 import { clearAllLocalData } from '../db';
 import { apiFetch, bumpAuthEpoch, readErrorDetail } from './api';
 import { MIN_PASSWORD_LENGTH } from './constants';
+import { sanitizeTotpCode } from './mfa';
 import { abortAllRuns } from './chat-runs';
 import { flushPending, stopSync } from './sync/engine';
 import { clearComposerDrafts } from './composer-draft';
@@ -27,6 +28,11 @@ export interface AuthUser {
    * `admin-frontend/src/lib/auth.ts`。
    */
   role: string;
+  /**
+   * 是否已启用 TOTP 两步验证。服务端 `/api/auth/me` 现在恒返回该字段；声明为可选只是兼容
+   * 旧响应与测试替身对象（缺失按未启用，与后端默认关同口径，见 `readTotpEnabled`）。
+   */
+  totp_enabled?: boolean;
 }
 
 /**
@@ -107,14 +113,28 @@ export async function fetchCurrentUser(): Promise<AuthUser | null> {
 }
 
 /**
+ * 登录第一步的结果。
+ *
+ * - 204 空响应：未启用两步验证的账号直接拿到了会话 cookie（既有路径，`{ok: true}` 逐字不变）；
+ * - 200 JSON `{mfa_required: true, mfa_token}`：密码对了但账号启用了两步验证，**没有**会话，
+ *   凭半程令牌 + 验证码走 `verifyMfa` 才完成登录（见 `app/api/auth.py:login` 的定版形状）；
+ * - 失败：凭据错误等既有口径。
+ */
+export type LoginResult =
+  | { ok: true }
+  | { ok: true; mfaRequired: true; mfaToken: string }
+  | { ok: false; message: string };
+
+/**
  * 登录。
  *
  * **必须用表单编码**：后端复用 `OAuth2PasswordRequestForm`，字段名是 `username`
  * （填邮箱）而不是 `email`。发 JSON 会得到 422，而不是「密码错误」这种有意义的提示。
  *
- * 成功返回 204（无响应体）——凭据是 cookie 本身，不在响应体里。
+ * 成功未启用两步验证时返回 204（无响应体）——凭据是 cookie 本身，不在响应体里；
+ * 已启用时返回 200 JSON 半程信号（见 `LoginResult`），此时还没有 cookie。
  */
-export async function login(email: string, password: string): Promise<AuthResult> {
+export async function login(email: string, password: string): Promise<LoginResult> {
   const response = await apiFetch('/api/auth/login', {
     method: 'POST',
     headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
@@ -122,6 +142,158 @@ export async function login(email: string, password: string): Promise<AuthResult
     notifyUnauthorized: false,
     timeoutMs: AUTH_TIMEOUT_MS,
   });
+
+  if (!response.ok) {
+    return { ok: false, message: describeAuthError(await readErrorDetail(response), response.status) };
+  }
+
+  // 204 是既有成功路径：响应没有 body，不要尝试解析（解析空 body 会抛错）
+  if (response.status === 204) return { ok: true };
+
+  // 其余 2xx 只有 MFA 半程信号一种形状：认得出才算第二步，认不出按既有成功处理
+  // （探测 `/me` 那一步会立刻验证 cookie 是否真的建立，不会静默假成功）
+  try {
+    const body = (await response.json()) as { mfa_required?: unknown; mfa_token?: unknown };
+    if (body?.mfa_required === true && typeof body.mfa_token === 'string' && body.mfa_token) {
+      return { ok: true, mfaRequired: true, mfaToken: body.mfa_token };
+    }
+  } catch {
+    // 非 JSON 的成功响应：落回既有成功口径，交给后面的会话探测兜底
+  }
+  return { ok: true };
+}
+
+/** 第二步失败兜底文案：服务端故意不区分码错与令牌失效，前端也不能替它猜是哪个。 */
+export const MFA_VERIFY_FAILED_MESSAGE = '验证码不正确或登录已过期，请重试或重新登录';
+
+/**
+ * 第二步错误 → 用户可读文案。
+ *
+ * 服务端对一切第二步失败统一回 401 `LOGIN_BAD_CREDENTIALS`（不可区分是设计要求）：
+ * 这里把它翻成同一句「码或登录过期」——不能复用全局的 `LOGIN_BAD_CREDENTIALS → 邮箱或密码错误`
+ * 映射，那是第一步的口径，用在第二步会把用户引去重输密码（密码本来就已经对了）。
+ */
+export function describeMfaVerifyError(detail: string, status?: number): string {
+  if (detail === 'LOGIN_BAD_CREDENTIALS' || status === 401) return MFA_VERIFY_FAILED_MESSAGE;
+  if (detail && /[\u4e00-\u9fff]/.test(detail)) return detail;
+  return describeAuthError(detail, status);
+}
+
+/**
+ * 登录第二步：半程令牌 + 六位验证码换会话。
+ *
+ * 契约：`POST /api/auth/mfa/verify`，JSON body `{mfa_token, code}`，成功 204 并下发与正常登录
+ * 同一条路径的 cookie。`notifyUnauthorized: false` 不能漏：401 在这里是「码错/令牌过期」的
+ * 预期结果，用户此时还没有登录态，走全局 401 只会把人打回第一步、连重试的机会都没有。
+ * 验证码先经 `sanitizeTotpCode` 净化（只留数字六位）再发出；半程令牌只存在于本次调用与
+ * `useAuth` 的内存状态里，不落任何持久化。
+ */
+export async function verifyMfa(mfaToken: string, code: string): Promise<AuthResult> {
+  let response: Response;
+  try {
+    response = await apiFetch('/api/auth/mfa/verify', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mfa_token: mfaToken, code: sanitizeTotpCode(code) }),
+      notifyUnauthorized: false,
+      timeoutMs: AUTH_TIMEOUT_MS,
+    });
+  } catch (err) {
+    console.error('两步验证请求失败:', err);
+    return { ok: false, message: describeConnectionError(err) };
+  }
+
+  if (response.ok) return { ok: true };
+
+  return { ok: false, message: describeMfaVerifyError(await readErrorDetail(response), response.status) };
+}
+
+/** 生成两步验证待确认 secret 的结果（明文只在这一次响应里出现，见 `setupMfa`）。 */
+export interface MfaSetupData {
+  secret: string;
+  otpauthUri: string;
+}
+
+export type MfaSetupResult = { ok: true; data: MfaSetupData } | { ok: false; message: string };
+
+/**
+ * 生成新的两步验证 secret（待确认态）。
+ *
+ * 契约：`POST /api/auth/mfa/setup`（无请求体），成功 200 `{secret, otpauth_uri}`。
+ * 前端只展示文本物料（本前端没有二维码库，不为扫码硬加依赖）：
+ * secret 供手动录入，otpauth URI 供验证器 App 导入。两者都不得落任何持久化，
+ * 用户确认启用后就应从界面状态里清掉。重复调用覆盖上一个待确认 secret（服务端语义）。
+ */
+export async function setupMfa(): Promise<MfaSetupResult> {
+  let response: Response;
+  try {
+    response = await apiFetch('/api/auth/mfa/setup', {
+      method: 'POST',
+      timeoutMs: AUTH_TIMEOUT_MS,
+    });
+  } catch (err) {
+    console.error('生成两步验证请求失败:', err);
+    return { ok: false, message: describeConnectionError(err) };
+  }
+
+  if (!response.ok) {
+    return { ok: false, message: describeAuthError(await readErrorDetail(response), response.status) };
+  }
+
+  try {
+    const body = (await response.json()) as { secret?: unknown; otpauth_uri?: unknown };
+    if (typeof body?.secret !== 'string' || !body.secret || typeof body?.otpauth_uri !== 'string' || !body.otpauth_uri) {
+      return { ok: false, message: '服务器返回的两步验证信息不完整，请重试' };
+    }
+    return { ok: true, data: { secret: body.secret, otpauthUri: body.otpauth_uri } };
+  } catch {
+    return { ok: false, message: '服务器返回的两步验证信息无效，请重试' };
+  }
+}
+
+/**
+ * 验证码确认启用两步验证。契约：`POST /api/auth/mfa/confirm` `{code}` → 204。
+ * 码错回 400 `MFA_BAD_CODE`，表单留在原地可重试（服务端不启用、不清待确认 secret）。
+ */
+export async function confirmMfa(code: string): Promise<AuthResult> {
+  let response: Response;
+  try {
+    response = await apiFetch('/api/auth/mfa/confirm', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ code: sanitizeTotpCode(code) }),
+      timeoutMs: AUTH_TIMEOUT_MS,
+    });
+  } catch (err) {
+    console.error('确认启用两步验证失败:', err);
+    return { ok: false, message: describeConnectionError(err) };
+  }
+
+  if (response.ok) return { ok: true };
+
+  return { ok: false, message: describeAuthError(await readErrorDetail(response), response.status) };
+}
+
+/**
+ * 关闭两步验证（双因子确认）。契约：`POST /api/auth/mfa/disable` `{password, code}` → 204。
+ *
+ * 密码错回 400 `MFA_BAD_CREDENTIALS`、验证码错回 400 `MFA_BAD_CODE`；两者用的都是 400 而非
+ * 401，与改密「填错当前密码不登出」同口径（本调用也没有 `notifyUnauthorized: false` 需要：
+ * 401 只会在会话真的失效时出现，那时走全局退出是正确的）。调用方提交后必须清掉密码状态。
+ */
+export async function disableMfa(password: string, code: string): Promise<AuthResult> {
+  let response: Response;
+  try {
+    response = await apiFetch('/api/auth/mfa/disable', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ password, code: sanitizeTotpCode(code) }),
+      timeoutMs: AUTH_TIMEOUT_MS,
+    });
+  } catch (err) {
+    console.error('关闭两步验证失败:', err);
+    return { ok: false, message: describeConnectionError(err) };
+  }
 
   if (response.ok) return { ok: true };
 
@@ -333,7 +505,12 @@ export type LoginAttempt =
    *   - `session`：POST 成功但会话没建立（cookie 没被接受、探测网络失败），
    *     调用方必须把状态明确退回未登录，不能停在「已登录但不知道是谁」。
    */
-  | { ok: false; stage: 'credentials' | 'session'; message: string };
+  | { ok: false; stage: 'credentials' | 'session'; message: string }
+  /**
+   * 密码已通过、账号启用了两步验证：还没登录，调用方留在登录页切换到验证码步骤，
+   * 凭 `mfaToken` 调 `verifyMfaWithSession` 完成第二步（本变体没有 `message`：不是错误）。
+   */
+  | { ok: false; stage: 'mfa'; mfaToken: string };
 
 /**
  * 登录的完整流程：POST 之后还要探测一次 `/me`。
@@ -342,7 +519,7 @@ export type LoginAttempt =
  * 两步必须包在同一个 pending 窗口里（见 `use-auth.ts` 的 `login`）。
  */
 export async function loginWithSession(email: string, password: string): Promise<LoginAttempt> {
-  let result: AuthResult;
+  let result: LoginResult;
   try {
     result = await login(email, password);
   } catch (err) {
@@ -352,6 +529,21 @@ export async function loginWithSession(email: string, password: string): Promise
 
   if (!result.ok) return { ok: false, stage: 'credentials', message: result.message };
 
+  // 已启用两步验证：密码对了但会话还没建立，停在半程，调用方切到验证码步骤
+  if ('mfaRequired' in result && result.mfaRequired) {
+    return { ok: false, stage: 'mfa', mfaToken: result.mfaToken };
+  }
+
+  return fetchEstablishedUser();
+}
+
+/**
+ * POST 已成功的登录（第一步直登、或第二步 verify）之后共用的后半程：探测 `/me` 确认会话真的建立。
+ *
+ * 两条登录路（无 MFA 的一步登录、MFA 的两步登录）必须共用这一段：cookie 有没有被浏览器接受，
+ * 只有探测知道；各写一份探测就会漂移（例如只改一处漏 bump 世代，老 401 就能打掉新会话）。
+ */
+async function fetchEstablishedUser(): Promise<LoginAttempt> {
   try {
     const user = await fetchCurrentUser();
     if (!user) {
@@ -368,6 +560,20 @@ export async function loginWithSession(email: string, password: string): Promise
     console.error('登录成功但获取用户信息失败:', err);
     return { ok: false, stage: 'session', message: describeConnectionError(err) };
   }
+}
+
+/**
+ * 第二步的完整流程：POST verify（下发同一条 cookie 路径的会话）之后与直登共用探测后半程。
+ *
+ * 码错/令牌过期是 `credentials` 阶段失败（POST 本身被拒，`message` 已是统一口径文案）；
+ * 调用方（`useAuth.verifyMfa`）据此留在验证码页原地重试，不退回密码步骤——
+ * 密码已经验过，让用户重输密码没有意义；要返回第一步由页面上的「重新登录」显式触发。
+ */
+export async function verifyMfaWithSession(mfaToken: string, code: string): Promise<LoginAttempt> {
+  const result = await verifyMfa(mfaToken, code);
+  if (!result.ok) return { ok: false, stage: 'credentials', message: result.message };
+
+  return fetchEstablishedUser();
 }
 
 export type RegisterOutcome = 'ok' | 'login-failed' | 'failed';
@@ -410,7 +616,8 @@ export async function registerWithSession(
   const attempt = await loginWithSession(email, password);
   if (attempt.ok) return { ok: true, outcome: 'ok', user: attempt.user };
 
-  console.warn('账号已创建，但自动登录失败:', attempt.message);
+  // 新注册账号不可能已启用 MFA（默认关），mfa 阶段在此只是类型上兜底分支
+  console.warn('账号已创建，但自动登录失败:', attempt.stage === 'mfa' ? '需要两步验证' : attempt.message);
   return { ok: false, outcome: 'login-failed', message: REGISTER_LOGIN_FAILED_MESSAGE };
 }
 
@@ -504,6 +711,13 @@ const AUTH_ERROR_MESSAGES: Record<string, string> = {
   // 服务端对无效/过期/已消费/账号封禁统一用这一个码：不区分原因正是防枚举的口径，
   // 前端只给一句可行动的话（找管理员重新签发），不替服务端猜是哪个原因。
   RESET_PASSWORD_BAD_TOKEN: '重置链接无效或已过期，请向管理员索取新的重置链接',
+  // 两步验证管理端点的机器码（设置页启用/关闭表单用；第二步的 LOGIN_BAD_CREDENTIALS
+  // 不走这张表，口径不同见 describeMfaVerifyError）
+  MFA_BAD_CODE: '验证码不正确',
+  MFA_BAD_CREDENTIALS: '当前密码不正确',
+  MFA_NOT_SETUP: '请先生成两步验证设置，再输入验证码确认',
+  MFA_NOT_ENABLED: '两步验证尚未启用',
+  MFA_ALREADY_ENABLED: '两步验证已启用，请先关闭再重新设置',
 };
 
 /** 字段路径里常见的字段名 → 中文。取不到就保留英文路径，至少能定位。 */

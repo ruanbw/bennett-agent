@@ -8,10 +8,10 @@ from fastapi_users_db_sqlalchemy.access_token import (
     SQLAlchemyAccessTokenDatabase,
     SQLAlchemyBaseAccessTokenTableUUID,
 )
-from sqlalchemy import String, delete
+from sqlalchemy import Boolean, String, delete
 from sqlalchemy.orm import Mapped, mapped_column
 
-from app.db.base import Base, enum_check
+from app.db.base import Base, EncryptedText, enum_check
 from app.db.session_cache import (
     _session_cache_backfill,
     _session_cache_delete,
@@ -40,6 +40,16 @@ class User(SQLAlchemyBaseUserTableUUID, Base):
         default=ROLE_USER,
         server_default=ROLE_USER,
     )
+
+    #: TOTP 两步验证的 secret（Base32）。用 `EncryptedText` 落库加密（与提供商 API Key 同一原语，
+    #: `enc:v2:` 前缀），业务代码读到的永远是解密后的明文；解不开时该列类型返回 None——对 MFA
+    #: 意味着「验证不了」，登录第二步必须按未通过处理（fail-closed），绝不放行，见 `app/services/mfa.py`。
+    #: 与 `totp_enabled` 合起来表达三态：(NULL, false)=未启用/已清除，(secret, false)=已生成待确认，
+    #: (secret, true)=已启用。单看 secret 非空分不清「待确认」与「已启用」，故两列缺一不可。
+    totp_secret: Mapped[str | None] = mapped_column(EncryptedText, nullable=True)
+    #: 是否已启用两步验证。默认 false：存量用户与新注册用户登录行为逐字不变，只有本人走完
+    #: setup→confirm 呼唤出验证码并确认后才置 true。
+    totp_enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default="false")
 
     @property
     def role_level(self) -> Role:

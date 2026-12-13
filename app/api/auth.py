@@ -1,15 +1,19 @@
-"""认证 HTTP 接口：注册 / 登录 / 登出 / 当前用户 / 改密 / 重置密码消费。
+"""认证 HTTP 接口：注册 / 登录 / 登出 / 当前用户 / 改密 / 重置密码消费 / TOTP 两步验证。
 
-登录必须发表单编码（`username` 填邮箱 + `password`），发 JSON 直接 422；凭据错误返回 400，401 专指没有有效登录态。
+登录必须发表单编码（`username` 填邮箱 + `password`），发 JSON 直接 422；凭据错误返回 400，401 专指没有有效登录态
+（MFA 第二步的 401 是「验证码/半程令牌没通过」的专用形状，见 `mfa_verify`，前端按端点路径单独处置，不当会话过期）。
 没有按邮箱自助申请的忘记密码 / 邮箱验证路由：未配 SMTP，挂上却不发信比没有更糟。重置只有凭令牌消费一条路
 （令牌由管理员线下转交，无邮件通道）；超管密码丢失只能 `seed_admin.py --force-reset`。
 """
 
 import logging
+from typing import Any
 
 import anyio
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
+from fastapi.responses import JSONResponse
 from fastapi.routing import APIRoute
+from fastapi.security import OAuth2PasswordRequestForm
 from fastapi_users.exceptions import (
     InvalidPasswordException,
     InvalidResetPasswordToken,
@@ -23,6 +27,11 @@ from app.api.rate_limit import enforce_auth_rate_limit, make_limiter, too_many
 from app.config import settings
 from app.db import User, delete_user_access_tokens
 from app.schemas.user import (
+    MfaConfirmRequest,
+    MfaDisableRequest,
+    MfaRequiredResponse,
+    MfaSetupResponse,
+    MfaVerifyRequest,
     PasswordChangeRequest,
     PasswordResetRequest,
     StepUpRequest,
@@ -34,10 +43,19 @@ from app.services.auth import (
     MIN_PASSWORD_LENGTH,
     UserManager,
     auth_backend,
+    complete_login,
     cookie_transport,
     current_active_user,
     fastapi_users,
     get_user_manager,
+)
+from app.services.mfa import (
+    decode_mfa_token,
+    generate_totp_secret,
+    issue_mfa_token,
+    mfa_is_enabled,
+    provisioning_uri,
+    verify_totp_code,
 )
 from app.services.step_up import grant_step_up
 
@@ -78,22 +96,60 @@ def _localize_generated_routes(auth_router: APIRouter) -> None:
             route.summary, route.description = text
 
 
-def _limit_login_only(auth_router: APIRouter) -> None:
-    """给 login 路由挂上 IP 限流（它与 logout 生成在同一个 router 里，只能按路径挑）。
-
-    不能两个都加：登出被限流会让用户连登出都做不了，而它也不是暴力破解的目标。
-    """
-    for route in auth_router.routes:
-        if getattr(route, "path", None) == "/login":
-            assert isinstance(route, APIRoute)  # 同上：框架路由列表的静态类型宽于实际元素
-            route.dependencies.append(Depends(enforce_auth_rate_limit))
-
-
 # POST /api/auth/login、POST /api/auth/logout
+#
+# 登录不用框架生成的路由：已启用 TOTP 的账号第一步必须能「验完密码不发 cookie」，
+# 而框架路由在 authenticate 之后无条件走 `backend.login` 发会话，没有插入点
+# （耦合面只有这三步）。所以这里只摘掉生成路由里的 /login、保留 /logout，
+# 自定义登录端点（下方 `/login`）与框架逐项同形：authenticate → is_active 检查 →
+# `complete_login` 发会话（`auth_backend.login` + `on_after_login`，与框架同一条路径）。
+# 唯一插入点在发会话之前：启用了 MFA 就改回半程信号。未启用用户走到的仍是原来那条路。
 _auth_router = fastapi_users.get_auth_router(auth_backend)
-_limit_login_only(_auth_router)
+_auth_router.routes = [route for route in _auth_router.routes if getattr(route, "path", None) != "/login"]
 _localize_generated_routes(_auth_router)
 router.include_router(_auth_router)
+
+
+@router.post(
+    "/login",
+    summary="登录（下发会话 cookie；已启用两步验证的账号先回半程信号）",
+    description=(
+        "请求体是**表单编码**（`application/x-www-form-urlencoded`，字段 `username` / `password`），"
+        "不是 JSON：这是 OAuth2 密码流的标准形状。未启用两步验证时成功返回 204 并设置 HttpOnly 会话 cookie；"
+        "已启用两步验证时密码正确也**不发 cookie**，改回 200 `{\"mfa_required\": true, \"mfa_token\": \"...\"}`，"
+        "客户端凭该半程令牌 + 六位验证码调 `POST /api/auth/mfa/verify` 完成登录。"
+        "失败返回 400（凭据错误）。同一来源 IP 有请求频率上限。"
+    ),
+    dependencies=[Depends(enforce_auth_rate_limit)],
+)
+async def login(
+    request: Request,
+    credentials: OAuth2PasswordRequestForm = Depends(),  # noqa: B008
+    user_manager: UserManager = Depends(get_user_manager),  # noqa: B008
+    strategy: Any = Depends(auth_backend.get_strategy),  # noqa: B008, ANN401
+) -> Response:
+    """登录第一步：表单密码校验；启用了 TOTP 的账号到此为止、不发会话，只回半程信号。
+
+    与框架生成路由逐项同形（`fastapi_users/router/auth.py` 的 login 体），差别只有 MFA 分支：
+    框架那条在 authenticate 后先查 `is_active`（本项目没有邮箱验证，`requires_verification`
+    恒为 False，框架的未验证分支不适用、无需复刻），再 `backend.login` 发会话并发
+    `on_after_login`。这里发会话统一走 `services.auth.complete_login`——第二步端点用的是
+    同一个函数，两条路各写一份发 cookie 逻辑是明确禁止的（漂移一处 = MFA 登录绕过另一处）。
+    MFA 分支不发 cookie、也不调 `on_after_login`（没有会话可清理）：过期会话清理发生在
+    第二步真正发会话时。
+    """
+    user = await user_manager.authenticate(credentials)
+
+    if user is None or not user.is_active:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=ErrorCode.LOGIN_BAD_CREDENTIALS,
+        )
+    if mfa_is_enabled(user):
+        return JSONResponse(
+            content=MfaRequiredResponse(mfa_required=True, mfa_token=issue_mfa_token(user.id)).model_dump()
+        )
+    return await complete_login(request, user, user_manager, strategy)
 
 
 async def enforce_registration_enabled() -> None:
@@ -204,6 +260,16 @@ async def reset_password(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=ErrorCode.RESET_PASSWORD_BAD_TOKEN,
         ) from exc
+
+    # 密码重置是管理员签发令牌背书的恢复通道：重置成功一并关闭两步验证。
+    # 用户丢了验证器时这条通道是他唯一能自助恢复的路——只让改密码、不清 MFA 的话，
+    # 他改完密码仍卡在登录第二步，不等于真把人救回来。重置本身已等于账号接管级动作
+    # （改密码、旧会话全死都在这里发生），在此多清一个 TOTP 不扩大失陷面。
+    # 只在确有启用位或 secret 时多写一次：从未启用 MFA 的用户走这条路逐字不变（不多一次 update）。
+    # 直写 user_db 而不是 manager.update()：后者删会话的副作用上一行已显式做过，不重复。
+    if mfa_is_enabled(user) or getattr(user, "totp_secret", None):
+        await user_manager.user_db.update(user, {"totp_secret": None, "totp_enabled": False})
+        logger.info("密码重置已一并关闭两步验证: id=%s", user.id)
 
     removed = await delete_user_access_tokens(user.id)
     # 普通日志一行收尾（自助面，不走管理面 admin_audit）；只记用户 id 与失效数，绝不记令牌/密码。
@@ -386,6 +452,210 @@ async def step_up(
 
     logger.info("step-up 再认证成功: email_hash=%s", _step_up_audit_digest(user))
     return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+# ---------------------------------------------------------------------
+# TOTP 两步验证（MFA）：启用（setup→confirm）/ 关闭（双因子）/ 登录第二步（verify）
+#
+# 管理类端点（setup/confirm/disable）都作用于已登录会话对应的账号，并与改密/step-up
+# 共用账号限流桶 `enforce_change_password_rate_limit`（默认 5 次/分钟）：disable 要验当前
+# 密码（Argon2 成本与猜密码面与改密同一份），分开计数等于把当前密码的猜测配额翻倍——
+# 与 step-up 共用同一把桶是同一个理由。verify 是未登录的半程端点，没有账号可按，
+# 挂认证 IP 桶 `enforce_auth_rate_limit`（与 reset-password 同先例，按路径末段自成分桶）。
+# ---------------------------------------------------------------------
+
+
+@router.post(
+    "/mfa/setup",
+    response_model=MfaSetupResponse,
+    summary="生成新的两步验证 secret（待确认态，尚未启用）",
+    description=(
+        "为当前账号生成一个新的 TOTP secret，返回 secret 明文与 `otpauth://` URI 供用户扫码或手动录入。"
+        "此时只是「待确认」：secret 以未启用态落库，直到 `POST /api/auth/mfa/confirm` 验过一次验证码才真正启用。"
+        "重复调用会覆盖上一个待确认 secret（旧值作废）。账号已启用时拒绝并回 409，请先关闭再重设。"
+    ),
+    dependencies=[Depends(enforce_change_password_rate_limit)],
+)
+async def mfa_setup(
+    request: Request,  # noqa: ARG001 - 与改密/step-up 同签名形状；审计只记邮箱摘要，不记来源
+    user: User = Depends(current_active_user),  # noqa: B008
+    user_manager: UserManager = Depends(get_user_manager),  # noqa: B008
+) -> MfaSetupResponse:
+    """生成新 secret 并以未启用态落库，返回给前端展示二维码物料（本批只展示 URI 文本）。
+
+    语义定版：
+    - 落库即写 `(secret, totp_enabled=False)`，覆盖任何上一个待确认 secret——旧待确认值
+      被顶掉作废（拿它生成的验证码 confirm 必错）。这条保证用户中途放弃设置不会留下一个
+      「半启用」状态：未 confirm 的账号登录行为与未启用逐字一致。
+    - 已启用时不允许 setup 覆盖：那等于在不验验证码的情况下把已启用的 secret 降格成
+      待确认态（未 confirm 前登录不再要求第二步），是静默降级。要改绑验证器必须先走
+      disable（验密码+验证码）再重新 setup。
+    - 直写 `user_db.update` 而非 `manager.update()`：后者触发 `on_after_update` 删除该用户
+      全部会话（含本次），setup 不该把当前登录踢下线。
+    """
+    if mfa_is_enabled(user):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="MFA_ALREADY_ENABLED",
+        )
+
+    secret = generate_totp_secret()
+    await user_manager.user_db.update(user, {"totp_secret": secret, "totp_enabled": False})
+    logger.info("MFA setup 生成待确认 secret: email_hash=%s", _step_up_audit_digest(user))
+    return MfaSetupResponse(secret=secret, otpauth_uri=provisioning_uri(secret, email=user.email))
+
+
+@router.post(
+    "/mfa/confirm",
+    status_code=status.HTTP_204_NO_CONTENT,
+    summary="用验证码确认启用两步验证",
+    description=(
+        "校验用户在验证器 App 上生成的六位验证码；通过才把待确认 secret 置为启用，此后登录要走第二步。"
+        "未 setup 过或已启用时拒绝；验证码错回 400 `MFA_BAD_CODE` 且不启用，可原地重试。"
+    ),
+    dependencies=[Depends(enforce_change_password_rate_limit)],
+)
+async def mfa_confirm(
+    payload: MfaConfirmRequest,
+    request: Request,  # noqa: ARG001 - 同 setup：审计只记邮箱摘要
+    user: User = Depends(current_active_user),  # noqa: B008
+    user_manager: UserManager = Depends(get_user_manager),  # noqa: B008
+) -> Response:
+    """验证码对了才置启用位；错码不启用、留在待确认态可重试（不消耗、不清 secret）。
+
+    secret 取自本次会话在库里的待确认值，解不开密文时读回 None（`EncryptedText` 的口径），
+    按「未 setup」拒绝——fail-closed，不因为读不出就直接启用。
+    """
+    if mfa_is_enabled(user):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="MFA_ALREADY_ENABLED",
+        )
+    secret = getattr(user, "totp_secret", None)
+    if not secret:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="MFA_NOT_SETUP",
+        )
+    if not verify_totp_code(secret, payload.code):
+        logger.warning("MFA confirm 验证码不对: email_hash=%s", _step_up_audit_digest(user))
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="MFA_BAD_CODE",
+        )
+
+    await user_manager.user_db.update(user, {"totp_enabled": True})
+    logger.info("MFA 已启用: email_hash=%s", _step_up_audit_digest(user))
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+@router.post(
+    "/mfa/disable",
+    status_code=status.HTTP_204_NO_CONTENT,
+    summary="关闭两步验证（当前密码 + 验证码双因子确认）",
+    description=(
+        "必须同时验对当前密码与六位验证码才可关闭，关后清掉 secret，此后登录不再要求第二步。"
+        "关 MFA 是高敏动作：只持有会话 cookie 的人（或一台被解锁的设备）不该能单独把它关掉——"
+        "密码错回 400 `MFA_BAD_CREDENTIALS`、验证码错回 400 `MFA_BAD_CODE`；未启用回 400 `MFA_NOT_ENABLED`。"
+    ),
+    dependencies=[Depends(enforce_change_password_rate_limit)],
+)
+async def mfa_disable(
+    payload: MfaDisableRequest,
+    request: Request,  # noqa: ARG001 - 同 setup：审计只记邮箱摘要
+    user: User = Depends(current_active_user),  # noqa: B008
+    user_manager: UserManager = Depends(get_user_manager),  # noqa: B008
+) -> Response:
+    """双因子确认后关闭：先验当前密码（与改密同一条 Argon2 路径、进 worker 线程），再验验证码。
+
+    任一不对都不关、都不清 secret：密码对码错、密码错码对，两种都只回各自的 400 且状态不变。
+    顺序刻意是密码在前：验证码猜测因此也要先知道密码，与「只拿到会话偷偷关 MFA」的攻击面正交。
+    成功后 secret 清空、启用位归零，直写 `user_db` 不触发删会话（关闭 MFA 不该把人踢下线）。
+    secret 解不开（读回 None）而启用位还在时，验证码必错、走 `MFA_BAD_CODE`——用户自己关不掉，
+    只能走管理员重置恢复通道（见 docs/features/accounts.md），这正是 fail-closed 的代价面。
+    """
+    secret = getattr(user, "totp_secret", None)
+    if not mfa_is_enabled(user) and not secret:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="MFA_NOT_ENABLED",
+        )
+
+    valid, _ = await anyio.to_thread.run_sync(
+        user_manager.password_helper.verify_and_update,
+        payload.password,
+        user.hashed_password,
+    )
+    if not valid:
+        logger.warning("MFA disable 密码不对: email_hash=%s", _step_up_audit_digest(user))
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="MFA_BAD_CREDENTIALS",
+        )
+    if not verify_totp_code(secret, payload.code):
+        logger.warning("MFA disable 验证码不对: email_hash=%s", _step_up_audit_digest(user))
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="MFA_BAD_CODE",
+        )
+
+    await user_manager.user_db.update(user, {"totp_secret": None, "totp_enabled": False})
+    logger.info("MFA 已关闭: email_hash=%s", _step_up_audit_digest(user))
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+@router.post(
+    "/mfa/verify",
+    summary="登录第二步：半程令牌 + 验证码换会话 cookie",
+    description=(
+        "凭登录第一步回的半程令牌（`mfa_token`）与六位验证码完成登录。"
+        "令牌验不过（无效/过期/用途不符）或验证码错，一律回同一个 401 `LOGIN_BAD_CREDENTIALS`，不可区分。"
+        "通过后走与正常登录完全同一条发会话路径下发 cookie 并回 204。同一来源 IP 有频率上限；"
+        "验证码失败同时计入该账号的登录失败计数（与密码错误同一个每小时上限）。"
+    ),
+    dependencies=[Depends(enforce_auth_rate_limit)],
+)
+async def mfa_verify(
+    payload: MfaVerifyRequest,
+    request: Request,
+    user_manager: UserManager = Depends(get_user_manager),  # noqa: B008
+    strategy: Any = Depends(auth_backend.get_strategy),  # noqa: B008, ANN401
+) -> Response:
+    """半程登录的第二步：验令牌 → 取用户 → 验验证码 → 同一条发会话路径（`complete_login`）。
+
+    失败统一 401 `LOGIN_BAD_CREDENTIALS`：码错、令牌失效/过期/被拿重置令牌混用、用户不存在、
+    已封禁、两步验证期间被关闭，全都回同一个形状，不可区分（区分任意一种都会变成探测信号：
+    攻击者先看「令牌还有效吗」再决定怎么试验证码）。401 在此处不是「会话过期」——前端按
+    `notifyUnauthorized: false` 调用它（与 step-up 同理），留在验证码页原地重试，
+    不触发全局退回登录页。验证码失败计入 per-account 同一失败桶（`record_mfa_failure`），
+    定版与计数清零口径见该方法注释；令牌本身无效时无账号可计，靠端点的 IP 桶兜底。
+    token 在窗口内可重复提交（无状态 JWT、不落 Redis 撤销表）：重放也需要同时持有同一条
+    验证码，窗口（令牌 TTL 与 TOTP ±1 步）都以分钟计，本批接受这一残余面。
+    """
+    user_id = decode_mfa_token(payload.mfa_token)
+    user: User | None = None
+    if user_id is not None:
+        try:
+            user = await user_manager.get(user_id)
+        except UserNotExists:
+            user = None
+
+    if user is None or not user.is_active or not mfa_is_enabled(user):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail=ErrorCode.LOGIN_BAD_CREDENTIALS,
+        )
+
+    # secret 解不开时 EncryptedText 给 None：verify_totp_code 对空 secret 直接判 False，
+    # 第二步 fail-closed（统一 401），且这次失败照常计入账号桶，不因密钥事故静默放行。
+    if not verify_totp_code(getattr(user, "totp_secret", None), payload.code):
+        await user_manager.record_mfa_failure(user)
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail=ErrorCode.LOGIN_BAD_CREDENTIALS,
+        )
+
+    return await complete_login(request, user, user_manager, strategy)
 
 
 @router.get("/me", response_model=UserRead, summary="获取当前登录用户")

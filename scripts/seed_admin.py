@@ -100,13 +100,28 @@ async def _reset_password(user: User, password: str) -> User:
     会话清理不是可选项：密码重置的典型场景就是「密码可能泄露了」。旧 token 还能用
     的话，这次重置等于只防住了新登录。`UserManager.on_after_update` 已经会删该用户
     的全部 access_token 行，这里只需要走 `manager.update()` 就能自动获得那个行为。
+
+    两步验证同步关闭（口径见 docs/features/accounts.md「管理员重置」节）：强制重置的
+    典型场景还包括「验证器丢了、锁在门外」——只改密码不清 MFA 的话，重置完仍然过不了
+    登录第二步，等于没救回来。所以只要该账号有启用中的两步验证或待确认 secret，
+    就一并清掉、恢复 `(NULL, false)`，并在脚本输出里明说（脚本的 print 就是运维留痕）。
+    从未设置过 MFA 的账号不多写：属性本就为空，跳过清理保持原路径逐字不变。
     """
     async with async_session_maker() as session:
         manager = _manager(session)
         merged = await session.merge(user)
+        had_mfa = bool(getattr(merged, "totp_enabled", False) or getattr(merged, "totp_secret", None))
         updated = await manager.update(UserUpdate(password=password), merged, safe=False)
+        if had_mfa:
+            updated.totp_secret = None
+            updated.totp_enabled = False
         await session.commit()
         await session.refresh(updated)
+        if had_mfa:
+            print(
+                "  该账号的两步验证（TOTP）已一并关闭，下次登录只验新密码；"
+                "如需恢复两步验证请登录后在设置页重新启用。"
+            )
         return updated
 
 

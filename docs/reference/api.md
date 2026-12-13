@@ -50,9 +50,9 @@ SSE 对话是例外：HTTP 已经返回 200，失败在流里以 `{"type":"error
 
 | 桶 | 键 | 默认配额 | 端点 |
 | --- | --- | --- | --- |
-| 认证 | 来源 IP + 路径末段（login 与 register、reset-password 各自分桶） | 10 / 分钟 | `POST /api/auth/login`、`POST /api/auth/register`、`POST /api/auth/reset-password` |
+| 认证 | 来源 IP + 路径末段（login 与 register、reset-password、mfa/verify 各自分桶） | 10 / 分钟 | `POST /api/auth/login`、`POST /api/auth/register`、`POST /api/auth/reset-password`、`POST /api/auth/mfa/verify` |
 | 对话 | `user:<id>` | 30 / 分钟 | `POST /api/chat`、`POST /api/chat/title`、`POST /api/chat/suggestions` |
-| 改密 + step-up | `change-password:user:<id>`（两端共用同一桶） | 5 / 分钟 | `POST /api/auth/change-password`、`POST /api/auth/step-up` |
+| 改密 + step-up + MFA 管理 | `change-password:user:<id>`（共用同一桶） | 5 / 分钟 | `POST /api/auth/change-password`、`POST /api/auth/step-up`、`POST /api/auth/mfa/setup`、`POST /api/auth/mfa/confirm`、`POST /api/auth/mfa/disable` |
 | 同步 | `user:<id>` | 120 / 分钟 | `POST /api/sync/push`、`GET /api/sync/pull` |
 
 被限流时返回 429，带四个响应头：
@@ -77,7 +77,11 @@ X-RateLimit-Reset: 12
 
 | 方法 | 路径 | 鉴权 | 限流 | 请求 → 响应 | 说明 |
 | --- | --- | --- | --- | --- | --- |
-| POST | `/api/auth/login` | 无 | IP 桶 | 表单 → 204 | 必须发 `application/x-www-form-urlencoded`，字段 `username`（填邮箱）与 `password`；发 JSON 直接 422，凭据错误 400 |
+| POST | `/api/auth/login` | 无 | IP 桶 | 表单 → 204（未启用 MFA）/ 200 `MfaRequiredResponse`（已启用 MFA） | 必须发 `application/x-www-form-urlencoded`，字段 `username`（填邮箱）与 `password`；发 JSON 直接 422，凭据错误 400；已启用两步验证时密码正确也不发 cookie，只回半程信号 |
+| POST | `/api/auth/mfa/setup` | Cookie | 账号桶（与改密共用） | — → `MfaSetupResponse` | 生成新的待确认 TOTP secret（明文只回这一次，以未启用态落库）；重复调用覆盖旧待确认值；已启用时 409 `MFA_ALREADY_ENABLED` |
+| POST | `/api/auth/mfa/confirm` | Cookie | 账号桶（与改密共用） | `MfaConfirmRequest` → 204 | 六位验证码对了才启用；错 400 `MFA_BAD_CODE`（可重试），未 setup 400 `MFA_NOT_SETUP`，已启用 409 |
+| POST | `/api/auth/mfa/verify` | 无（凭半程令牌） | IP 桶 | `MfaVerifyRequest` → 204 | 登录第二步：半程令牌 + 验证码换会话 cookie（走与正常登录同一条发会话路径）；一切失败统一 401 `LOGIN_BAD_CREDENTIALS`；验证码失败计入该账号登录失败计数 |
+| POST | `/api/auth/mfa/disable` | Cookie | 账号桶（与改密共用） | `MfaDisableRequest` → 204 | 当前密码 + 验证码双因子都对才关并清 secret；密码错 400 `MFA_BAD_CREDENTIALS`、码错 400 `MFA_BAD_CODE`、未启用 400 `MFA_NOT_ENABLED` |
 | POST | `/api/auth/logout` | Cookie | 无 | — → 204 | 删掉 `access_token` 表里那一行，该会话立刻失效；不带 cookie 时 401 |
 | POST | `/api/auth/register` | 无 | IP 桶 | `UserCreate` → 202 空 body | 邮箱已存在也返回 202（不做邮箱枚举）；密码不达标 400；`REGISTRATION_ENABLED=false` 时 403 |
 | POST | `/api/auth/change-password` | Cookie | 账号桶 | `PasswordChangeRequest` → 204 | 必须验证当前密码；成功后该账号全部会话（含本次）立即失效 |
@@ -85,7 +89,7 @@ X-RateLimit-Reset: 12
 | POST | `/api/auth/step-up` | Cookie | 账号桶（与改密共用） | `StepUpRequest` → 204 | 重新验证当前密码，成功后在 Redis 写短时 grant（TTL 默认 300 秒）；密码错 401 `LOGIN_BAD_CREDENTIALS`，Redis 不可用 503；不签发新 cookie、不刷新会话 |
 | GET | `/api/auth/me` | Cookie | 无 | — → `UserRead` | 前端启动时用它判断登录态；`role` 每次请求都从库里读 |
 
-登录与登出的成功状态码都是 204（cookie transport 的约定），响应里没有 body，会话在 `Set-Cookie` 里。
+登录与登出的成功状态码都是 204（cookie transport 的约定），响应里没有 body，会话在 `Set-Cookie` 里。唯一例外是已启用两步验证账号的登录第一步：200 + 半程信号 JSON（下表模型），没有 `Set-Cookie`——拿到它不等于已登录，必须再走 `mfa/verify`。
 
 ### `UserCreate`
 
@@ -107,6 +111,7 @@ X-RateLimit-Reset: 12
 | `is_superuser` | bool | 由 `role` 派生，`role >= admin` 时为真 |
 | `is_verified` | bool | 没有邮箱验证流程；管理员建号时置真 |
 | `role` | str | `user` / `admin` / `superadmin`，鉴权以它为准而不是 `is_superuser` |
+| `totp_enabled` | bool | 是否已启用 TOTP 两步验证；只回布尔位，secret 绝不进任何响应 |
 
 ### `PasswordChangeRequest`
 
@@ -114,6 +119,25 @@ X-RateLimit-Reset: 12
 | --- | --- | --- | --- |
 | `current_password` | str（1..128） | 是 | 当前密码；错则 400 `CHANGE_PASSWORD_BAD_CREDENTIALS` |
 | `new_password` | str（1..128） | 是 | 与当前密码相同则 400 `CHANGE_PASSWORD_SAME`；长度与强度走与注册同一条校验 |
+
+### `MfaSetupResponse` / `MfaRequiredResponse`
+
+| 模型 | 字段 | 类型 | 含义 |
+| --- | --- | --- | --- |
+| `MfaSetupResponse` | `secret` | str | 本次生成的待确认 TOTP secret（Base32）；明文只出现在这一次响应，前端展示后不得持久化 |
+| `MfaSetupResponse` | `otpauth_uri` | str | `otpauth://totp/...` 导入 URI（发行方 `Bennett Agent`、账号名为邮箱）；前端只展示文本，无二维码 |
+| `MfaRequiredResponse` | `mfa_required` | bool（恒 true） | 登录第一步回的半程信号：密码对了但还没登录 |
+| `MfaRequiredResponse` | `mfa_token` | str | 短期半程令牌（HS256 JWT，`aud=bennett:mfa-login`，只带 `sub`；TTL 由 `AUTH_MFA_TOKEN_TTL_SECONDS` 决定，默认 300 秒），只用于 `mfa/verify` |
+
+### `MfaConfirmRequest` / `MfaVerifyRequest` / `MfaDisableRequest`
+
+| 模型 | 字段 | 类型 | 必填 | 含义 |
+| --- | --- | --- | --- | --- |
+| `MfaConfirmRequest` | `code` | str（1..16） | 是 | 六位验证码（可带空格/连字符，服务端归一化）；账号由会话 cookie 决定 |
+| `MfaVerifyRequest` | `mfa_token` | str（1..2048） | 是 | 登录第一步回的半程令牌（`sub` 决定账号，与重置令牌 `aud` 隔离、混用即 401） |
+| `MfaVerifyRequest` | `code` | str（1..16） | 是 | 六位验证码（±1 步窗口） |
+| `MfaDisableRequest` | `password` | str（1..128） | 是 | 当前密码（双因子之一） |
+| `MfaDisableRequest` | `code` | str（1..16） | 是 | 六位验证码（双因子之二）；两项都对才关 |
 
 ### `StepUpRequest`
 

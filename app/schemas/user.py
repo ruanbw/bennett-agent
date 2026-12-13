@@ -16,6 +16,9 @@ class UserRead(schemas.BaseUser[uuid.UUID]):
 
     #: 角色字符串（`user` / `admin` / `superadmin`），见 `app/roles.py`；默认值让直接构造的调用点不必补字段。
     role: str = Field(default=ROLE_USER, description="角色：user / admin / superadmin")
+    #: 两步验证是否已启用（true 才会在登录第二步要求验证码）。只回布尔位：secret 本身绝不进任何响应，
+    #: 否则拿到 `/me` 响应就能离线生成验证码。默认值让不带该列的替身用户对象也能构造本模型。
+    totp_enabled: bool = Field(default=False, description="是否已启用 TOTP 两步验证")
 
 
 class UserCreate(schemas.BaseUserCreate):
@@ -51,6 +54,52 @@ class PasswordResetRequest(BaseModel):
 
     token: str = Field(min_length=1, max_length=2048)
     password: str = Field(min_length=1, max_length=128)
+
+
+class MfaSetupResponse(BaseModel):
+    """`POST /api/auth/mfa/setup` 的响应：本次生成的待确认 secret 与 otpauth URI。
+
+    secret 明文只在这一次响应里出现（前端拿去展示手动输入码与 otpauth URI），之后只存在于
+    服务端加密列里，前端不得持久化它。此时 secret 已以未启用态落库，confirm 通过才真正启用。
+    """
+
+    secret: str = Field(description="TOTP secret（Base32），供用户在验证器 App 里手动输入")
+    otpauth_uri: str = Field(description="otpauth:// URI，可交给验证器 App 扫码/导入（本批前端只展示文本）")
+
+
+class MfaConfirmRequest(BaseModel):
+    """启用确认入参：只带六位验证码，账号永远是会话 cookie 对应的那个（与改密/step-up 同理）。"""
+
+    code: str = Field(min_length=1, max_length=16)
+
+
+class MfaVerifyRequest(BaseModel):
+    """登录第二步入参：半程令牌（登录第一步响应回的 `mfa_token`）+ 六位验证码。
+
+    令牌上限只挡异常体积的输入；令牌本身是三段式 JWT（几百字符），验证码长度上限同 confirm。
+    不带邮箱/密码：身份已由第一步在服务端认定，令牌的 `sub` 决定是哪个账号。
+    """
+
+    mfa_token: str = Field(min_length=1, max_length=2048)
+    code: str = Field(min_length=1, max_length=16)
+
+
+class MfaDisableRequest(BaseModel):
+    """关闭两步验证入参：当前密码 + 六位验证码，双因子都对才关（关 MFA 是高敏动作，见端点注释）。"""
+
+    password: str = Field(min_length=1, max_length=128)
+    code: str = Field(min_length=1, max_length=16)
+
+
+class MfaRequiredResponse(BaseModel):
+    """登录第一步命中已启用 TOTP 时的响应形状（定版）：不发 cookie，只回半程信号。
+
+    与正常登录的 204 空响应严格分开：拿到这个形状就表示「密码对了，但还没登录」，
+    客户端应在同一页切到验证码步骤，凭 `mfa_token` + 验证码调 `POST /api/auth/mfa/verify`。
+    """
+
+    mfa_required: bool = Field(description="恒为 true：本次登录需要走第二步验证码")
+    mfa_token: str = Field(description="短期半程令牌（JWT，aud=bennett:mfa-login），只用于第二步")
 
 
 class StepUpRequest(BaseModel):

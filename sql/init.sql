@@ -81,6 +81,10 @@ CREATE TABLE IF NOT EXISTS "user" (
     is_active       BOOLEAN       NOT NULL,
     is_superuser    BOOLEAN       NOT NULL,
     is_verified     BOOLEAN       NOT NULL,
+    -- TOTP 两步验证（默认关）：totp_secret 存 EncryptedText 密文（enc:v2: 前缀），
+    -- 与 totp_enabled 合起来表达三态：(NULL,false)=未启用，(secret,false)=待确认，(secret,true)=已启用。
+    totp_secret     TEXT,
+    totp_enabled    BOOLEAN       NOT NULL DEFAULT false,
     CONSTRAINT ck_user_role CHECK (role IN ('user', 'admin', 'superadmin'))
 );
 CREATE UNIQUE INDEX IF NOT EXISTS ix_user_email ON "user" (email);
@@ -358,5 +362,5 @@ ON CONFLICT (email) DO NOTHING;
 -- 应用启动时会跳过这一行（留作缺失），让运行器按版本 0 起补齐全部迁移后自行置位。
 -- bump 流程见文件头注释。
 INSERT INTO app_setting (key, value, updated_at)
-VALUES ('schema_version', '2', now())
+VALUES ('schema_version', '3', now())
 ON CONFLICT (key) DO NOTHING;

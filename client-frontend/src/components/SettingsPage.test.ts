@@ -124,6 +124,28 @@ describe('账号与安全分区', () => {
     expect(html).toContain('未');
   });
 
+  it('两步验证块在账号区：未启用时显示状态与「启用」入口', () => {
+    const html = renderToStaticMarkup(
+      createElement(AccountSection, { userEmail: 'a@example.com', userTotpEnabled: false })
+    );
+
+    expect(html).toContain('两步验证');
+    expect(html).toContain('当前状态');
+    expect(html).toContain('未启用');
+    expect(html).toContain('启用两步验证');
+    expect(html).not.toContain('关闭两步验证');
+  });
+
+  it('两步验证块：已启用时显示已启用与「关闭」入口', () => {
+    const html = renderToStaticMarkup(
+      createElement(AccountSection, { userEmail: 'a@example.com', userTotpEnabled: true })
+    );
+
+    expect(html).toContain('已启用');
+    expect(html).toContain('关闭两步验证');
+    expect(html).not.toContain('启用两步验证');
+  });
+
   it('改密表单就在这一分区，并说清会登出所有设备', () => {
     const html = renderToStaticMarkup(createElement(AccountSection, { userEmail: 'a@example.com' }));
 

@@ -54,7 +54,9 @@ MAX_PASSWORD_LENGTH = 128
 #: 在账号维度上表达不了每小时配额。
 ACCOUNT_FAILURE_WINDOW_SECONDS = 3600.0
 
-#: 登录失败计数器。标签 `reason` 只取三个值（`unknown_email` / `wrong_password` / `account_locked`）：
+#: 登录失败计数器。标签 `reason` 取值：`unknown_email`（邮箱不存在）/ `wrong_password`（密码错）/
+#: `account_locked`（附加标记，见 `_enforce_account_failure_limit`）/ `mfa_wrong_code`（第二步验证码错，
+#: 与前三者共用同一个 per-account 计数桶，见 `record_mfa_failure`）。
 #: 高基数标签会把指标自己变成内存泄漏（见 `app/services/metrics.py:MAX_SERIES_PER_METRIC`）。
 AUTH_LOGIN_FAILURES_TOTAL = "auth_login_failures_total"
 
@@ -141,6 +143,24 @@ auth_backend = AuthenticationBackend(
     transport=cookie_transport,
     get_strategy=get_database_strategy,
 )
+
+
+async def complete_login(
+    request: Request,
+    user: User,
+    user_manager: "UserManager",
+    strategy: Any,  # noqa: ANN401 - fastapi-users 的 Strategy 泛型，调用点是 Depends(auth_backend.get_strategy)
+) -> Response:
+    """登录成功的唯一发会话路径：给本端点策略与正常登录共用（框架 `_login` 体的项目侧复刻只有这一处）。
+
+    正常登录（`POST /api/auth/login` 未启用 MFA 分支）与 MFA 第二步（`POST /api/auth/mfa/verify`）
+    都必须走这里发 cookie，绝不各写一份：写下发逻辑（写 token 行、Set-Cookie、登录后清理）
+    的只有 `auth_backend.login` + `on_after_login` 这两步，复制一份就意味着两处行为会漂移
+    （例如将来登录要加审计或风控钩子，只改一处会让 MFA 用户悄悄绕过去）。
+    """
+    response = await auth_backend.login(strategy, user)
+    await user_manager.on_after_login(user, request, response)
+    return response
 
 
 #: 账号维度的失败计数桶（惰性创建，配额/后端变化时重建）。
@@ -299,6 +319,35 @@ class UserManager(UUIDIDMixin, BaseUserManager[User, uuid.UUID]):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=ErrorCode.LOGIN_BAD_CREDENTIALS,
+        )
+
+    async def record_mfa_failure(self, user: User) -> None:
+        """MFA 第二步失败时计入与密码失败**同一个** per-account 计数桶（定版结论）。
+
+        理由：验证码只有一百万种可能（六位数字），且半程令牌只证明「密码对了」——不计数的话，
+        只要拿到密码就能在一个小时里无限试验证码（IP 桶换出口即绕过那个量级的问题）。
+        共用 `account:{user.id}` 桶后，密码猜测与验证码猜测加起来才封顶在
+        `ACCOUNT_LOGIN_FAILURE_LIMIT_PER_HOUR`（默认 20/小时），且只在失败分支计数，
+        正确密码/验证码永远能过（同 `_enforce_account_failure_limit` 的既有语义）。
+        第一步成功不清零、第二步成功也不清零——计数器本就没有为这两个端点写「成功即清」，
+        既有设计的理由（整片 reset 会被拿来解锁别人）对两个步骤同样成立。
+
+        与 `_enforce_account_failure_limit` 的区别只有响应：这里不抛 400——第二步的失败契约是
+        统一 401（码错与令牌失效不可区分），锁定的信号只进日志/指标，不进响应；计数本身
+        （调同一桶的 `acheck` 并在打满那次多记一条 `account_locked`）与密码分支逐项一致。
+        `ACCOUNT_LOGIN_FAILURE_LIMIT_PER_HOUR=0` 时只留痕不计数，与密码分支同口径。
+        """
+        self._log_login_failure(user.email, reason="mfa_wrong_code")
+        if settings.account_login_failure_limit_per_hour <= 0:
+            return
+        allowed, retry_after = await get_account_failure_limiter().acheck(f"account:{user.id}")
+        if allowed:
+            return
+        # 同密码分支：这是这次失败的附加标记，看板把 reason 相加不等于失败次数。
+        self._log_login_failure(user.email, reason="account_locked")
+        logger.info(
+            "账号失败次数已达上限，第二步失败仍按统一 401 返回（retry_after=%.0fs，避免可区分信号）",
+            retry_after,
         )
 
     async def on_after_register(self, user: User, request: Request | None = None) -> None:

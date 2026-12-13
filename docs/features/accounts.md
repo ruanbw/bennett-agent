@@ -12,11 +12,15 @@ description: fastapi-users 的 HttpOnly Cookie 会话、三档 RBAC 边界、限
 | 方法与路径 | 作用 | 关键细节 |
 | --- | --- | --- |
 | `POST /api/auth/register` | 注册 | **JSON 体**（邮箱 + 密码，至少 12 位、至多 128 位）；无论邮箱是否已存在都返回 202，避免变成邮箱枚举器；`REGISTRATION_ENABLED=false` 时 403；密码不合规 400 `REGISTER_INVALID_PASSWORD` |
-| `POST /api/auth/login` | 登录 | **必须表单编码**（`username` 填邮箱 + `password`），发 JSON 直接 422；成功 204 并下发会话 cookie |
+| `POST /api/auth/login` | 登录 | **必须表单编码**（`username` 填邮箱 + `password`），发 JSON 直接 422；成功 204 并下发会话 cookie。账号已启用两步验证时密码正确也只回 200 `{"mfa_required": true, "mfa_token": "..."}`（不发 cookie），再走第二步完成登录 |
 | `POST /api/auth/logout` | 登出 | 删除服务端会话行（不是「只让客户端忘掉」），幂等 |
 | `GET /api/auth/me` | 当前登录用户 | 未登录 401；`role` 每次请求都从库里读出，升降级后刷新即生效 |
 | `POST /api/auth/change-password` | 改密 | 必须验证当前密码；成功后该账号全部会话（含本次）立即失效；当前密码错返回 400 `CHANGE_PASSWORD_BAD_CREDENTIALS`，新旧相同 400 `CHANGE_PASSWORD_SAME` |
-| `POST /api/auth/reset-password` | 凭令牌重置密码 | 管理员签发的重置令牌 + 新密码（JSON）；无按邮箱自助申请入口（无邮件通道）；令牌无效/过期/已消费/账号封禁统一 400 `RESET_PASSWORD_BAD_TOKEN`，强度不合规 400 `RESET_PASSWORD_INVALID_PASSWORD: <reason>`；成功后全部会话失效 |
+| `POST /api/auth/reset-password` | 凭令牌重置密码 | 管理员签发的重置令牌 + 新密码（JSON）；无按邮箱自助申请入口（无邮件通道）；令牌无效/过期/已消费/账号封禁统一 400 `RESET_PASSWORD_BAD_TOKEN`，强度不合规 400 `RESET_PASSWORD_INVALID_PASSWORD: <reason>`；成功后全部会话失效，已启用的两步验证一并关闭（见下方「管理员重置」） |
+| `POST /api/auth/mfa/setup` | 生成两步验证 secret（待确认） | Cookie；与改密共用账号桶 5/分钟；回 `{secret, otpauth_uri}` 明文物料，secret 以未启用态落库；重复调用覆盖旧待确认值；已启用时 409 `MFA_ALREADY_ENABLED` |
+| `POST /api/auth/mfa/confirm` | 验证码确认启用 | Cookie；与改密共用账号桶；码对才启用并回 204，码错 400 `MFA_BAD_CODE`（可重试），未 setup 400 `MFA_NOT_SETUP`，已启用 409 |
+| `POST /api/auth/mfa/verify` | 登录第二步 | 无（凭半程令牌）；认证 IP 桶；`{mfa_token, code}` → 通过走同一条发会话路径回 204+cookie；一切失败统一 401 `LOGIN_BAD_CREDENTIALS` |
+| `POST /api/auth/mfa/disable` | 关闭两步验证 | Cookie；与改密共用账号桶；当前密码 + 六位验证码双因子都对才关并清 secret（204），密码错 400 `MFA_BAD_CREDENTIALS`、码错 400 `MFA_BAD_CODE`；未启用 400 `MFA_NOT_ENABLED` |
 
 注册返回 202 而不是 201 是刻意的：框架自带的注册路由在邮箱已存在时返回 400，等于给了邮箱枚举接口。新建成功与已存在都返回同样的 202 + 空 body，前端随后用同一组凭据登录。改密的错误码统一用 400 而不是 401：401 会被前端的全局处理当成「会话过期」直接登出，而填错当前密码不该有这种后果。
 
@@ -61,10 +65,10 @@ description: fastapi-users 的 HttpOnly Cookie 会话、三档 RBAC 边界、限
 
 | 端点 | 维度 | 配置项 | 默认 |
 | --- | --- | --- | --- |
-| 注册、登录、重置密码消费 | 来源 IP（按路径末段分桶，各自计数） | `AUTH_RATE_LIMIT_PER_MINUTE` | 10 |
+| 注册、登录、重置密码消费、MFA 第二步（`mfa/verify`） | 来源 IP（按路径末段分桶，各自计数） | `AUTH_RATE_LIMIT_PER_MINUTE` | 10 |
 | 对话（`/api/chat`、`/api/chat/title` 共用一个桶） | 账号 | `CHAT_RATE_LIMIT_PER_MINUTE` | 30 |
 | 跨设备同步（push + pull 共用一个桶） | 账号 | `SYNC_RATE_LIMIT_PER_MINUTE` | 120 |
-| 改密码 | 账号 | `CHANGE_PASSWORD_RATE_LIMIT_PER_MINUTE` | 5 |
+| 改密码、step-up、MFA 管理（setup/confirm/disable，共用一桶） | 账号 | `CHANGE_PASSWORD_RATE_LIMIT_PER_MINUTE` | 5 |
 
 四项都是 `ge=0`，配成 0 表示关掉该桶（不是「一律拒绝」）；窗口固定 60 秒。登出不在限流范围内——它既不是暴力破解目标，被限流还会让人连登出都做不了。
 
@@ -129,6 +133,48 @@ IP 取值只采信受信代理标头：直连对端必须落在 `TRUSTED_PROXY_I
 - **限流**：复用认证 IP 桶（`AUTH_RATE_LIMIT_PER_MINUTE`，默认 10/分钟），按路径末段 `reset-password` 自成分桶。JWT 空间足够大，但爆破防御层不能缺。
 - **审计**：这是自助面不是管理面，不写 `admin_audit`；成功/拒绝各记一行普通日志，只含用户 id 或异常类型，不含令牌与密码。
 
+## 两步验证（TOTP，可选）
+
+用户自助启用、默认关闭的 TOTP 两步验证（RFC 6238，算法由 pyotp 实现，不自研）。未启用用户（含存量账号）的登录行为与原来逐字一致：仍是 204 直接下发 cookie。
+
+**数据语义（两列三态）**：`user` 表加 `totp_secret`（`EncryptedText` 加密列，与提供商 API Key 同一原语，密文 `enc:v2:` 前缀、绝不明文落库）与 `totp_enabled`（默认 false）两列，合起来表达三种状态：
+
+| `totp_secret` | `totp_enabled` | 状态 |
+| --- | --- | --- |
+| NULL | false | 未启用（或已关闭清干净） |
+| 有值 | false | 待确认：已生成 secret，还没通过 confirm，不设防 |
+| 有值 | true | 已启用：登录必须走第二步 |
+
+只用一列表达不了「待确认」中间态（非空既可能是待确认也可能是已启用），故两列缺一不可。secret 解不开时（密钥轮换事故）`EncryptedText` 按既有口径返回 None，登录语义定版为 **fail-closed**：启用位还在就照样要求第二步，只是任何验证码都过不了、统一 401，绝不因为读不出 secret 就跳过第二步放行（那等于密钥事故顺带关掉所有人的两步验证）。恢复走下方「管理员重置」。
+
+**启用流程**（设置页「账号与安全 → 两步验证」，均要求已登录）：
+
+1. `POST /api/auth/mfa/setup` 生成新 secret，明文只在本次响应里出现（`{secret, otpauth_uri}`），并以**待确认态**落库。重复 setup 覆盖上一个待确认 secret，旧值随之作废。已启用账号调用 setup 回 409 `MFA_ALREADY_ENABLED`——不许在不验验证码的情况下把已启用 secret 降格成待确认态，要改绑须先 disable。
+2. `POST /api/auth/mfa/confirm {code}` 验一次六位码（±1 步窗口，覆盖时钟漂移），对了才置启用位（204）；错回 400 `MFA_BAD_CODE` 且不启用、可原地重试；没 setup 回 400 `MFA_NOT_SETUP`。
+
+前端现状：设置页只展示 otpauth URI 文本与 secret 手动录入码——本前端没有二维码库，本批不为扫码硬加依赖，二维码扫码为后续项。
+
+**登录第二步（核心接线）**：登录端，不再使用框架生成的登录路由（它在验完密码后无条件发会话、没有插入点），改为同文件自定义端点，与框架逐项同形，只在发会话前多一个判断：
+
+- 密码通过且**未启用** MFA → 走原路：`complete_login`（`auth_backend.login` 写会话行 + cookie transport 下发 + `on_after_login` 清理），204。
+- 密码通过且**已启用** MFA → 不发 cookie、不调登录后清理，返回 200 定版形状 `{"mfa_required": true, "mfa_token": "<JWT>"}`（`MfaRequiredResponse`）。半程令牌用与重置令牌同源的基建签发：`AUTH_SECRET` 签名的 HS256 JWT（fastapi-users 的 `generate_jwt`），载荷只有 `sub`（用户 id）与用途 `aud=bennett:mfa-login`，有效期由 `AUTH_MFA_TOKEN_TTL_SECONDS` 决定（默认 300 秒）。
+- `POST /api/auth/mfa/verify {mfa_token, code}`：验令牌签名/过期/`aud`，再验六位码（±1 步），任一步失败统一回 401 `LOGIN_BAD_CREDENTIALS`（码错、令牌失效/过期、拿重置令牌来混用、账号已封禁或被关闭第二步，不可区分）；通过后走与正常登录**同一条** `complete_login` 发会话路径下发 cookie——全仓只有这一处发会话逻辑，没有第二套 session。
+
+令牌的 `aud` 与重置令牌的 `fastapi-users:reset` 严格分离：两个方向的混用（拿重置令牌走第二步、拿 MFA 令牌去重置密码）都由 `aud` 校验直接拒，有用例锁住。半程令牌没有登录态、没有 Redis 授予记录，与已登录态的 step-up grant（Cookie + Redis 短时信号）完全不同、不要混用。令牌是无状态 JWT、窗口内可重复提交同一验证码（重放也需要同时持有同一条验证码，残余面见安全设计页）。
+
+**限流与失败计数联动（定版）**：
+
+- `verify` 是未登录端点，挂认证 IP 桶（`enforce_auth_rate_limit`，按路径末段 `verify` 自成分桶，与重置密码消费同先例），默认 10/分钟。
+- 验证码失败计入**同一个** per-account 登录失败计数桶（`account:{user_id}`，每小时上限 `ACCOUNT_LOGIN_FAILURE_LIMIT_PER_HOUR` 默认 20，指标多一个 `reason=mfa_wrong_code` 标签）——密码猜测和验证码猜测加起来才封顶，验证码只有一百万种可能，只靠 IP 桶挡不住换出口爆破。第一步成功不清零、第二步成功也不清零（计数器本就没有为这两个端点写「成功即清」，理由与既有密码桶相同）；锁定信号只进日志与指标，第二步响应恒为统一 401、不因打满而变样。
+- setup/confirm/disable 与改密/step-up 共用账号桶 `change-password:user:{id}`（5/分钟）：disable 要验当前密码，分开计数等于把当前密码的猜测配额翻倍。
+
+**关闭**：`POST /api/auth/mfa/disable {password, code}` 必须同时验对当前密码（Argon2 路径与改密同一条）和验证码，任一错都不关（400 带各自机器码）。关 MFA 是高敏动作：只持有会话 cookie 的人（或一台被解锁的设备）不该能单独把它关掉。成功清 secret + 关启用位（204），不删会话。
+
+**管理员重置（被锁在门外的恢复办法）**：本批不做备份码/恢复码（那一整套存储与防爆破不半截实现）。丢验证器的用户走管理员背书的密码重置通道，且两个通道实现上都同步关 MFA：
+
+- 普通用户：管理员在后台签发重置链接（`POST /api/admin/users/{id}/reset-link`，签发本身不改任何状态），用户凭令牌消费 `POST /api/auth/reset-password` 改新密码；**消费成功时一并清掉该账号的 `totp_secret` 并把 `totp_enabled` 归零**（旧会话同样全失效）。重置是改密码级动作，多清一个 TOTP 不扩大失陷面；用户重新登录后可在设置页重新启用。
+- 超管本人（无法经 HTTP 重置）：在部署机上跑 `scripts/seed_admin.py --email <超管邮箱> --force-reset`，脚本强制重置密码时同步关闭两步验证，并在输出里明说「两步验证已一并关闭」（脚本输出即运维留痕）。
+
 ## 播种初始超级管理员
 
 ```bash
@@ -147,16 +193,16 @@ uv run python scripts/seed_admin.py --email admin@example.com --force-reset
 
 最后一条是刻意的：安静地把一个已存在的普通账号提升到最高权限，等于给「猜到某个已注册邮箱」留了一条后门。要升就说清楚。
 
-密码重置会连带失效该账号的全部旧会话——密码重置的典型场景就是「密码可能泄露了」，旧 token 还能用等于只防住了新登录。密码交给 `UserManager` 处理，与线上登录用同一套 Argon2 配置与长度校验。
+密码重置会连带失效该账号的全部旧会话——密码重置的典型场景就是「密码可能泄露了」，旧 token 还能用等于只防住了新登录。密码交给 `UserManager` 处理，与线上登录用同一套 Argon2 配置与长度校验。若该账号启用了两步验证，强制重置一并关闭两步验证并在输出中注明（见上方「两步验证」一节的管理员重置口径）。
 
 ## AUTH_SECRET 的双重用途
 
 `AUTH_SECRET` 同时承担两个职责：
 
-1. fastapi-users 的重置密码令牌与邮箱验证令牌签名密钥。
-2. 派生 Fernet 密钥，加密数据库里的提供商 API Key。
+1. fastapi-users 的重置密码令牌与邮箱验证令牌签名密钥，以及 MFA 登录半程令牌（`aud=bennett:mfa-login`）的签名密钥。
+2. 派生 Fernet 密钥，加密数据库里的提供商 API Key 与用户的 TOTP secret（两者的加密都跟随 `PROVIDER_KEY_SECRET`，不设时回退本密钥）。
 
-它**不参与会话**：轮换它不会让已登录用户掉线，但会让已加密的 API Key 无法解密，需要在管理后台重新填写（旧明文行不受影响）。
+它**不参与会话**：轮换它不会让已登录用户掉线；已加密的 API Key 解不开需要在管理后台重新填写（旧明文行不受影响），TOTP secret 解不开时第二步 fail-closed（任何验证码都过不了、统一 401），受影响用户走本页「两步验证」一节的管理员重置恢复（重置会一并清掉解不开的 secret），不需要保留上一把密钥续命。半程令牌在轮换瞬间失效也无碍——用户重新走第一步即可（密码还没登录态可丢）。
 
 生产环境的启动守卫会拒绝弱密钥：不能是默认占位值、不能含 `change-me` / `replace-with` / `your-` / `example` / `placeholder` / `insecure` 之类的词、且长度至少 32 字符。生产还会强制 `AUTH_COOKIE_SECURE=true`，否则会话 token 会在明文 HTTP 上被链路上任意一跳截获。
 
@@ -171,7 +217,8 @@ python -c 'import secrets; print(secrets.token_urlsafe(48))'
 ## 相关源码
 
 - `app/roles.py` — 角色取值、等级顺序、字符串解析
-- `app/services/auth.py` — Cookie 后端、会话策略、鉴权依赖
+- `app/services/auth.py` — Cookie 后端、会话策略、鉴权依赖、单一发会话路径 `complete_login`
+- `app/services/mfa.py` — TOTP secret 生成/校验（pyotp）与半程令牌签发/验签（`aud` 隔离）
 - `app/api/auth.py` — 注册 / 登录 / 登出 / me / 改密 / 重置密码消费路由
 - `app/api/rate_limit.py` — 滑动窗口限流与可信代理解析
 - `app/db/models/user.py` — User / AccessToken 与 token 摘要

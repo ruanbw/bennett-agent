@@ -864,4 +864,4 @@ def test_init_sql_and_migration_define_same_chat_run_shape():
         assert "ux_chat_run_one_active_per_user" in text
         for state in CHAT_RUN_ACTIVE_STATES + ("completed", "failed", "cancelled"):
             assert f"'{state}'" in text
-    assert "'schema_version', '2'" in init_sql
+    assert "'schema_version', '3'" in init_sql

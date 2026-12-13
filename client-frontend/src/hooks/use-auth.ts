@@ -22,6 +22,7 @@ import {
   loginWithSession,
   logoutAndClearLocalData,
   registerWithSession,
+  verifyMfaWithSession,
   withPending,
   type AuthUser,
   type LogoutResult,
@@ -62,6 +63,20 @@ export interface UseAuthResult {
   retryProbe: () => Promise<void>;
   login: (email: string, password: string) => Promise<boolean>;
   /**
+   * 登录第二步的半程令牌：密码已通过、账号启用了两步验证时非空，登录页据此切到验证码步骤。
+   *
+   * 它不是登录态（还没有 cookie，所以 `status` 仍是 `anonymous`），只活在本页面的内存状态里，
+   * 刷新即丢、需要重新输密码走第一步——半程令牌没有持久化的价值，也不该有。
+   */
+  mfaToken: string | null;
+  /**
+   * 提交验证码完成第二步。成功后与直登走同一条建立会话路径并切到 `authenticated`；
+   * 码错/令牌过期留在原地（保持 `mfaToken`，错误文案由 `error` state 展示），返回 false。
+   */
+  verifyMfa: (code: string) => Promise<boolean>;
+  /** 放弃第二步回到密码步骤：丢弃半程令牌并清错误（用户在验证码页点「重新登录」时调用）。 */
+  cancelMfa: () => void;
+  /**
    * 注册并自动登录。返回值可区分「注册失败」与「账号已创建但自动登录失败」，
    * 后者要由表单切回登录模式（见 `LoginPage`）。
    */
@@ -83,6 +98,7 @@ export function useAuth(): UseAuthResult {
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [probeFailed, setProbeFailed] = useState(false);
+  const [mfaToken, setMfaToken] = useState<string | null>(null);
 
   /**
    * 认领本地缓存，返回「失败原因」或 `null`。
@@ -210,9 +226,16 @@ export function useAuth(): UseAuthResult {
             return false;
           }
           setUser(attempt.user);
+          setMfaToken(null);
           setProbeFailed(false);
           setStatus('authenticated');
           return true;
+        }
+
+        // 密码通过、账号启用了两步验证：没有会话，停留在登录页切到验证码步骤（不是错误，不设 error）
+        if (attempt.stage === 'mfa') {
+          setMfaToken(attempt.mfaToken);
+          return false;
         }
 
         setError(attempt.message);
@@ -224,6 +247,47 @@ export function useAuth(): UseAuthResult {
     },
     [claimSession]
   );
+
+  /**
+   * 登录第二步：半程令牌 + 验证码。pending 与第一步共用一个窗口（两步都在提交中时禁按钮）。
+   *
+   * 成功路径与直登逐项一致（认领本地库 → 置用户 → authenticated）；失败留在原地：
+   * 保持 `mfaToken` 让用户立刻重试验证码（笔误是最常见的原因），令牌真过期时用户点
+   * 页面上的「重新登录」走 `cancelMfa` 回第一步——服务端故意不区分码错与过期，前端也不猜。
+   */
+  const verifyMfa = useCallback(
+    async (code: string): Promise<boolean> => {
+      if (!mfaToken) return false;
+      return withPending(setPending, async () => {
+        setError(null);
+
+        const attempt = await verifyMfaWithSession(mfaToken, code);
+        if (attempt.ok) {
+          const claimError = await claimSession(attempt.user.id);
+          if (claimError) {
+            setError(claimError);
+            return false;
+          }
+          setUser(attempt.user);
+          setMfaToken(null);
+          setProbeFailed(false);
+          setStatus('authenticated');
+          return true;
+        }
+
+        // verifyMfaWithSession 不会产生 mfa 阶段（那是第一步的形状）；兜底成统一文案防类型漏洞
+        setError(attempt.stage === 'mfa' ? '登录状态异常，请重新登录' : attempt.message);
+        if (attempt.stage === 'session') setStatus('anonymous');
+        return false;
+      });
+    },
+    [claimSession, mfaToken]
+  );
+
+  const cancelMfa = useCallback(() => {
+    setMfaToken(null);
+    setError(null);
+  }, []);
 
   const register = useCallback(
     async (email: string, password: string): Promise<RegisterOutcome> => {
@@ -264,6 +328,7 @@ export function useAuth(): UseAuthResult {
     }
 
     setUser(null);
+    setMfaToken(null);
     // 主动登出是明确结果，不是「探测失败」：登录页不该再提示重试探测
     setProbeFailed(false);
     setStatus('anonymous');
@@ -275,6 +340,7 @@ export function useAuth(): UseAuthResult {
     // 服务端已经删掉了会话行，同步循环继续跑只会不断 401
     stopSync();
     setUser(null);
+    setMfaToken(null);
     setProbeFailed(false);
     setStatus('anonymous');
     setError(message);
@@ -290,6 +356,9 @@ export function useAuth(): UseAuthResult {
     probeFailed,
     retryProbe,
     login,
+    mfaToken,
+    verifyMfa,
+    cancelMfa,
     register,
     logout,
     expireSession,

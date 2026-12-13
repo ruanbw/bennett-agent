@@ -23,9 +23,12 @@ import {
   type UnauthorizedListener,
 } from './api'
 import {
+  confirmMfa,
   describeAuthError,
   describeConnectionError,
+  describeMfaVerifyError,
   describeStepUpError,
+  disableMfa,
   fetchCurrentUser,
   login,
   loginWithSession,
@@ -35,6 +38,9 @@ import {
   register,
   registerWithSession,
   resetPassword,
+  setupMfa,
+  verifyMfa,
+  verifyMfaWithSession,
   verifyStepUp,
   withPending,
 } from './auth'
@@ -836,6 +842,130 @@ describe('resetPassword', () => {
     await expect(
       resetPassword({ token: 'tok.en.value', password: 'new-password-123' }),
     ).resolves.toEqual({ ok: false, message: '无法连接服务器，请检查网络后重试' })
+  })
+})
+
+// ---------------------------------------------------------------------
+// MFA 登录两步：第一步 200 半程信号、第二步 verify 换会话、设置页管理封装
+// （后端由本批实现，这里按契约形状 mock fetch；无 jsdom，交互细节只锁请求/返回形状）
+// ---------------------------------------------------------------------
+describe('login 两步验证第一步', () => {
+  it('200 + mfa_required 时返回半程令牌而不是普通成功', async () => {
+    stubFetch({ ok: true, status: 200, json: async () => ({ mfa_required: true, mfa_token: 'tok.mfa.value' }) })
+
+    await expect(login('a@example.com', 'hunter2hunter2')).resolves.toEqual({
+      ok: true,
+      mfaRequired: true,
+      mfaToken: 'tok.mfa.value',
+    })
+  })
+
+  it('204 空响应仍是既有的 {ok:true}（未启用用户路径逐字不变）', async () => {
+    stubFetch({ ok: true, status: 204, json: async () => { throw new Error('204 不应读 body') } })
+
+    await expect(login('a@example.com', 'hunter2hunter2')).resolves.toEqual({ ok: true })
+  })
+
+  it('loginWithSession 收到半程信号时停在 mfa 阶段且不探测 /me（还没有会话）', async () => {
+    const { calls } = stubFetch({
+      ok: true,
+      status: 200,
+      json: async () => ({ mfa_required: true, mfa_token: 'tok.mfa.value' }),
+    })
+
+    await expect(loginWithSession('a@example.com', 'hunter2hunter2')).resolves.toEqual({
+      ok: false,
+      stage: 'mfa',
+      mfaToken: 'tok.mfa.value',
+    })
+    expect(calls).toHaveLength(1)
+  })
+})
+
+describe('verifyMfa / verifyMfaWithSession', () => {
+  it('发 JSON {mfa_token, code}（验证码净化为纯数字）且不触发全局 401', async () => {
+    const { calls } = stubFetch({ ok: true, status: 204 })
+    const onUnauthorized = vi.fn()
+    trackListener(onUnauthorized)
+
+    await expect(verifyMfa('tok.mfa.value', '123 456')).resolves.toEqual({ ok: true })
+
+    expect(calls[0].url).toBe(`${API_BASE_URL}/api/auth/mfa/verify`)
+    expect(JSON.parse(calls[0].init.body as string)).toEqual({ mfa_token: 'tok.mfa.value', code: '123456' })
+    expect(onUnauthorized).not.toHaveBeenCalled()
+  })
+
+  it('401 统一翻成「验证码不正确或登录已过期」（不区分码错与令牌失效）', async () => {
+    stubFetch({ ok: false, status: 401, json: async () => ({ detail: 'LOGIN_BAD_CREDENTIALS' }) })
+
+    await expect(verifyMfa('tok', '000000')).resolves.toEqual({
+      ok: false,
+      message: '验证码不正确或登录已过期，请重试或重新登录',
+    })
+    expect(describeMfaVerifyError('LOGIN_BAD_CREDENTIALS', 401)).toBe('验证码不正确或登录已过期，请重试或重新登录')
+  })
+
+  it('第二步成功后与直登共用 /me 探测并递增世代', async () => {
+    const user = { id: 'u1', email: 'a@example.com', is_active: true, is_superuser: false, is_verified: false }
+    const before = getAuthEpoch()
+    stubFetch({ ok: true, status: 204 }, { ok: true, status: 200, json: async () => user })
+
+    await expect(verifyMfaWithSession('tok.mfa.value', '123456')).resolves.toEqual({ ok: true, user })
+    expect(getAuthEpoch()).toBe(before + 1)
+  })
+
+  it('第二步被拒时 stage=credentials 且文案是统一口径（停在验证码页重试）', async () => {
+    stubFetch({ ok: false, status: 401, json: async () => ({ detail: 'LOGIN_BAD_CREDENTIALS' }) })
+
+    await expect(verifyMfaWithSession('tok', '000000')).resolves.toEqual({
+      ok: false,
+      stage: 'credentials',
+      message: '验证码不正确或登录已过期，请重试或重新登录',
+    })
+  })
+})
+
+describe('设置页 MFA 管理封装', () => {
+  it('setupMfa 解包 secret 与 otpauth_uri（明文只走这一次响应）', async () => {
+    const { calls } = stubFetch({
+      ok: true,
+      status: 200,
+      json: async () => ({ secret: 'BASE32SECRET', otpauth_uri: 'otpauth://totp/Bennett%20Agent:a%40example.com?secret=BASE32SECRET' }),
+    })
+
+    await expect(setupMfa()).resolves.toEqual({
+      ok: true,
+      data: { secret: 'BASE32SECRET', otpauthUri: expect.stringContaining('otpauth://totp/') },
+    })
+    expect(calls[0].url).toBe(`${API_BASE_URL}/api/auth/mfa/setup`)
+    expect(calls[0].init.method).toBe('POST')
+  })
+
+  it('setupMfa 在已启用（409）时把机器码翻成中文', async () => {
+    stubFetch({ ok: false, status: 409, json: async () => ({ detail: 'MFA_ALREADY_ENABLED' }) })
+
+    await expect(setupMfa()).resolves.toEqual({ ok: false, message: '两步验证已启用，请先关闭再重新设置' })
+  })
+
+  it('confirmMfa 发净化后的验证码，错码文案走 MFA_BAD_CODE 映射', async () => {
+    const { calls } = stubFetch({ ok: false, status: 400, json: async () => ({ detail: 'MFA_BAD_CODE' }) })
+
+    await expect(confirmMfa('12 34-56')).resolves.toEqual({ ok: false, message: '验证码不正确' })
+    expect(JSON.parse(calls[0].init.body as string)).toEqual({ code: '123456' })
+  })
+
+  it('disableMfa 同时发送密码与验证码', async () => {
+    const { calls } = stubFetch({ ok: true, status: 204 })
+
+    await expect(disableMfa('hunter2hunter2', '123456')).resolves.toEqual({ ok: true })
+    expect(calls[0].url).toBe(`${API_BASE_URL}/api/auth/mfa/disable`)
+    expect(JSON.parse(calls[0].init.body as string)).toEqual({ password: 'hunter2hunter2', code: '123456' })
+  })
+
+  it('disableMfa 密码错时翻成「当前密码不正确」而不是会话过期', async () => {
+    stubFetch({ ok: false, status: 400, json: async () => ({ detail: 'MFA_BAD_CREDENTIALS' }) })
+
+    await expect(disableMfa('wrong', '123456')).resolves.toEqual({ ok: false, message: '当前密码不正确' })
   })
 })
 

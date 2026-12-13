@@ -991,6 +991,19 @@ class Settings(BaseSettings):
             "——与同类的 `APPROVAL_TOKEN_TTL_SECONDS` 一样，短时凭据的窗口不做在线可调。"
         ),
     )
+    auth_mfa_token_ttl_seconds: int = Field(
+        default=300,
+        ge=1,
+        description=(
+            "登录第二步（TOTP 两步验证）半程令牌的有效期（秒），默认 300（5 分钟）。"
+            "密码验证通过但账号已启用 TOTP 时，登录端点不发会话 cookie，只回一条 "
+            "`AUTH_SECRET` 签名的短期 JWT（`aud=bennett:mfa-login`，只回答「密码这一步刚通过」），"
+            "客户端凭它 + 六位验证码调 `POST /api/auth/mfa/verify` 才换得真正的会话 cookie。"
+            "它与 step-up grant 完全不同：没有登录态时才存在，绝不进 cookie、绝不写 Redis grant。"
+            "调大只是让用户输验证码的窗口更宽，同时放大令牌可被重放的窗口。"
+            "启动期常量（环境变量 + 重启生效），与 `AUTH_STEP_UP_TTL_SECONDS` 同口径，不进系统配置运行期目录。"
+        ),
+    )
     provider_block_private_targets: bool = Field(
         default=False,
         description=(

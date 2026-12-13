@@ -14,6 +14,7 @@ import { Eye, EyeOff, Loader2, RefreshCw } from 'lucide-react';
 
 import { MIN_PASSWORD_LENGTH, modeAfterRegister, type RegisterOutcome } from '../lib/auth';
 import { readAuthFieldState } from '../lib/auth-form';
+import { isTotpCodeComplete, sanitizeTotpCode } from '../lib/mfa';
 import { BrandMark } from './BrandMark';
 import { ThemeSwitcher } from './ThemeSwitcher';
 import { Button } from './ui/button';
@@ -25,6 +26,17 @@ export interface LoginPageProps {
   onLogin: (email: string, password: string) => Promise<boolean>;
   /** 返回值区分「注册失败」与「账号已创建但自动登录失败」（见 `RegisterOutcome`）。 */
   onRegister: (email: string, password: string) => Promise<RegisterOutcome>;
+  /**
+   * 登录第二步的半程令牌（密码已通过、账号启用了两步验证时非空）。
+   *
+   * 非空（且给了 `onVerifyMfa`）时页面切到验证码步骤而不是密码表单；
+   * 没有会话也没有登录态，刷新页面它就消失、回到第一步。缺省即不进入第二步。
+   */
+  mfaToken?: string | null;
+  /** 提交六位验证码完成第二步；成功后由上层切到主界面，本页不需要知道细节。 */
+  onVerifyMfa?: (code: string) => Promise<boolean>;
+  /** 放弃第二步回到密码步骤（丢弃半程令牌）；缺省时不显示「重新登录」入口。 */
+  onCancelMfa?: () => void;
   /** 请求进行中：禁用提交，避免重复提交。 */
   pending: boolean;
   error: string | null;
@@ -48,6 +60,9 @@ export interface LoginPageProps {
 export function LoginPage({
   onLogin,
   onRegister,
+  mfaToken = null,
+  onVerifyMfa,
+  onCancelMfa,
   pending,
   error,
   onClearError,
@@ -58,6 +73,7 @@ export function LoginPage({
   const [mode, setMode] = useState<Mode>('login');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
+  const [mfaCode, setMfaCode] = useState('');
   // 密码默认隐藏；切换模式时复位（前一屏看过的密码不该在新表单里继续明文显示）
   const [showPassword, setShowPassword] = useState(false);
   const passwordInputRef = useRef<HTMLInputElement>(null);
@@ -75,6 +91,20 @@ export function LoginPage({
   });
   const tooShort = fields.passwordInvalid;
   const canSubmit = email.trim().length > 0 && password.length > 0 && !tooShort && !pending;
+
+  // 第二步只在「有半程令牌且上层给了验证入口」时出现：单独渲染本组件的场景没有它就停在第一步
+  const showMfaStep = Boolean(mfaToken) && onVerifyMfa !== undefined;
+  const canSubmitMfa = isTotpCodeComplete(mfaCode) && !pending;
+
+  const handleMfaSubmit = useCallback(
+    async (event: FormEvent<HTMLFormElement>) => {
+      event.preventDefault();
+      if (!canSubmitMfa || !onVerifyMfa) return;
+      // 验证码只在提交瞬间过手：失败留在本页可原地改码重试（密码已验过，不回第一步）
+      await onVerifyMfa(sanitizeTotpCode(mfaCode));
+    },
+    [canSubmitMfa, mfaCode, onVerifyMfa],
+  );
 
   const handleSubmit = useCallback(
     async (event: FormEvent<HTMLFormElement>) => {
@@ -100,6 +130,84 @@ export function LoginPage({
     // 切换模式后上一条错误（如「邮箱已注册」）不再适用，留着会误导
     onClearError();
   }, [onClearError]);
+
+  // 登录第二步：密码已验过（上层持有半程令牌），本页只收六位验证码。
+  // 失败留在本页原地重试（错误走既有 role=alert）；「返回重新登录」才丢弃半程令牌回第一步。
+  // 验证码经 sanitizeTotpCode 只留数字（最多六位），提交后由上层走 verify 的同一条建立会话路径。
+  if (showMfaStep) {
+    return (
+      <div className="app-shell flex w-screen items-center justify-center bg-background px-4 font-sans text-foreground antialiased">
+        <div className="absolute top-4 right-4">
+          <ThemeSwitcher />
+        </div>
+
+        <div className="w-full max-w-sm">
+          <div className="mb-8 text-center">
+            <BrandMark size={56} className="mx-auto mb-4" />
+            <h1 className="text-2xl font-semibold tracking-tight">Bennett Agent</h1>
+            <p className="mt-1.5 text-sm text-muted-foreground">输入验证码完成登录</p>
+          </div>
+
+          {notice ? (
+            <p
+              role="status"
+              className="mb-4 rounded-md border border-emerald-500/30 bg-emerald-500/10 px-3 py-2.5 text-sm text-emerald-700 dark:text-emerald-300"
+            >
+              {notice}
+            </p>
+          ) : null}
+
+          <form onSubmit={handleMfaSubmit} className="space-y-4">
+            <div className="space-y-1.5">
+              <label htmlFor="auth-mfa-code" className="text-sm font-medium">
+                验证码
+              </label>
+              <Input
+                id="auth-mfa-code"
+                type="text"
+                inputMode="numeric"
+                name="mfa-code"
+                autoComplete="one-time-code"
+                autoCapitalize="none"
+                autoCorrect="off"
+                spellCheck={false}
+                autoFocus
+                required
+                placeholder="六位验证码"
+                value={mfaCode}
+                onChange={(event) => setMfaCode(sanitizeTotpCode(event.target.value))}
+                aria-describedby={error ? 'auth-error' : undefined}
+              />
+              <p className="text-xs text-muted-foreground">打开验证器 App，输入当前显示的六位验证码。</p>
+            </div>
+
+            {error ? (
+              <div id="auth-error" role="alert">
+                <p className="text-sm text-destructive">{error}</p>
+              </div>
+            ) : null}
+
+            <Button type="submit" size="lg" className="w-full" disabled={!canSubmitMfa}>
+              {pending ? <Loader2 className="animate-spin" /> : null}
+              验证并登录
+            </Button>
+          </form>
+
+          {onCancelMfa ? (
+            <p className="mt-6 text-center text-sm text-muted-foreground">
+              <button
+                type="button"
+                onClick={onCancelMfa}
+                className="text-foreground underline-offset-4 hover:underline"
+              >
+                返回重新登录
+              </button>
+            </p>
+          ) : null}
+        </div>
+      </div>
+    );
+  }
 
   // 高度交给 .app-shell（100dvh）：iOS Safari 的 100vh 是含地址栏的大视口，会把底部内容顶出可视区
   return (
