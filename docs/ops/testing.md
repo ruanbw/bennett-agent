@@ -45,6 +45,25 @@ description: 零基础设施的后端测试怎么跑、tests/ 与 quality/tests/
 同步引擎与模型目录开关的核心语义写在 SQL 表达式里（`ON CONFLICT ... WHERE`、`RETURNING`、
 `pg_advisory_xact_lock`、行级 `is_default`），没有可替换的仓储缝——用替身测等于测替身。
 `tests/test_db_integration.py` 覆盖这部分，**默认整文件跳过**，CI 的常规用例不受影响。
+同一个文件还覆盖：三张表（`usage_ledger` 的按用户/按模型汇总与月度已用口径、`admin_audit`
+的按动作/操作者过滤与分页、`tool_audit` 的按用户/工具/来源过滤与库层 CHECK）落库读回、
+三表的外键 `ON DELETE`（删用户后账本与工具审计 CASCADE、`admin_audit` actor SET NULL 行留存），
+以及 schema 路径冒烟——空库经 `verify_schema_at_head` 走 `sql/init.sql` 建基线（版本 1）+ 生产
+迁移目录 + 逐列/键/索引 guard，再用临时 `002` 迁移验运行器的加列、版本推进到 2 与幂等重跑。
+
+这部分由 nightly 门禁自动兜底：`.github/workflows/nightly.yml`（workflow 名 **Nightly**）每天
+UTC 02:17 由 `schedule` 触发，也可在 Actions 页手动 `workflow_dispatch`。它用 `services:` 起与
+`docker-compose.yml` 同版本的 `postgres:17-alpine`、`redis:7-alpine`（`REDIS_URL` 指向后者；
+当前集成文件实际只连 Postgres，文件级跳过条件只有 `SYNC_IT_DATABASE_URL` 一个，Redis 是按
+compose 形状预留的依赖面），job 名「真库集成测试（nightly Postgres + Redis）」。**Nightly 红了
+看什么**：进 Actions 页点开当次 Nightly 运行——「schema 冒烟（空库 init.sql + 迁移运行器 +
+schema guard）」step 红了先定位 `test_schema_migration_runner_on_empty_db_via_init_sql`；
+「真库集成测试（全文件）」step 再按失败用例名分到同步引擎 / 模型目录 / 三张新表那一组。
+nightly 独立成文件而不进 `ci.yml`：常规 CI 的零基础设施（不启任何 service，逼用例不能偷连
+真实依赖）原样保留在 PR 门禁里，真库这一跑不阻塞合并、只留信号。这个文件不覆盖真实 S3、
+真实沙箱链路与真实模型 SSE 端到端（见下表「不测什么」）。
+
+本地等价跑法与 nightly 相同（命令不变，新增用例都在全文件内，照样整文件跑）：
 
 ```bash
 docker run --rm -d --name sync-it -e POSTGRES_PASSWORD=it -p 55432:5432 postgres:17-alpine
@@ -106,7 +125,8 @@ vitest 跑的是 **node 环境的纯逻辑测试**：`environment: 'node'`，`in
 | --- | --- | --- |
 | 真实模型调用 | 花钱、慢、会漂移 | `quality/` 的 `--driver openai` 是发版前的人工动作；框架自测用 `--driver scripted` |
 | 真实沙箱隔离 | 需要容器运行时 | `scripts/smoke_sandbox.py` 是端到端冒烟，不在 CI |
-| 真实 Postgres / Redis / S3 行为 | 测试基座刻意不依赖它们，避免「跑个测试还要起环境」 | 用例只测逻辑；真实 SQL 语义由建库脚本与人工冒烟覆盖 |
+| 真实 Postgres / Redis / S3 行为 | 测试基座刻意不依赖它们，避免「跑个测试还要起环境」 | 用例只测逻辑；Postgres 的真实 SQL 语义（同步/模型开关、账本与两张审计表、迁移运行器与 schema guard）由 nightly 真库门禁覆盖，Redis/S3 行为仍靠人工冒烟 |
+| nightly 仍不覆盖的真依赖：真实 S3、真实沙箱链路、真实模型 SSE 端到端 | nightly 只起了 Postgres + Redis service，没有对象存储、沙箱运行时与模型上游；这三条链路的失败形态（桶不存在、容器起不来、上游断流）与库语义不是一类问题，混进 nightly 只会让红的原因不可读 | S3 与沙箱走各自的人工冒烟（`scripts/smoke_sandbox.py` 等），模型端到端走 `quality/` 发版前人工评测；nightly 守的始终只是「SQL 语义在真 PG 上成立」这一面 |
 | 端到端请求链路 | 慢且脆，失败时定位成本高 | 直接调函数，替身协作者 |
 | 文档样式 | 不是行为 | 死链由 VitePress build 检出 |
 
@@ -143,7 +163,8 @@ ruff 配置在 `pyproject.toml`：`target-version = "py310"`、`line-length = 12
 
 - `tests/conftest.py`：环境变量、fakeredis 注入、状态复位
 - `pyproject.toml`：pytest 与 ruff 的全部配置
-- `.github/workflows/ci.yml`：四个 CI job
+- `.github/workflows/ci.yml`：四个 CI job（零基础设施，不启 service）
+- `.github/workflows/nightly.yml`：真库集成门禁（schedule + 手动触发，service 起 Postgres/Redis）
 - `quality/tests/README.md`：为什么评测自测不放在根 `tests/`
 - `client-frontend/vite.config.js` 与 `admin-frontend/vite.config.js`：vitest 的环境与收集范围
 - `evals/harness.py`：行为断言框架的纯逻辑（刻意不导入 `app`）

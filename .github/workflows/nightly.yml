@@ -1,0 +1,97 @@
+name: Nightly
+
+# 真库集成门禁：每夜对真实 Postgres（+ Redis service）跑 tests/test_db_integration.py。
+#
+# 为什么单独一个文件、不进 ci.yml：常规 CI 是刻意的零基础设施（见 ci.yml backend job
+# 「不启动任何 service」注释与 docs/ops/testing.md）——替身跑意味着用例不能偷连真实依赖，
+# 这条边界在每个 PR 上都要成立。真库语义（ON CONFLICT ... WHERE、RETURNING、
+# pg_advisory_xact_lock、行级 is_default，以及三张新表 usage_ledger/admin_audit/tool_audit
+# 的汇总/过滤/CHECK 与 ON DELETE、init.sql + 迁移运行器 + schema guard）恰恰相反，
+# 只能对真实 Postgres 验：起在 PR 的每一次检查里太重、又会稀释零基础设施门禁的信号，
+# 故独立成 nightly，由下面的 schedule 自动跑，失败不阻塞合并、但会留下一条红的 Nightly。
+#
+# `uses:` 全部钉到 40 位 SHA（理由与升级流程见 ci.yml 顶部的同名注释：tag 可移动，
+# SHA 不可移动，行尾保留版本号便于升级判断）。
+
+on:
+  schedule:
+    # UTC 02:17 每夜：避开整点拥堵的 runner 队列，取凌晨低谷；GitHub 的 cron 一律 UTC。
+    - cron: "17 2 * * *"
+  workflow_dispatch:
+
+# 只读权限：nightly 只跑测试，不写仓库内容（与 ci.yml 同口径）。
+permissions:
+  contents: read
+
+# 同一 ref 的上一次 nightly 未跑完时不取消——每夜这一跑的结果就是要留下的信号，
+# 被新一跑顶掉恰好把唯一证据冲掉；手动重复触发也排队串行。
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  integration:
+    # job 名同时是文档约定（docs/ops/testing.md「需要真库的用例」）：Nightly 红了先进
+    # Actions 页看这条 job，按下面两个 step 分流——「schema 冒烟」失败先看
+    # test_schema_migration_runner_on_empty_db_via_init_sql（init.sql/迁移/guard），
+    # 「真库集成测试」失败再按用例名定位 sync / 模型目录 / 三张新表哪一组。
+    name: 真库集成测试（nightly Postgres + Redis）
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    services:
+      # 版本与 docker-compose.yml 对齐：postgres:17-alpine / redis:7-alpine。
+      postgres:
+        image: postgres:17-alpine
+        env:
+          # 一次性口令：只活在这个 service 容器与本次 job 的生命周期里（runner 销毁即没），
+          # 与 ci.yml deploy-config job 现场生成临时密钥的「用完即弃」做法同口径；
+          # DSN（job env）与这里必须一致。
+          POSTGRES_PASSWORD: nightly-it
+          POSTGRES_DB: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    env:
+      # 集成文件只认这一个变量（文件级 skip 条件）：指向上面 service 的一次性库。
+      # 不复用 DATABASE_URL——用例每个用例前清表，这个库必须是一次性的。
+      SYNC_IT_DATABASE_URL: postgresql+asyncpg://postgres:nightly-it@127.0.0.1:5432/postgres
+      # 当前 tests/test_db_integration.py 只连 Postgres（文件级 skip 条件只有上面那一个）；
+      # Redis service 按 compose 版本起一份并把 REDIS_URL 指过去，让 nightly 的依赖形状
+      # 与本地 compose 一致，后续真连 Redis 的用例可直接加，不必改 workflow。
+      REDIS_URL: redis://127.0.0.1:6379/15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
+        with:
+          enable-cache: true
+
+      - name: 安装依赖
+        # --locked：uv.lock 与 pyproject.toml 不一致时直接失败（与 ci.yml 同口径）。
+        run: uv sync --locked
+
+      - name: schema 冒烟（空库 init.sql + 迁移运行器 + schema guard）
+        # 不另起应用进程：tests/test_db_integration.py 的
+        # test_schema_migration_runner_on_empty_db_via_init_sql 在测试内先把库清空，
+        # 调用 app.db.schema.verify_schema_at_head（即 server 启动时同一条建库路径：
+        # sql/init.sql + sql/migrations/ 运行器 + 逐列/键/索引漂移 guard）基线到版本 1，
+        # 再用 tmp 目录里的 002 临时迁移验加列、版本推进到 2 与幂等重跑跳过。
+        run: uv run pytest tests/test_db_integration.py -q -k schema_migration_runner -n0
+
+      - name: 真库集成测试（全文件）
+        # 同步引擎 / 模型目录开关 / usage_ledger / admin_audit / tool_audit / 外键 ON DELETE
+        # 全在这一文件里；文件级 xdist_group 已把本组锁单 worker 串行（共用一个一次性库）。
+        run: uv run pytest tests/test_db_integration.py -q
