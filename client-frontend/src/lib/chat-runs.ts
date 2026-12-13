@@ -220,6 +220,16 @@ export interface StartChatRunParams {
    */
   resumeToolCalls?: ContextToolCall[] | null;
   /**
+   * 起跑确认：run 真正起跑（跨标签锁没有被别的标签页占用）时调用一次。
+   *
+   * 审批续跑用它把「本次会话允许」的权限写入会话存储。写盘必须等这一刻：另一个
+   * 标签页占着锁时本次 run 一个字都不发，提前写进去的授权会让下一轮同类调用静默
+   * 跳过审批，而用户看到的是「审批未提交」。浏览器没有 Web Locks（`unsupported`）
+   * 时运行照常开始，回调也必须调用，否则授权在这个浏览器上永远不会落盘。
+   * 回调抛错只记日志，不影响本轮生成。
+   */
+  onStart?: () => void;
+  /**
    * 起跑后先把这条助手消息的旧内容清空（审批续跑用：本轮要覆盖的是**已有记录**）。
    *
    * 为什么由 `executeRun` 清，而不是调用方在起跑前/后清：
@@ -440,6 +450,7 @@ export function startChatRun(params: StartChatRunParams): RunState | null {
     params.approvalToken ?? null,
     params.resetAssistantRecord === true,
     params.approvalReasons ?? null,
+    params.onStart ?? null,
   );
   return run;
 }
@@ -452,6 +463,7 @@ async function executeRun(
   approvalToken: string | null,
   resetAssistantRecord: boolean,
   approvalReasons: Record<string, string> | null = null,
+  onStart: (() => void) | null = null,
 ): Promise<void> {
   const { sessionId, assistantMsgId, model, reasoningEffort, controller } = run;
 
@@ -482,6 +494,19 @@ async function executeRun(
     }
     finishRun(sessionId, { stopped: true });
     return;
+  }
+
+  // 起跑确认：跨标签锁没有被别的标签页占用时，审批续跑的「本次会话允许」才允许落盘——
+  // 锁被占着时上面的 busy 分支已经 return，一个字都不写；没有 Web Locks（`unsupported`）
+  // 时本轮照常发请求，授权也必须落盘。位置同样刻意：排在清空旧记录与任何请求之前，
+  // 本轮一开跑授权就已生效。
+  // 回调失败只记日志：权限没存下来顶多下一轮再问一次，不能因此中止本轮生成。
+  if (onStart) {
+    try {
+      onStart();
+    } catch (err) {
+      console.warn('起跑确认回调失败（不影响本轮生成）:', err);
+    }
   }
 
   // 审批续跑：清空上一轮的正文与待审批标记。
@@ -717,6 +742,7 @@ export async function resumeApprovalRun({
   approvalToken,
   approvalReasons,
   serverRunId,
+  onStart,
 }: {
   sessionId: string;
   assistantMsgId: string;
@@ -734,6 +760,8 @@ export async function resumeApprovalRun({
   approvalReasons?: Record<string, string> | null;
   /** 本轮对应的服务端 run 标识（灰度路径，见 `StartChatRunParams.serverRunId`）。 */
   serverRunId?: string | null;
+  /** 起跑确认（跨标签锁未被占用时调用一次）；用于把「本次会话允许」推迟到这一刻落盘。 */
+  onStart?: () => void;
 }): Promise<boolean> {
   if (Object.keys(decisions).length === 0) return false;
   // 槽位被占：一行都不动（清空不可逆，用户还能再点一次）。真正的清空已经挪到
@@ -752,6 +780,7 @@ export async function resumeApprovalRun({
       approvalToken,
       approvalReasons,
       serverRunId,
+      onStart,
       // 起跑成功（且拿到了跨标签锁）之后才清空旧内容与待审批标记
       resetAssistantRecord: true,
     }) !== null

@@ -19,7 +19,7 @@ import {
 /**
  * 审批续跑的两条一致性保证：
  *   1. 回执 token 与调用快照必须原样带回（丢了服务端会拒绝续跑）；
- *   2. 「本次会话允许」在起跑失败时必须写回旧值（否则提示与实际授权相反）。
+ *   2. 「本次会话允许」只在 run 拿到跨标签锁（`onStart`）之后落盘，锁被抢时不写。
  */
 
 const SESSION_ID = 'sess_frontendtest0001';
@@ -111,16 +111,23 @@ describe('buildApprovalReasons', () => {
 });
 
 describe('resumeApprovalWithPermissions', () => {
-  it('「本次会话允许」先写进会话权限，再带着新集合续跑', async () => {
+  it('「本次会话允许」先并入请求；落盘等到 onStart（拿到锁）之后', async () => {
     const store = storage();
     let seen: string[] = [];
+    let startCalled = false;
+
     const started = await resumeApprovalWithPermissions({
       ...options,
       storage: store,
       grants: ['execute'],
-      resume: async (permissions) => {
+      resume: async (permissions, onStart) => {
         seen = permissions;
-        // 起跑时权限已经生效：否则这一个调用会执行，同一轮里紧接着的同类调用又弹审批框
+        // 请求已经带上新集合：本轮里紧接着的同类调用不会再被拦
+        expect(permissions).toEqual(['read', 'execute', 'network']);
+        // 但起跑确认之前一个字都不能写：锁可能还在别的标签页手里
+        expect(store.getItem(permissionStorageKey(SESSION_ID))).toBeNull();
+        onStart();
+        startCalled = true;
         expect(
           readSessionPermissions(
             store,
@@ -135,12 +142,38 @@ describe('resumeApprovalWithPermissions', () => {
     });
 
     expect(started).toBe(true);
+    expect(startCalled).toBe(true);
     expect(seen).toEqual(['read', 'execute', 'network']);
   });
 
-  it('起跑失败时把权限写回点击前的选择', async () => {
+  it('起跑返回 true 但 onStart 没被调用（另一个标签页占着锁）时，存储保持不变', async () => {
     const store = storage();
-    // 点击前是自定义集合（不是默认值），写回必须还原到它
+    // 点击前是自定义集合（不是默认值）：没落盘就不该有任何变化
+    writeSessionPermissions(store, SESSION_ID, { mode: 'custom', permissions: ['read'] });
+
+    const started = await resumeApprovalWithPermissions({
+      ...options,
+      storage: store,
+      grants: ['execute'],
+      // 锁被抢：resume 仍算「起跑成功」（executeRun 自己会收尾），但走不到 onStart
+      resume: async () => true,
+    });
+
+    expect(started).toBe(true);
+    expect(
+      readSessionPermissions(
+        store,
+        SESSION_ID,
+        FALLBACK_PERMISSION_CATALOG,
+        FALLBACK_PERMISSION_PRESETS,
+        FALLBACK_DEFAULT_PERMISSIONS,
+      ),
+    ).toEqual({ mode: 'custom', permissions: ['read'] });
+  });
+
+  it('起跑失败（onStart 未被调用）时存储保持不变', async () => {
+    const store = storage();
+    // 点击前是自定义集合（不是默认值），失败时必须还是它
     writeSessionPermissions(store, SESSION_ID, { mode: 'custom', permissions: ['read'] });
 
     const started = await resumeApprovalWithPermissions({
@@ -162,7 +195,7 @@ describe('resumeApprovalWithPermissions', () => {
     ).toEqual({ mode: 'custom', permissions: ['read'] });
   });
 
-  it('没有「本次会话允许」时不写权限，只用当前集合续跑', async () => {
+  it('没有「本次会话允许」时不写权限，即使 onStart 被调用', async () => {
     const store = storage();
     let seen: string[] = [];
 
@@ -170,15 +203,16 @@ describe('resumeApprovalWithPermissions', () => {
       ...options,
       storage: store,
       grants: [],
-      resume: async (permissions) => {
+      resume: async (permissions, onStart) => {
         seen = permissions;
+        onStart();
         return true;
       },
     });
 
     expect(started).toBe(true);
     expect(seen).toEqual([...FALLBACK_DEFAULT_PERMISSIONS]);
-    // 没有授予就没有可回滚的写入
+    // 没有授予就没有可写的东西
     expect(store.getItem(permissionStorageKey(SESSION_ID))).toBeNull();
   });
 });

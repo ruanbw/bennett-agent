@@ -410,7 +410,7 @@ export function ChatProvider({
         catalog: permissionOptions,
         presets: permissionPresetOptions,
         defaults: permissionDefaults,
-        resume: (permissions) => {
+        resume: (permissions, onStart) => {
           const plan = buildApprovalResumeParams(activeApproval, decisions, permissions, reasons);
           return resumeApprovalRun({
             sessionId: currentSessionId,
@@ -424,6 +424,8 @@ export function ChatProvider({
             approvalToken: plan.approvalToken,
             // 拒绝理由：组装时已过滤为「被拒且非空」；不进回执签名，只进回灌文案
             approvalReasons: plan.approvalReasons,
+            // 「本次会话允许」的写盘推迟到这里：拿到跨标签锁、请求即将发出时才调用
+            onStart,
           });
         },
       });

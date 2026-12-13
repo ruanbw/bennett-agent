@@ -193,8 +193,9 @@ with (
   ——它把「这一组 id」绑定到「这个用户 + 这一轮会话」，伪造的历史算不出签名（`verify_approvals`）。
   回执还有 TTL（`APPROVAL_TOKEN_TTL_SECONDS`）与一次性消费（Redis `SET NX` 记 `jti`），
   所以同一份回执不能在稍后被原样重放；过期、换会话、重放、Redis 不可用时都按「重新审批」处理。
-- 「本次会话允许」先把权限写回会话（`client-frontend/src/lib/permissions.ts`），
-  续跑请求里的 `permissions` 就是这一轮的完整授权快照。
+- 「本次会话允许」先合并进续跑请求的 `permissions` 快照，落盘推迟到 run 真正起跑
+  （跨标签锁未被占用）之后（`client-frontend/src/lib/approval-resume.ts` 的 `onStart`）：
+  锁被别的标签页占着时请求根本不发，提前写回会让下一次同类调用静默跳过审批。
 - 续跑时 `current_prompt` 是 `None` 而不是空串：空串会产出一条 content 为空的 user 消息，
   Anthropic 系直接 400。
 

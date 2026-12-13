@@ -500,7 +500,7 @@ describe('请求参数', () => {
 })
 
 describe('审批续跑的写入顺序', () => {
-  const resume = async () => {
+  const resume = async (extra: { onStart?: () => void } = {}) => {
     const { resumeApprovalRun } = await import('./chat-runs')
     return resumeApprovalRun({
       sessionId: 'a',
@@ -511,6 +511,7 @@ describe('审批续跑的写入顺序', () => {
       reasoningEffort: null,
       permissions: null,
       approvalToken: 'tok',
+      ...extra,
     })
   }
 
@@ -544,6 +545,58 @@ describe('审批续跑的写入顺序', () => {
     mocks.update.mockClear()
     await expect(resume()).resolves.toBe(false)
     // 关键：库里的 content / approval 没有被清空，刷新后审批卡片仍然在，用户还能再点
+    expect(mocks.update).not.toHaveBeenCalled()
+  })
+
+  it('拿到跨标签锁之后才调用 onStart，且排在清空旧记录之前', async () => {
+    const locks = fakeLocks()
+    vi.stubGlobal('navigator', { locks })
+    const order: string[] = []
+    let heldAtStart = -1
+    mocks.update.mockImplementation(async () => {
+      order.push('update')
+      return 1
+    })
+    finishingStream({ type: 'done' })
+
+    await expect(
+      resume({
+        onStart: () => {
+          // 本页占着锁：审批的「本次会话允许」到这一刻才允许落盘
+          heldAtStart = locks.held.size
+          order.push('start')
+        },
+      }),
+    ).resolves.toBe(true)
+    await vi.waitFor(() => expect(order).toContain('update'))
+
+    expect(heldAtStart).toBe(1)
+    // 写盘/清空都排在本轮任何落库之前（清空不能擦掉刚流出的内容）
+    expect(order.indexOf('start')).toBeGreaterThanOrEqual(0)
+    expect(order.indexOf('start')).toBeLessThan(order.indexOf('update'))
+  })
+
+  it('没有 Web Locks 时运行照常起跑，onStart 也照常调用（授权不能在这个浏览器上永远不落盘）', async () => {
+    // beforeEach 已把 navigator 置空：acquireRunLock 返回 unsupported
+    const onStart = vi.fn()
+    finishingStream({ type: 'done' })
+
+    await expect(resume({ onStart })).resolves.toBe(true)
+    await vi.waitFor(() => expect(getRun('a')?.finished).toBe(true))
+
+    expect(onStart).toHaveBeenCalledTimes(1)
+    expect(mocks.update).toHaveBeenCalled()
+  })
+
+  it('跨标签锁被抢时不调用 onStart（本次授权不落盘），也不写库', async () => {
+    const locks = fakeLocks(['bennett:chat-run:a'])
+    vi.stubGlobal('navigator', { locks })
+    const onStart = vi.fn()
+
+    await expect(resume({ onStart })).resolves.toBe(true)
+    await vi.waitFor(() => expect(getRun('a')?.finished).toBe(true))
+
+    expect(onStart).not.toHaveBeenCalled()
     expect(mocks.update).not.toHaveBeenCalled()
   })
 

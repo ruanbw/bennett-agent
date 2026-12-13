@@ -433,7 +433,23 @@ export function writeSessionPermissions(
   }
 }
 
-/** 审批卡「本次会话允许」：把这次调用需要的权限并入当前会话。 */
+/**
+ * 「本次会话允许」的纯合并：把这次调用需要的权限并入当前选择，**不写存储**。
+ *
+ * 审批续跑要等 run 真正起跑（拿到跨标签锁）之后才能落盘，所以合并与持久化必须拆开：
+ * 调用方先合并出本轮请求要带的集合，写盘推迟到起跑确认的那一刻。
+ */
+export function mergeSessionPermissions(
+  current: PermissionSelection,
+  keys: readonly string[],
+  catalog: readonly PermissionOption[] = FALLBACK_PERMISSION_CATALOG,
+  presets: readonly PermissionPreset[] = FALLBACK_PERMISSION_PRESETS,
+): PermissionSelection {
+  const merged = sanitizePermissionList([...current.permissions, ...keys], catalog);
+  return { mode: inferMode(merged, presets), permissions: merged };
+}
+
+/** 审批卡「本次会话允许」：把这次调用需要的权限并入当前会话并立即落盘。 */
 export function addSessionPermissions(
   storage: PermissionStorage | null,
   sessionId: string,
@@ -443,8 +459,7 @@ export function addSessionPermissions(
   defaultPermissions: readonly string[] = FALLBACK_DEFAULT_PERMISSIONS,
 ): PermissionSelection {
   const current = readSessionPermissions(storage, sessionId, catalog, presets, defaultPermissions);
-  const merged = sanitizePermissionList([...current.permissions, ...keys], catalog);
-  const selection: PermissionSelection = { mode: inferMode(merged, presets), permissions: merged };
+  const selection = mergeSessionPermissions(current, keys, catalog, presets);
   writeSessionPermissions(storage, sessionId, selection);
   return selection;
 }

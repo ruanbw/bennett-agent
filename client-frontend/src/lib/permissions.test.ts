@@ -12,11 +12,13 @@ import {
   defaultSelection,
   inferMode,
   matchingPreset,
+  mergeSessionPermissions,
   newlyAddedStepUpKeys,
   normalizeCatalog,
   normalizePresets,
   permissionLabel,
   permissionLabels,
+  permissionStorageKey,
   readSessionPermissions,
   requiresStepUp,
   sanitizePermissionList,
@@ -159,6 +161,19 @@ describe('会话级持久化', () => {
     const after = addSessionPermissions(storage, 'sess_a', ['execute']);
     expect(after.permissions).toEqual(['read', 'execute', 'network']);
     expect(readSessionPermissions(storage, 'sess_a').permissions).toEqual(['read', 'execute', 'network']);
+  });
+
+  it('纯合并只算不写：落盘时机由调用方决定', () => {
+    const storage = memoryStorage();
+    const merged = mergeSessionPermissions(
+      { mode: 'custom', permissions: ['read'] },
+      ['execute', 'read'],
+    );
+
+    expect(merged.permissions).toEqual(['read', 'execute']);
+    expect(merged.mode).toBe('custom');
+    // 合并本身不碰存储：审批续跑要等到 run 拿到跨标签锁才写
+    expect(storage.getItem(permissionStorageKey('sess_a'))).toBeNull();
   });
 
   it('sanitize 会去重并按目录顺序排列', () => {
