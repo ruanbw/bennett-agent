@@ -593,6 +593,23 @@ async def test_reaper_lease_is_exclusive_and_renewable(monkeypatch):
     assert redis.values[f"{settings.redis_key_prefix}:{reaper.REAPER_LEASE_KEY_SUFFIX}"] == "a"
 
 
+class _BytesRedis(_LeaseRedis):
+    """真 Redis 的形状：`decode_responses=False`，GET 返回 bytes。"""
+
+    async def get(self, key: str) -> bytes | None:
+        value = self.values.get(key)
+        return None if value is None else value.encode()
+
+
+async def test_reaper_lease_renews_when_redis_returns_bytes(monkeypatch):
+    """续期比较必须解 bytes：否则持有者每轮都认不出自己，回收周期变成 TTL 的 3 倍。"""
+    redis = _BytesRedis()
+    monkeypatch.setattr(reaper, "get_redis", lambda: redis)
+
+    assert await reaper._acquire_reaper_lease("a") is True
+    assert await reaper._acquire_reaper_lease("a") is True
+
+
 async def test_reaper_still_runs_when_redis_is_down(monkeypatch):
     """Redis 不可用时宁可重复扫，也不能停手：停手等于机器永远占着配额。"""
     monkeypatch.setattr(reaper, "get_redis", lambda: _BrokenRedis())

@@ -200,6 +200,22 @@ async def get_latest_lease(session: AsyncSession, *, user_id: uuid.UUID) -> Leas
     return None if row is None else _view(row)
 
 
+async def get_latest_artifact_lease(session: AsyncSession, *, user_id: uuid.UUID) -> LeaseView | None:
+    """该用户最近一条**带产物**的租约。
+
+    产物清单不能只看最新租约：机器回收后用户只要再用一次沙箱，就会插入一条新的
+    `provisioning` 行（`artifact_uri` 为空），最新租约从此永远不是有产物的那条，导出的
+    文件还在桶里却再也没有入口能签出下载链接。
+    """
+    row = await session.scalar(
+        select(SandboxLease)
+        .where(SandboxLease.user_id == user_id, SandboxLease.artifact_uri.is_not(None))
+        .order_by(SandboxLease.created_at.desc())
+        .limit(1)
+    )
+    return None if row is None else _view(row)
+
+
 async def list_active_for_user(session: AsyncSession, *, user_id: uuid.UUID) -> list[LeaseView]:
     """某用户全部尚未结束的租约（容量面板 / 封禁时批量销毁的清单）。新的在前。
     口径是 `OPEN_STATES`：`destroy_failed` 必须在内，否则被封禁的用户那台「没拆掉的」机器会漏掉。

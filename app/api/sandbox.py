@@ -24,7 +24,12 @@ from app.schemas.sandbox import (
 )
 from app.services.auth import current_active_user
 from app.services.redis_client import get_redis
-from app.services.sandbox.lease import get_active_lease, get_latest_lease, touch_heartbeat
+from app.services.sandbox.lease import (
+    get_active_lease,
+    get_latest_artifact_lease,
+    get_latest_lease,
+    touch_heartbeat,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -86,7 +91,8 @@ async def sandbox_status(
     if not settings.sandbox_enabled:
         raise HTTPException(status_code=404, detail="未启用执行环境")
 
-    lease = await get_latest_lease(session, user_id=user.id)
+    # 只找带产物的租约：最新租约可能是回收后新建的空机器，产物键在旧行上。
+    lease = await get_latest_artifact_lease(session, user_id=user.id)
     if lease is None:
         raise HTTPException(status_code=404, detail="该会话还没有执行环境")
     return SandboxStatusResponse(

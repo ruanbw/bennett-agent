@@ -5,9 +5,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import uuid
 
+import anyio
 from pydantic_ai import RunContext
 
 from app.config import settings
@@ -381,6 +383,13 @@ async def sandbox_reset(ctx: RunContext[None]) -> str:
     except SandboxNotFound:
         # 销毁要求幂等：机器已经没了就是成功，不该让用户看到一次失败。
         pass
+    except asyncio.CancelledError:
+        # 用户关页面 / 外层工具超时会抛 BaseException；不落状态的话租约停在 `destroying`，
+        # 既不算活动租约（没法执行）也不算可回收（要等 15 分钟），期间容量一直占着。
+        # 落状态本身也要屏蔽取消，否则第二个 await 会立刻再抛。
+        with anyio.CancelScope(shield=True):
+            await lease_service.mark_failed(lease.id, SandboxError("重置请求被取消"))
+        raise
     except Exception as exc:  # noqa: BLE001
         # 停在 `destroying` 的租约既不被回收循环重试、也不是活动租约（见 lease.py），是最容易
         # 永久泄漏机器的中间态；失败必须落成 `destroy_failed`，告警与重试才有东西可查。

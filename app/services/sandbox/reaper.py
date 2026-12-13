@@ -161,7 +161,12 @@ async def _acquire_reaper_lease(instance_id: str) -> bool:
         redis = get_redis()
         if await redis.set(key, instance_id, nx=True, ex=REAPER_LEASE_TTL_SECONDS):
             return True
-        if await redis.get(key) == instance_id:
+        current = await redis.get(key)
+        # `get_redis()` 固定 decode_responses=False，真 Redis 返回 bytes；直接与 str 比较
+        # 恒为 False，续期永远失败，回收周期退化成 TTL 的 3 倍（测试替身返回 str 时测不到）。
+        if isinstance(current, bytes):
+            current = current.decode()
+        if current == instance_id:
             await redis.expire(key, REAPER_LEASE_TTL_SECONDS)
             return True
         return False

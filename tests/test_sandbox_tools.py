@@ -21,6 +21,7 @@ provider 用 `FakeProvider`：上面四条与 Docker/KVM 无关，用真后端�
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 from dataclasses import dataclass
 from typing import Any
@@ -586,6 +587,18 @@ async def test_reset_marks_destroy_failed_when_provider_fails(env: Env):
 
     assert "执行环境暂时不可用" in text
     assert "abc123" not in text
+    assert [lease.state for lease in env.leases.all_leases] == [STATE_DESTROY_FAILED]
+
+
+async def test_reset_cancellation_marks_destroy_failed(env: Env):
+    """取消（关页面 / 工具超时）也是销毁失败，不能停在 destroying。"""
+    env.provider.destroy_error = asyncio.CancelledError()
+
+    with sandbox_scope(env.user_id, env.session_id):
+        await sandbox_exec(None, "ls")
+        with pytest.raises(asyncio.CancelledError):
+            await sandbox_reset(None)
+
     assert [lease.state for lease in env.leases.all_leases] == [STATE_DESTROY_FAILED]
 
 
