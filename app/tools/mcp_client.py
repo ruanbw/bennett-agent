@@ -77,6 +77,16 @@ TRUNCATE_HEAD_RATIO = MAX_OUTPUT_HEAD_CHARS / (MAX_OUTPUT_HEAD_CHARS + MAX_OUTPU
 #: 单个 server 的工具发现超时（秒）：发现位于每轮装配链上，挂住的 server 会耗掉整轮预算。
 DISCOVERY_TIMEOUT_SECONDS = 5.0
 
+#: 一次按需重发现的总超时（秒）：单个 server 已有 5 秒上限且并发发现，正常在数秒内收敛；
+#: 这里给整个操作（含出站筛查的 DNS）一个上界，超时保留旧注册表而不是换上半截新结果。
+REDISCOVER_TIMEOUT_SECONDS = 30.0
+
+#: 重发现对外错误一律用写死的类别短语（同 `POST /api/admin/mcp/test` 的纪律）：绝不回显
+#: 上游异常原文、URL 凭据或守卫判定细节。逐 server 的类别在这三句内表达。
+DISCOVERY_FAILURE_CATEGORY = "连接失败"
+OUTBOUND_BLOCKED_CATEGORY = "出站地址被拒绝"
+ASSEMBLY_FAILURE_CATEGORY = "装配失败"
+
 #: 工具调用默认超时（秒）的后备值：线上取值来自 `settings.mcp_tool_timeout_seconds`，
 #: 超时是按部署调的；这里只在没走 settings 的构造路径（测试）生效。
 DEFAULT_CALL_TIMEOUT_SECONDS = 30.0
@@ -403,6 +413,34 @@ class ResilientToolset(WrapperToolset[None]):
 
 
 @dataclass(frozen=True)
+class McpServerRediscoveryResult:
+    """一次重发现里单个配置 server 的结果；`error` 是类别短语，不含上游原文。"""
+
+    name: str
+    ok: bool
+    tool_count: int = 0
+    error: str | None = None
+
+
+@dataclass(frozen=True)
+class McpRediscoveryResult:
+    """一次按需重发现的汇总（管理端点与后台自动触发共用）。
+
+    `ok` = 全部配置 server 都发现成功。部分成功时 `ok=False` 但 `installed=True`：
+    新一代注册表已换上（可用 server 的工具在册、失败的缺席，`discovery_error` 记原因），
+    与启动发现的降级口径一致。配置解析失败 / 总超时 / 已在发现中时 `installed=False`，
+    旧注册表原封不动——重发现失败绝不能清空可用工具集。
+    """
+
+    ok: bool
+    servers: list[McpServerRediscoveryResult] = field(default_factory=list)
+    tool_count: int = 0
+    errors: list[str] = field(default_factory=list)
+    in_progress: bool = False
+    installed: bool = False
+
+
+@dataclass(frozen=True)
 class McpToolInfo:
     """一次工具发现的快照（供能力探针与提示词渲染使用）。"""
 
@@ -626,6 +664,9 @@ class McpRegistry:
     _runtime_errors: dict[str, str] = field(default_factory=dict)
     #: 出站守卫拦下的 server（名字 → 原因）。发现期算一次，`toolsets()` 据此不再装配。
     _blocked: dict[str, str] = field(default_factory=dict)
+    #: 发现期逐 server 的失败类别（名字 → 类别短语，只给重发现的响应组装读；`discovery_error`
+    #: 仍是给能力探针的详细串，两份并存是因为后者带守卫细节、不能原样出境给管理端）。
+    _discovery_server_errors: dict[str, str] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         self._toolsets = None
@@ -633,6 +674,7 @@ class McpRegistry:
         self._discovery_error = None
         self._runtime_errors = {}
         self._blocked = {}
+        self._discovery_server_errors = {}
 
     async def _screen_outbound(self) -> None:
         """用提供商同一套出站守卫检查 `url:` 型 server，命中则整台 server 不装配。
@@ -699,11 +741,18 @@ class McpRegistry:
 
         found: list[McpToolInfo] = []
         errors: list[str] = list(self._blocked.values())
-        for tools, error in await asyncio.gather(*(self._discover_one(b) for b in self.bindings())):
+        # 被拦下的 server 不进 bindings()，逐 server 类别在这里先记好（对外只回类别短语）。
+        server_errors: dict[str, str] = {name: OUTBOUND_BLOCKED_CATEGORY for name in self._blocked}
+        bindings = self.bindings()
+        for binding, (tools, category) in zip(
+            bindings, await asyncio.gather(*(self._discover_one(b) for b in bindings)), strict=True
+        ):
             found.extend(tools)
-            if error:
-                errors.append(error)
+            if category:
+                server_errors[binding.config.name] = category
+                errors.append(f"{binding.config.name}: {category}")
 
+        self._discovery_server_errors = server_errors
         self._discovered = found
         self._discovery_error = "；".join(errors) if errors else None
         if found:
@@ -711,17 +760,17 @@ class McpRegistry:
         return found
 
     async def _discover_one(self, binding: McpToolsetBinding) -> tuple[list[McpToolInfo], str | None]:
-        """发现单个 server；失败只返回原因，不抛（调用方要拿它拼 `discovery_error`）。"""
+        """发现单个 server；失败只返回类别短语，不抛（调用方拼 `discovery_error` 并按 server 归集）。"""
         config = binding.config
         try:
             # 同 `make_result_processor`：3.10 没有 `asyncio.timeout`
             tools = await asyncio.wait_for(_list_server_tools(binding.raw), timeout=DISCOVERY_TIMEOUT_SECONDS)
         except asyncio.TimeoutError:
             logger.warning("MCP server %s 工具发现超时（%ss）", config.name, DISCOVERY_TIMEOUT_SECONDS)
-            return [], f"{config.name}: 工具发现超时（{DISCOVERY_TIMEOUT_SECONDS:.0f}s）"
+            return [], f"工具发现超时（{DISCOVERY_TIMEOUT_SECONDS:.0f}s）"
         except Exception:  # noqa: BLE001 - 单个 server 失败不中断全部
             logger.warning("MCP server %s 工具发现失败", config.name, exc_info=True)
-            return [], f"{config.name}: 连接失败"
+            return [], DISCOVERY_FAILURE_CATEGORY
         return [
             McpToolInfo(
                 server=config.name,
@@ -756,6 +805,7 @@ class McpRegistry:
         self._discovery_error = None
         self._runtime_errors = {}
         self._blocked = {}
+        self._discovery_server_errors = {}
 
 
 async def _list_server_tools(toolset: MCPToolset) -> list[tuple[str, str]]:
@@ -765,6 +815,10 @@ async def _list_server_tools(toolset: MCPToolset) -> list[tuple[str, str]]:
 
 
 _registry: McpRegistry | None = None
+
+#: 一次重发现进行中的布尔锁（不排队）。检查与置位之间没有 await，单线程事件循环里是原子的；
+#: 不用 `asyncio.Lock` 是因为它在测试的多循环切换下会把锁绑到旧循环上。
+_rediscovering = False
 
 
 def _build_registry() -> McpRegistry:
@@ -781,8 +835,124 @@ def get_mcp_registry() -> McpRegistry:
 
 def reset_mcp_registry() -> None:
     """重建全局 MCP 注册中心（配置变化或测试隔离时用）。"""
-    global _registry
-    _registry = _build_registry()
+    global _registry, _rediscovering
+    try:
+        _registry = _build_registry()
+    finally:
+        # 配置写错时构建会抛 ValueError：旧注册表保留，但锁要放开（测试隔离依赖这一点）。
+        _rediscovering = False
+
+
+async def rediscover_mcp_tools(*, timeout: float | None = None) -> McpRediscoveryResult:
+    """按当前 `settings.mcp_servers` 重跑一遍发现，并把结果原子换进全局注册表。
+
+    语义（管理端点与配置变更的后台触发共用这一条路径）：
+
+    - 先在**候选**注册表上完整发现，成功（哪怕部分 server 失败）才用一次赋值换掉全局
+      `_registry`；读方（agent 装配）要么拿到整代旧的、要么整代新的，没有中间态。
+      已装配的 Agent 手里是构建那一刻的 toolset 列表快照，换代不回头改它们——在途的流
+      继续用旧一代跑完，新对话才看到新工具集。旧一代刻意不关：关掉它会掐断那些在途流
+      的连接；代价是 stdio 子进程留到进程退出（按需重发现是稀有运维动作，可接受）。
+    - 配置解析失败（启动时会掀翻进程的那种 `ValueError`）、总超时、发现本身异常：
+      候选直接丢弃、旧注册表不动。重发现失败绝不能清空可用工具集。
+    - 部分成功（某个 server 连不上）：按启动发现的口径装上其余 server，`ok=False` +
+      逐 server 类别短语表达「换了但没换全」，见 `McpRediscoveryResult`。
+    - 已有一次在发现：直接返回「正在发现中」，不排队（配置只会被下一次调用重新读到）。
+    """
+    global _registry, _rediscovering
+    if _rediscovering:
+        return McpRediscoveryResult(ok=False, errors=["正在发现中"], in_progress=True)
+    _rediscovering = True
+    try:
+        try:
+            configs = load_server_configs()
+        except ValueError as exc:
+            # 只记异常类型：解析错误文案带声明原文（可能含 URL 凭据），不进日志也不进响应。
+            logger.warning("MCP 重发现失败：MCP_SERVERS 配置解析不合法，保留旧注册表（%s）", type(exc).__name__)
+            return McpRediscoveryResult(ok=False, errors=["配置解析失败"])
+
+        candidate = McpRegistry(configs=configs)
+        effective_timeout = REDISCOVER_TIMEOUT_SECONDS if timeout is None else timeout
+        try:
+            tools = await asyncio.wait_for(candidate.discover(), timeout=effective_timeout)
+        except asyncio.TimeoutError:
+            logger.warning("MCP 重发现超时（%ss），保留旧注册表", effective_timeout)
+            return McpRediscoveryResult(ok=False, errors=["重发现超时"])
+        except Exception as exc:  # noqa: BLE001 - discover 内部已吞单 server 失败，这里的异常是非预期故障
+            logger.warning("MCP 重发现异常（%s），保留旧注册表", type(exc).__name__)
+            return McpRediscoveryResult(ok=False, errors=["重发现失败"])
+
+        # 逐 server 结果：工具数按发现结果分组；失败类别取发现期归集的短语。既没工具
+        # 也没失败记录的 server，是 toolset 构造期就被跳过的（`toolsets()` 只记日志），
+        # 对外记「装配失败」而不是假报成功。
+        counts: dict[str, int] = {}
+        for info in tools:
+            counts[info.server] = counts.get(info.server, 0) + 1
+        bound_names = {binding.config.name for binding in candidate.bindings()}
+        servers: list[McpServerRediscoveryResult] = []
+        for config in candidate.configs:
+            category = candidate._discovery_server_errors.get(config.name)
+            if category is None and config.name not in bound_names:
+                category = ASSEMBLY_FAILURE_CATEGORY
+            servers.append(
+                McpServerRediscoveryResult(
+                    name=config.name,
+                    ok=category is None,
+                    tool_count=counts.get(config.name, 0),
+                    error=category,
+                )
+            )
+
+        errors = [f"{server.name}: {server.error}" for server in servers if server.error]
+        # 原子替换：单次赋值完成换代，上面没有任何 await 夹在「发现完成」与这里之间被改写。
+        _registry = candidate
+        logger.info(
+            "MCP 重发现完成：%d 个 server，%d 个工具%s",
+            len(servers),
+            len(tools),
+            f"（部分失败：{'; '.join(errors)}）" if errors else "",
+        )
+        return McpRediscoveryResult(
+            ok=not errors,
+            servers=servers,
+            tool_count=len(tools),
+            errors=errors,
+            installed=True,
+        )
+    finally:
+        _rediscovering = False
+
+
+def _log_background_rediscovery(task: asyncio.Task[McpRediscoveryResult]) -> None:
+    """后台重发现的收尾日志：结果里的错误是类别短语，进日志无泄露面；不抛给任何人。"""
+    if task.cancelled():
+        logger.warning("MCP 后台重发现被取消，旧注册表保持不变")
+        return
+    exc = task.exception()
+    if exc is not None:
+        logger.warning("MCP 后台重发现异常（%s），旧注册表保持不变", type(exc).__name__)
+        return
+    result = task.result()
+    if not result.ok and not result.in_progress:
+        logger.warning("MCP 后台重发现未完全成功：%s", "；".join(result.errors) or "未知失败")
+
+
+def schedule_mcp_rediscovery() -> asyncio.Task[McpRediscoveryResult] | None:
+    """安排一次后台重发现并返回任务（调用方不等它）；已有一次在发现时不排队、返回 `None`。
+
+    没有运行中的事件循环（同步上下文误调）时只记日志返回 `None`：配置写入已经落库生效，
+    调度失败不该把它拖成失败，工具集等下一次手动重发现或重启即可。
+    """
+    if _rediscovering:
+        logger.info("MCP 后台重发现未安排：已有一次正在发现中")
+        return None
+    try:
+        task = asyncio.create_task(rediscover_mcp_tools(), name="mcp-rediscover")
+    except RuntimeError:
+        logger.warning("MCP 后台重发现未安排：当前没有运行中的事件循环")
+        return None
+    task.add_done_callback(_log_background_rediscovery)
+    return task
 
 
 def _neutralized_placeholder() -> str:
@@ -865,10 +1035,13 @@ __all__ = [
     "MAX_MCP_RESULT_CHARS",
     "MCP_TOOL_PERMISSIONS",
     "MCP_TOOL_RISK_LEVEL",
+    "REDISCOVER_TIMEOUT_SECONDS",
     "UNTRUSTED_MARKERS_NEUTRALIZED_TOTAL",
     "UNTRUSTED_PREFIX",
+    "McpRediscoveryResult",
     "McpRegistry",
     "McpServerConfig",
+    "McpServerRediscoveryResult",
     "McpToolInfo",
     "McpToolsetBinding",
     "NAME_SEPARATOR",
@@ -883,7 +1056,9 @@ __all__ = [
     "neutralize_untrusted_markers",
     "parse_risk_levels",
     "parse_server_spec",
+    "rediscover_mcp_tools",
     "reset_mcp_registry",
     "sanitize_result_text",
+    "schedule_mcp_rediscovery",
     "validate_server_name",
 ]

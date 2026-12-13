@@ -499,6 +499,10 @@ def _mcp_toolsets() -> list[AbstractToolset[Any]]:
 
     装配失败不让 agent 构建失败（MCP 只是增强能力）。这里只取已缓存实例不做发现：发现是
     async 的而装配是同步缓存路径，发现由 `app/server.py` 的 lifespan 负责。
+
+    这里返回的列表对单个已构建的 Agent 是快照：工具重发现（`mcp_client.rediscover_mcp_tools`）
+    换掉的是全局注册表的新一代，已构建 Agent 手里的旧列表不受影响，在途流用旧工具集跑完；
+    新对话构建时经缓存键里的工具名变化拿到新一代。
     """
     from app.tools.mcp_client import get_mcp_registry
 

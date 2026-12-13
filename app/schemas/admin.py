@@ -411,6 +411,32 @@ class McpTestResult(BaseModel):
     error: str | None = None
 
 
+class McpRediscoverServerResult(BaseModel):
+    """一次重发现中单个配置 server 的结果；`error` 是类别短语，不含上游原文或 URL 凭据。"""
+
+    name: str
+    ok: bool
+    tool_count: int = 0
+    error: str | None = None
+
+
+class McpRediscoverResult(BaseModel):
+    """`POST /api/admin/mcp/rediscover` 的响应（预期失败同样是 HTTP 200 + `ok=false`）。
+
+    `ok` 表示全部配置 server 都发现成功。部分 server 连不上时 `ok=false` 但
+    `installed=true`：其余 server 的新工具集已生效，失败的逐项写在 `servers`/`errors` 里。
+    配置解析失败、重发现超时、已有一次正在发现（`in_progress=true`）时 `installed=false`，
+    旧工具集原封不动。
+    """
+
+    ok: bool
+    servers: list[McpRediscoverServerResult] = Field(default_factory=list)
+    tool_count: int = 0
+    errors: list[str] = Field(default_factory=list)
+    in_progress: bool = False
+    installed: bool = False
+
+
 class UserAdminRead(BaseModel):
     id: uuid.UUID
     email: str

@@ -169,7 +169,9 @@ MCP_SERVERS=filesystem=url:https://mcp.example.com/mcp;local=stdio:/usr/local/bi
 
 发现发生在应用启动的 lifespan 里（`app/server.py:_discover_mcp_tools`），不在请求路径上——发现要建连，放到第一轮会撞上 SSE 的 600 秒总预算。
 
-管理端另有单个 server 的连通性测试：`POST /api/admin/mcp/test`（`admin` 守卫，与配置写入同级），请求体只给一个 streamable HTTP 的 `url`。它复用启动加载的同一道解析与出站守卫、用比发现更短的超时（3 秒）去取工具列表，成功返回工具总数与前 100 个工具名，失败返回 `ok=false` 加类别短语（不回显上游原文或 URL 凭据）。这只是纯探测——不落库、不改 `MCP_SERVERS`、不触发重发现，测通之后仍要把声明写进配置并重启进程才生效；`stdio:` 型 server 不支持用这个端点测试。
+管理端另有单个 server 的连通性测试：`POST /api/admin/mcp/test`（`admin` 守卫，与配置写入同级），请求体只给一个 streamable HTTP 的 `url`。它复用启动加载的同一道解析与出站守卫、用比发现更短的超时（3 秒）去取工具列表，成功返回工具总数与前 100 个工具名，失败返回 `ok=false` 加类别短语（不回显上游原文或 URL 凭据）。这只是纯探测——不落库、不改 `MCP_SERVERS`、不触发重发现；把声明写进配置后，用下面的重发现端点（或等本进程的自动触发）生效即可，不必重启；`stdio:` 型 server 不支持用这个端点测试。
+
+改完 `MCP_SERVERS` 不必重启进程：在任意进程上调 `POST /api/admin/mcp/rediscover`（`admin` 守卫，无请求体）即可按当前配置重新发现全部 server 并原子替换注册表（30 秒总超时）。成功返回 `ok=true`、工具总数 `tool_count` 与逐 server 的 `{name, ok, tool_count, error}`；某个 server 连不上时仍是 HTTP 200，但 `ok=false` 且该 server 记类别短语（如 `连接失败`、`工具发现超时`、`出站地址被拒绝`），其余 server 的新工具集照常生效。配置本身写错（解析失败）或重发现超时则保留上一代工具集不动，`installed=false` 区分这两种情况；已有一次发现进行时返回 `in_progress=true`，不排队。替换是快照语义：已在进行中的对话继续用旧工具集，新对话从下一轮构建起看到新一代。同一个进程内在后台改 `MCP_SERVERS` 时，配置服务写入成功后会自动在后台触发一次同样的重发现，手动端点留给补触发。跨进程传播仍需逐个进程手动调用该端点或重启——配置刷新循环只同步配置值，不会替别的进程重建工具集。
 
 ### 结果处理
 
@@ -195,7 +197,7 @@ MCP_SERVERS=filesystem=url:https://mcp.example.com/mcp;local=stdio:/usr/local/bi
 
 1. 改 `MCP_SERVERS` 配置。工具清单是动态发现的，代码不用改。
 2. 确认 server 名合法且唯一——它就是工具名前缀。
-3. 改完要重启进程：`get_mcp_registry()` 是进程级单例，配置只在首次构建时读一次（`reset_mcp_registry()` 才能让它按新配置重建）。
+3. 改完调 `POST /api/admin/mcp/rediscover` 即时生效，不必重启进程（`get_mcp_registry()` 是进程级单例，配置原本只在首次构建时读一次）。在本进程的后台改这项配置时会自动在后台触发一次重发现；多进程部署里每个进程要各调一次该端点（或重启）——配置刷新循环只同步配置值，不同步工具集。
 
 不需要改的地方：注册表本身（`ToolRegistry` 是通用的）、事件层（工具结果统一走 `tool_result` 事件）、前端（工具轨迹是通用的）。
 

@@ -208,8 +208,10 @@ _SPEC_TABLE: tuple[tuple[str, tuple[_Entry, ...]], ...] = (
         "integrations",
         (
             _Entry("TAVILY_API_KEY", "Tavily 搜索密钥", kind="secret"),
-            # MCP 声明在进程启动时解析一次（工具是那时连上去发现的），改完必须重启。
-            _Entry("MCP_SERVERS", "MCP server 声明", kind="csv", restart_required=True),
+            # MCP 声明不再只在启动时解析：本进程改值后由 system_config_service 后台自动重发现，
+            # 任意进程也可调 POST /api/admin/mcp/rediscover 立即生效——故不标 restart_required。
+            # 跨进程注意：刷新循环只把新值同步进 settings，工具集要在各进程手动触发或重启。
+            _Entry("MCP_SERVERS", "MCP server 声明", kind="csv"),
             _Entry("MCP_TOOL_RISK_LEVELS", "MCP 工具风险等级", risk="caution", restart_required=True),
             _Entry("MCP_TOOL_TIMEOUT_SECONDS", "MCP 工具超时（秒）"),
         ),

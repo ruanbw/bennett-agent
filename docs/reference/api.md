@@ -467,8 +467,11 @@ X-RateLimit-Reset: 12
 | 方法 | 路径 | 鉴权 | 请求 → 响应 | 说明 |
 | --- | --- | --- | --- | --- |
 | POST | `/api/admin/mcp/test` | admin | `McpTestRequest` → `McpTestResult` | 单个 streamable HTTP MCP server 连通性探测（3 秒超时，纯探测不落库、不触发重发现）；目标被出站守卫拒 400；连接失败/超时 200 + `ok=false`；`stdio:` 型在 schema 层拒绝（422） |
+| POST | `/api/admin/mcp/rediscover` | admin | 无请求体 → `McpRediscoverResult` | 按当前 `MCP_SERVERS` 重新发现全部 server 并原子替换注册表（单进程内即时生效、30 秒总超时）；全部成功 `ok=true`；部分失败 `installed=true` + 逐 server 类别短语；配置解析失败/超时保留旧注册表（`installed=false`）；已有一次在发现时 `in_progress=true` 不排队 |
 
 `McpTestRequest` 只有一个字段 `url`（str，≤500）：streamable HTTP 地址，必须以 `http://` 或 `https://` 开头，多传字段 422。`McpTestResult` 四个字段：`ok`（bool）、`tool_count`（int，上游工具总数，失败 0）、`tools`（str[]，前 100 个工具名）、`error`（str \| null，失败时的类别短语，不含上游原文或 URL 凭据）。
+
+`McpRediscoverResult`：`ok`（bool，全部 server 成功才 true）、`servers`（逐 server 的 `{name, ok, tool_count, error}`，`error` 同样只是类别短语）、`tool_count`（int，新一代工具总数）、`errors`（str[]，失败 server 的类别短语拼装）、`in_progress`（bool，已有一次在发现）、`installed`（bool，新一代已换上；解析失败/超时/进行中为 false 且旧注册表保留）。
 ### 管理动作审计
 
 | 方法 | 路径 | 鉴权 | 请求 → 响应 | 说明 |

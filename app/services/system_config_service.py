@@ -265,6 +265,25 @@ async def run_config_refresher(stop: asyncio.Event) -> None:
     logger.info("系统配置刷新循环已停止")
 
 
+def _schedule_mcp_rediscovery() -> None:
+    """本进程内 `MCP_SERVERS` 变了就顺带后台重发现一次工具集；失败只记日志，不影响写入本身。
+
+    干净的单点在 `set_value` / `clear_value` 的成功分支（值已落库并 `setattr` 到 `settings`
+    单例之后）：同一进程改配置走到这里时，触发一次 `mcp_client.schedule_mcp_rediscovery`
+    即可，新配置随即被重发现读到。跨进程走不通这条路——别的进程靠刷新循环
+    （`load_and_apply`，无状态拉取、没有逐项变更钩子）只能看到 `settings` 的新值，工具集
+    要在那个进程上手动调 `POST /api/admin/mcp/rediscover` 或重启；不要为此去改刷新循环。
+
+    函数内 import：`mcp_client` 会拉起 pydantic-ai 工具链，配置服务不该在导入期背这个依赖。
+    """
+    try:
+        from app.tools.mcp_client import schedule_mcp_rediscovery
+
+        schedule_mcp_rediscovery()
+    except Exception:  # noqa: BLE001 - 调度失败不能让已落库的配置写入变 500
+        logger.warning("安排 MCP 后台重发现失败（配置已生效，工具集请手动重发现或重启）", exc_info=True)
+
+
 def _require_spec(key: str) -> SettingSpec:
     spec = SPEC_BY_KEY.get((key or "").strip().upper())
     if spec is None:
@@ -367,6 +386,11 @@ async def set_value(session: AsyncSession, key: str, raw_text: str, actor_email:
         actor_email,
         spec.restart_required,
     )
+    # MCP_SERVERS 是唯一一处「值已生效、工具集的装配还停在旧值」：在本进程内后台补一发
+    # 重发现（失败只记日志，见 _schedule_mcp_rediscovery），新对话随即看到新工具集。
+    # 放在返回值之前：create_task 只是排队不等结果，不阻塞这条响应。
+    if spec.key == "MCP_SERVERS":
+        _schedule_mcp_rediscovery()
     return snapshot(spec)
 
 
@@ -395,3 +419,6 @@ async def clear_value(session: AsyncSession, key: str) -> None:
     setattr(settings, spec.field, baseline[spec.field])
 
     logger.info("系统配置恢复默认: key=%s", spec.key)
+    # 恢复默认同样是 MCP_SERVERS 在本进程的变更（删覆盖值），与 set_value 同路径补触发。
+    if spec.key == "MCP_SERVERS":
+        _schedule_mcp_rediscovery()

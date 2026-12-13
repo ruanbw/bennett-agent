@@ -22,6 +22,8 @@ from app.schemas.admin import (
     AdminAuditPage,
     AdminAuditRead,
     AdminUserCreate,
+    McpRediscoverResult,
+    McpRediscoverServerResult,
     McpTestRequest,
     McpTestResult,
     ModelBulkResult,
@@ -1113,3 +1115,44 @@ async def test_mcp_server(
 
     names = [name for name, _description in discovered]
     return McpTestResult(ok=True, tool_count=len(names), tools=names[:MCP_TEST_MAX_TOOLS])
+
+
+# ---------------------------------------------------------------------
+# MCP 工具重发现（按当前 MCP_SERVERS 重新发现并原子替换注册表；不重启进程）
+# ---------------------------------------------------------------------
+
+
+@router.post("/mcp/rediscover", response_model=McpRediscoverResult, summary="重发现 MCP 工具")
+async def rediscover_mcp_servers(
+    admin: User = Depends(current_admin),  # noqa: B008
+):
+    """按当前 `MCP_SERVERS` 配置重新发现全部 server 的工具，并替换进程内的注册表。
+
+    守卫与 `POST /api/admin/mcp/test` 同级（整个 admin router 已挂 `current_admin`，
+    本函数签名再显式声明同款依赖）。重发现本身在工具层（`mcp_client.rediscover_mcp_tools`）：
+    先在候选注册表上发现完才单次赋值换代，配置解析失败/总超时（30s）保留旧注册表，
+    部分 server 连不上则换上其余 server 的结果并在 `servers` 里逐项报类别短语。
+    已有一次在发现时不排队，返回 `in_progress=true`。预期失败沿测试端点先例返回
+    HTTP 200 + `ok=false`，错误一律是类别短语的拼装，不回显上游原文或 URL 凭据。
+
+    本进程内通过系统配置后台改 `MCP_SERVERS` 时，`system_config_service` 已会后台自动
+    触发同一条路径；这个端点是给手动补触发（及其它进程）用的——跨进程的配置传播仍需
+    在每个进程上调一次本端点或重启，刷新循环只同步配置值本身、不同步工具集。
+    """
+    result = await mcp_client.rediscover_mcp_tools()
+    return McpRediscoverResult(
+        ok=result.ok,
+        servers=[
+            McpRediscoverServerResult(
+                name=server.name,
+                ok=server.ok,
+                tool_count=server.tool_count,
+                error=server.error,
+            )
+            for server in result.servers
+        ],
+        tool_count=result.tool_count,
+        errors=result.errors,
+        in_progress=result.in_progress,
+        installed=result.installed,
+    )
