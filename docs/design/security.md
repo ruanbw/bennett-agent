@@ -255,8 +255,16 @@ MCP 工具的风险等级默认 `safe_write`，并统一声明 `external` 权限
 默认值也必须是安全的：上限缺省为 `read,write,network,external`，而**空值不等于「全部允许」**
 （空串/全空白退到 `read + network`）——旧默认把「空」解释成七个键全开，等于让攻击者
 用一次配置缺失就拿到免审批。`execute` / `manage` / `dangerous` 要放开必须由 operator 逐项写出来。
-**上限之内仍然信任客户端**——完整的解法是扩展权限时再认证（step-up），那是产品级改动，
-当前没有做，这是本页列明的已知残余。
+
+**上限之内的高权限键已要求 step-up 再认证。** `POST /api/auth/step-up` 重新验证当前密码
+（与改密同一条 Argon2 路径、同一个账号限流桶，密码错回与登录失败同口径的 401
+`LOGIN_BAD_CREDENTIALS`，Redis 写不进时回 503），成功后在 Redis 写短时 grant
+（`<redis_key_prefix>:stepup:<user_id>` = `1`，TTL 默认 300 秒，
+`AUTH_STEP_UP_TTL_SECONDS`）。聊天链路每轮开始求交时才查这份 grant：持有有效 grant
+才保留 `execute` / `manage` / `dangerous`，且仍须在上限之内——grant 不能突破
+`PERMISSION_CEILING`。没有 grant、或 Redis 读不到 grant 时按失败关闭处理，这三键被剥掉、
+工具退回逐次审批，对话本身不报错。grant 只是「近期重新认证过」的信号：它不替代登录、
+不签发新 cookie、不刷新会话。已在进行中的流不回溯，下一轮开始才重新判定。
 
 在上限之内，闸门真正拦的是模型侧：提示注入、幻觉、把只读意图升级成写操作。
 

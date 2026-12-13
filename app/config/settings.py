@@ -896,6 +896,18 @@ class Settings(BaseSettings):
             "（服务端永不过期），而 cookie Max-Age=0 又会立即删除 cookie，语义互相矛盾。"
         ),
     )
+    auth_step_up_ttl_seconds: int = Field(
+        default=300,
+        ge=1,
+        description=(
+            "step-up 再认证 grant 的有效期（秒），默认 300（5 分钟）。成功调用 "
+            "`POST /api/auth/step-up` 后服务端在 Redis 写 `<redis_key_prefix>:stepup:<user_id>`（值 `1`，"
+            "TTL 为本值）；聊天链路每轮开始求交时凭它才保留 `execute` / `manage` / `dangerous` 三个高权限键，"
+            "无 grant 时这三键按未授予处理。它只是「近期重新输过密码」的信号：不替代登录会话、不签发新 cookie，"
+            "也不能突破 `PERMISSION_CEILING`。这是启动期常量（环境变量 + 重启生效），刻意不进系统配置运行期目录"
+            "——与同类的 `APPROVAL_TOKEN_TTL_SECONDS` 一样，短时凭据的窗口不做在线可调。"
+        ),
+    )
     provider_block_private_targets: bool = Field(
         default=False,
         description=(

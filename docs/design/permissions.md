@@ -176,9 +176,10 @@ class AgentRunDeps:
 验签端只认 `v3`。
 
 **这层的边界要先说清**：`permissions` 同样是客户端在请求体里声明的，服务端不保存「谁批准过什么」。
-唯一兜底的是 `PERMISSION_CEILING`（见下节「权限上限」）。
-一个被攻陷的客户端直接声明全部权限就够了，不需要伪造审批。所以审批闸门防的是模型被诱导
-（提示注入让它去调 `sandbox_reset`）、以及历史被篡改；不防本机客户端被攻陷。
+兜底有两层（见下节「权限上限」）：`PERMISSION_CEILING` 定部署上限，上限之内的
+`execute` / `manage` / `dangerous` 还须持有近期 step-up grant。其余键在上限之内仍由客户端声明，
+所以一个被攻陷的客户端声明上限内的普通权限就够了，不需要伪造审批。所以审批闸门防的是模型被诱导
+（提示注入让它去调 `sandbox_reset`）、以及历史被篡改；不单独防本机客户端被攻陷。
 
 `permissions` 是**尚未授予**的权限（已授予的会被过滤掉）：如果拦截来自未知风险等级而非权限，
 这个列表为空，前端不会展示「本次会话允许」按钮——授了也解决不了这次拦截。
@@ -198,7 +199,14 @@ class AgentRunDeps:
 - 上限曾经是「空 = 七个键全开」时，被攻陷的客户端只要发 `permissions: [read, write, execute, network, external, manage, dangerous]`，首轮就能让 `sandbox_exec` / `sandbox_reset`（`SAFE_WRITE` + `manage`）免审批执行，审批回执一次都用不上——一个被 XSS 的前端一步关掉了整个审批闸门。
 - 默认上限不含 `execute` / `manage` / `dangerous` 后，同一份请求里这几个键被裁掉，`sandbox_exec` 与 `sandbox_reset` 必然弹审批卡。
 
-**上限之内仍然信任客户端。** 真正的修法是「扩展权限时再认证」（step-up：重新输入密码），那是产品级改动。这里只把「无界」变成「有界」，别把它当成 XSS 的完整解法。
+**上限之内的高权限键还要 step-up 再认证。** `execute`、`manage`、`dangerous` 三个键只有在当前用户持有有效 step-up grant 时才会被保留：`POST /api/auth/step-up` 重新验证当前密码（成功 204），服务端在 Redis 写 `<redis_key_prefix>:stepup:<user_id>` = `1`，TTL 默认 300 秒（`AUTH_STEP_UP_TTL_SECONDS`）。聊天链路在每轮开始时先 async 查这份 grant，再把它作为布尔参数传进同步纯函数 `resolve_granted_permissions` 求交——已经在进行中的流不回溯，只在下一轮开始时重新判定。
+
+- 有 grant 且上限含这三键 → 三键保留（如上限放开时那样预授权）。
+- 无 grant（从未再认证、已过期、或 Redis 读不到）→ 三键按「未授予」剥掉，与超出上限是同一个既有语义：不报错，对应工具退回逐次审批。其余键（`read` / `write` / `network` / `external`）不经 step-up，只受上限约束。
+- 有 grant 但上限不含某键 → 仍被上限剥掉。grant 不能突破 `PERMISSION_CEILING`；上限始终是更硬的那一层。
+- Redis 不可用时失败关闭：端点写 grant 失败回 503「再认证暂不可用」，聊天求交读不到 grant 按无 grant 处理。
+
+grant 只是「近期重新输过密码」的信号，不替代登录、不签发新 cookie、不刷新会话。它要堵的是「会话 cookie 还在、但人已经不在旁边」的那段时间里，客户端单方面把高权限键声明进来、上限内的人不再逐次确认。
 
 同一条上限也约束「不带 deps」的路径：`AgentRunDeps()` 的默认授权与请求路径上「未传 `permissions`」共用 `default_granted()`，测试、evals 与未来的内部调用因此拿不到未经裁剪的默认集合。
 
@@ -210,6 +218,9 @@ class AgentRunDeps:
 | 客户端传 `[]` | 明确不预授权任何能力，连只读工具也先问 |
 | 权限键拼错 | 422，并列出可选权限；静默忽略会让用户以为已授权 |
 | 声明的权限超出 `PERMISSION_CEILING` | 超出部分按未授予处理（工具逐次询问），不报错 |
+| 无 step-up grant 时声明 `execute` / `manage` / `dangerous` | 三键按未授予处理（工具逐次询问），不报错；其余键照常 |
+| 有 step-up grant 但三键不在 `PERMISSION_CEILING` 里 | 仍按未授予处理——grant 不能突破部署上限 |
+| Redis 读不到 grant | 失败关闭：按无 grant 剥掉三键，对话照常进行 |
 | `PERMISSION_CEILING` 留空 / 全空白 | 退到最小集合 `read + network`，**不是**「全部允许」 |
 | `PERMISSION_CEILING` 里写了不存在的权限 | 忽略并告警，不阻止启动 |
 | 调用方不传 deps（`AgentRunDeps()`） | 用 `default_granted()`：默认授权同样被上限裁剪 |

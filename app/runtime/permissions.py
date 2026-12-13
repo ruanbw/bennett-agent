@@ -113,6 +113,19 @@ PERMISSION_LABELS: dict[str, str] = {spec.key.value: spec.label for spec in PERM
 DEFAULT_PERMISSION_KEYS: tuple[str, ...] = (Permission.READ.value, Permission.NETWORK.value)
 DEFAULT_PERMISSIONS: frozenset[str] = frozenset(DEFAULT_PERMISSION_KEYS)
 
+#: 需要 step-up 再认证（近期重新输过密码）才可预授权的高权限键。
+#:
+#: 其余键（`read` / `write` / `network` / `external`）只受 `PERMISSION_CEILING` 约束。
+#: 这三个键的共同点是「一次声明之后、同一会话里不再逐次询问的副作用最大」：跑任意命令、
+#: 销毁执行环境、不可恢复的高风险操作。grant 只决定它们能不能被保留，仍须再与上限求交。
+STEP_UP_PERMISSION_KEYS: frozenset[str] = frozenset(
+    {
+        Permission.EXECUTE.value,
+        Permission.MANAGE.value,
+        Permission.DANGEROUS.value,
+    }
+)
+
 
 @dataclass(frozen=True)
 class PermissionPreset:
@@ -226,8 +239,10 @@ def configured_ceiling() -> frozenset[str]:
     零审批执行，一个被 XSS 的前端一步就关掉了整个审批闸门。要放开全部必须**显式逐项列出**
     七个键：这条策略的价值在于「必须是人的一次明确决定」，默认值不能替人做决定。
 
-    上限之内仍然信任客户端：真正的修法是扩展权限时再认证（step-up），那是产品级改动，
-    这里只把「无界」变成「有界」。
+    上限之内，高权限键（`execute` / `manage` / `dangerous`）仍须 step-up 再认证：
+    `resolve_granted_permissions` 只在当前用户持有有效 grant 时才保留这三键，
+    且 grant 不能突破本上限。上限把「无界」变成「有界」，step-up 再把「有界内默认信任
+    客户端」收紧到「近期真的重新认证过」。
 
     未知键忽略并告警而不是抛错：写错一个词不该让服务启动不了，但也不能静默当成
     「这一档不用检查」——那正好是失败开口的方向。
@@ -265,25 +280,42 @@ def default_granted() -> frozenset[str]:
     return DEFAULT_PERMISSIONS & configured_ceiling()
 
 
-def resolve_granted_permissions(values: Iterable[str] | None) -> frozenset[str]:
+def resolve_granted_permissions(
+    values: Iterable[str] | None,
+    has_step_up_grant: bool = False,
+) -> frozenset[str]:
     """把请求里的权限列表解析成授权集合，并与本部署的权限上限求交。
 
     `None` 表示客户端未指定，使用默认集合（同样受上限约束）。
 
-    未知键在这里按「未授予」处理而不是抛错：这个函数也服务于老客户端与内部调用，
-    权限判定必须失败关闭，但不该让整轮对话因为一个旧键名而 422。
+    `has_step_up_grant` 是纯函数参数：它由调用方在 async 上下文里先查 Redis grant
+    （见 `app/services/step_up.py` 与 `app/services/chat_service.py:stream_chat_events`，
+    每轮开始判定一次，在途的流不回溯）后传入，这样求交本身保持同步纯函数、可直接单测。
+    默认 `False`（失败关闭）：直接调用本函数的路径忘了查 grant 时，高权限键会被剥掉，
+    而不是静默保留。无 grant（或 Redis 不可用被外层判为无 grant）时，
+    `STEP_UP_PERMISSION_KEYS` 三键按「未授予」处理，与超出上限的既有语义完全一致：
+    剥掉、工具退回逐次审批、不报错。其余键不经 step-up。
 
     与上限求交而不是直接采信：客户端能声明的权限是有界的，声明超出上限的部分等于没授予，
     对应的工具会退回「逐次询问」——界面上那句「已开启」只在这个范围内成立。
+    grant 不能突破上限：ceiling 里没有的高权限键，即便持有 grant 也一样被剥掉。
     """
     ceiling = configured_ceiling()
     if values is None:
-        return default_granted()
-    granted: set[str] = set()
+        granted = default_granted()
+        # 默认集合目前只有 read + network，但同样过 step-up 这一刀：
+        # 以后默认集合若加入高权限键，未认证的默认路径也不会静默放行。
+        if has_step_up_grant:
+            return granted
+        return frozenset(key for key in granted if key not in STEP_UP_PERMISSION_KEYS)
+    granted_set: set[str] = set()
     for value in values:
-        if value in PERMISSION_BY_KEY and value in ceiling:
-            granted.add(value)
-    return frozenset(granted)
+        if value not in PERMISSION_BY_KEY or value not in ceiling:
+            continue
+        if value in STEP_UP_PERMISSION_KEYS and not has_step_up_grant:
+            continue
+        granted_set.add(value)
+    return frozenset(granted_set)
 
 
 def permissions_from_metadata(metadata: Mapping[str, Any] | None) -> tuple[str, ...]:
@@ -334,6 +366,7 @@ __all__ = [
     "AgentRunDeps",
     "DEFAULT_PERMISSIONS",
     "DEFAULT_PERMISSION_KEYS",
+    "STEP_UP_PERMISSION_KEYS",
     "PERMISSIONS_METADATA_KEY",
     "PERMISSION_BY_KEY",
     "PERMISSION_LABELS",

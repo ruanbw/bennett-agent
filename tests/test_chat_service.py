@@ -1242,11 +1242,26 @@ async def test_stream_chat_events_passes_permissions_into_agent_deps(monkeypatch
     上限在用例里显式放开：默认上限不含 `execute`（最小权限，见 `tests/test_permissions.py`），
     而这里要验的是「请求体里的键有没有原样走到 deps」，不是上限裁剪。
     """
+    import uuid
+
     from app.config import settings
     from app.runtime.permissions import AgentRunDeps, reset_ceiling_cache
+    from app.services.step_up import grant_step_up
 
     monkeypatch.setattr(settings, "permission_ceiling", "read,write,execute,network,external")
     reset_ceiling_cache()
+
+    # `execute` 是 step-up 高权限键：没有 grant 时即便 ceiling 允许也会被剥掉
+    # （无 grant 的一侧由 tests/test_step_up.py 锁）。这里先布好 grant 并带上 user_id，
+    # 验的仍是「请求体里的键原样走到 deps」这条接线本身。
+    user_id = uuid.uuid4()
+    await grant_step_up(user_id)
+
+    async def _noop_record_turn_usage(*_args, **_kwargs):
+        return None
+
+    # 带 user_id 后用量事件会走落账本（best-effort 但要连库）；本用例与账本无关，替身掉。
+    monkeypatch.setattr(chat_service, "record_turn_usage", _noop_record_turn_usage)
 
     captured: dict[str, object] = {}
 
@@ -1261,6 +1276,7 @@ async def test_stream_chat_events_passes_permissions_into_agent_deps(monkeypatch
     async for _event in chat_service.stream_chat_events(
         _stream_snapshot(),
         [ChatMessage(role="user", content="你好")],
+        user_id=user_id,
         permissions=["read", "execute"],
     ):
         pass

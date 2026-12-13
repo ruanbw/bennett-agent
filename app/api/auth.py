@@ -10,11 +10,12 @@ import anyio
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from fastapi.routing import APIRoute
 from fastapi_users.exceptions import InvalidPasswordException, UserAlreadyExists
+from fastapi_users.router.common import ErrorCode
 
 from app.api.rate_limit import enforce_auth_rate_limit, make_limiter, too_many
 from app.config import settings
 from app.db import User
-from app.schemas.user import PasswordChangeRequest, UserCreate, UserRead, UserUpdate
+from app.schemas.user import PasswordChangeRequest, StepUpRequest, UserCreate, UserRead, UserUpdate
 from app.services.auth import (
     MIN_PASSWORD_LENGTH,
     UserManager,
@@ -24,6 +25,7 @@ from app.services.auth import (
     fastapi_users,
     get_user_manager,
 )
+from app.services.step_up import grant_step_up
 
 logger = logging.getLogger(__name__)
 
@@ -221,6 +223,85 @@ async def change_password(
         samesite=cookie_transport.cookie_samesite,  # type: ignore[arg-type]  # 上游声明窄于运行时赋值，构造处已用 resolved_cookie_samesite 校验
     )
     return response
+
+
+def _step_up_audit_digest(user: User) -> str:
+    """step-up 审计日志里的账号摘要：与登录失败日志同一口径（`UserManager._email_digest`）。
+
+    只写摘要、不写明文邮箱，更不写密码或来源 IP：日志会轮转、抓取、进工单，
+    明文凭据线索在那里没有任何正当用途。替身用户没有 `email` 时退到用户 id，
+    保证审计行仍然存在、且不因为日志字段缺失让端点本身失败。
+    """
+    identifier = getattr(user, "email", None) or str(getattr(user, "id", ""))
+    return UserManager._email_digest(identifier)
+
+
+# step-up 与改密共用同一个限流桶（`enforce_change_password_rate_limit`，
+# `change-password:user:{id}`，默认 5 次/分钟）：两个端点校验的是同一份当前密码，
+# 分开计数等于给爆破把配额翻倍（在一个端点被限流就换另一个端点继续试），
+# 共用一个桶则无论从哪条路试，同一账号的当前密码猜测总速率不变；
+# Argon2 的 CPU 防护也因此只对应这一份配额。代价是两端点互相占用配额——
+# 5 次/分钟本就是给「填错当前密码」留的人工重试窗口，不是正常流量。
+@router.post(
+    "/step-up",
+    status_code=status.HTTP_204_NO_CONTENT,
+    summary="step-up 再认证（高权限键的近期凭据）",
+    description=(
+        "重新输入当前密码，成功后服务端在 Redis 写短时 grant（默认 5 分钟）。"
+        "聊天链路每轮开始求交时凭它保留 `execute` / `manage` / `dangerous`，"
+        "仍受 `PERMISSION_CEILING` 约束；无 grant 时这三键按未授予处理（工具退回逐次审批）。"
+        "不签发新 cookie、不刷新会话。与改密共用账号限流桶（默认 5 次/分钟）。"
+    ),
+    dependencies=[Depends(enforce_change_password_rate_limit)],
+)
+async def step_up(
+    payload: StepUpRequest,
+    request: Request,
+    user: User = Depends(current_active_user),  # noqa: B008
+    user_manager: UserManager = Depends(get_user_manager),  # noqa: B008
+) -> Response:
+    """验证当前会话账号的密码并写入 step-up grant，成功 204（无响应体）。
+
+    密码错回 401 + 与登录失败同一口径的 `LOGIN_BAD_CREDENTIALS`：已登录会话
+    没理由把「当前密码错」与「账号不存在/密码错」区分开——区分它只会给枚举
+    多一条可观测信号。注意与改密的 400 不同：改密 400 是为了让前端别把填错
+    当前密码当成会话过期登出；step-up 的 401 由前端按「需要重新认证」处理，
+    与全局的会话过期 401 分开处置（端点路径不同，前端可单独识别）。
+
+    Redis 写不进 grant 回 503「再认证暂不可用」：假装成功会让客户端以为高权限
+    已可用，而聊天求交时找不到 grant 只会继续弹审批——报错必须如实。
+    """
+    # 与改密同一条校验路径（`verify_and_update` 进 worker 线程，Argon2 不上事件循环）。
+    # `request` 参数不使用：审计只记邮箱摘要，不记来源 IP（见 `_step_up_audit_digest`）。
+    valid, _ = await anyio.to_thread.run_sync(
+        user_manager.password_helper.verify_and_update,
+        payload.password,
+        user.hashed_password,
+    )
+    if not valid:
+        logger.warning(
+            "step-up 再认证失败: email_hash=%s reason=wrong_password",
+            _step_up_audit_digest(user),
+        )
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail=ErrorCode.LOGIN_BAD_CREDENTIALS,
+        )
+
+    try:
+        await grant_step_up(user.id)
+    except Exception:  # noqa: BLE001 - Redis 故障的统一翻译点：端点契约是 503，不是 500
+        logger.warning(
+            "step-up 再认证后 grant 写入失败: email_hash=%s reason=redis_unavailable",
+            _step_up_audit_digest(user),
+        )
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="再认证暂不可用，请稍后重试。",
+        ) from None
+
+    logger.info("step-up 再认证成功: email_hash=%s", _step_up_audit_digest(user))
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
 @router.get("/me", response_model=UserRead, summary="获取当前登录用户")

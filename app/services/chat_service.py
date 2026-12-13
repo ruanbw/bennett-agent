@@ -65,6 +65,7 @@ from app.services.metrics import (
 )
 from app.services.model_service import ChatModelSnapshot
 from app.services.model_target import ModelTarget
+from app.services.step_up import has_step_up_grant
 from app.services.suggestion_service import generate_start_suggestions
 from app.services.title_service import (
     DEFAULT_TITLE,
@@ -670,11 +671,27 @@ async def stream_chat_events(
             conversation_id=session_id,
         )
 
+    # step-up grant 只在每轮开始时查一次（async 查 Redis，结果作布尔参数传入同步
+    # 纯函数 `resolve_granted_permissions`）：已经在跑的流不回溯——流中途 grant 过期
+    # 不会把后半轮的高权限键剥掉，流中途才完成再认证也不会给本轮追加上高权限键。
+    # 这与下面权限集合同步快照是同一个语义，不存在两套判定时刻。
+    # Redis 读不到时 `has_step_up_grant` 本身已返回 False（失败关闭）；这里再兜一层
+    # 是防检查函数本身的意外异常——它只能落到「无 grant」，不能变成整轮报错或
+    # 「模型初始化失败」。`user_id=None`（非 HTTP 调用方）没有可归属的 grant，
+    # 同样按无 grant 处理。
+    try:
+        step_up_granted = await has_step_up_grant(user_id) if user_id is not None else False
+    except asyncio.CancelledError:
+        raise
+    except Exception:  # noqa: BLE001 - 入口级 fail-closed 兜底：检查异常只剥高权限，不中断本轮
+        logger.warning("step-up grant 检查异常，已按无 grant 剥掉高权限键（fail-closed）", exc_info=True)
+        step_up_granted = False
+
     try:
         agent = build_agent(model_name, reasoning_effort=reasoning_effort, target=target)
         # 权限集合在每轮开始时解析一次：同一条流里的工具调用共享同一个视图，中途改配置
         # 不会出现「前半轮按旧权限、后半轮按新权限」的漂移。
-        run_deps = AgentRunDeps(permissions=resolve_granted_permissions(permissions))
+        run_deps = AgentRunDeps(permissions=resolve_granted_permissions(permissions, has_step_up_grant=step_up_granted))
     except Exception:
         error_id = _new_error_id()
         logger.exception("模型初始化失败 (error_id=%s, model=%s)", error_id, model_name)

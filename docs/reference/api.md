@@ -52,7 +52,7 @@ SSE 对话是例外：HTTP 已经返回 200，失败在流里以 `{"type":"error
 | --- | --- | --- | --- |
 | 认证 | 来源 IP + 路径末段（login 与 register 各自分桶） | 10 / 分钟 | `POST /api/auth/login`、`POST /api/auth/register` |
 | 对话 | `user:<id>` | 30 / 分钟 | `POST /api/chat`、`POST /api/chat/title`、`POST /api/chat/suggestions` |
-| 改密 | `user:<id>` | 5 / 分钟 | `POST /api/auth/change-password` |
+| 改密 + step-up | `change-password:user:<id>`（两端共用同一桶） | 5 / 分钟 | `POST /api/auth/change-password`、`POST /api/auth/step-up` |
 | 同步 | `user:<id>` | 120 / 分钟 | `POST /api/sync/push`、`GET /api/sync/pull` |
 
 被限流时返回 429，带四个响应头：
@@ -81,6 +81,7 @@ X-RateLimit-Reset: 12
 | POST | `/api/auth/logout` | Cookie | 无 | — → 204 | 删掉 `access_token` 表里那一行，该会话立刻失效；不带 cookie 时 401 |
 | POST | `/api/auth/register` | 无 | IP 桶 | `UserCreate` → 202 空 body | 邮箱已存在也返回 202（不做邮箱枚举）；密码不达标 400；`REGISTRATION_ENABLED=false` 时 403 |
 | POST | `/api/auth/change-password` | Cookie | 账号桶 | `PasswordChangeRequest` → 204 | 必须验证当前密码；成功后该账号全部会话（含本次）立即失效 |
+| POST | `/api/auth/step-up` | Cookie | 账号桶（与改密共用） | `StepUpRequest` → 204 | 重新验证当前密码，成功后在 Redis 写短时 grant（TTL 默认 300 秒）；密码错 401 `LOGIN_BAD_CREDENTIALS`，Redis 不可用 503；不签发新 cookie、不刷新会话 |
 | GET | `/api/auth/me` | Cookie | 无 | — → `UserRead` | 前端启动时用它判断登录态；`role` 每次请求都从库里读 |
 
 登录与登出的成功状态码都是 204（cookie transport 的约定），响应里没有 body，会话在 `Set-Cookie` 里。
@@ -112,6 +113,12 @@ X-RateLimit-Reset: 12
 | --- | --- | --- | --- |
 | `current_password` | str（1..128） | 是 | 当前密码；错则 400 `CHANGE_PASSWORD_BAD_CREDENTIALS` |
 | `new_password` | str（1..128） | 是 | 与当前密码相同则 400 `CHANGE_PASSWORD_SAME`；长度与强度走与注册同一条校验 |
+
+### `StepUpRequest`
+
+| 字段 | 类型 | 必填 | 含义 |
+| --- | --- | --- | --- |
+| `password` | str（1..128） | 是 | 当前账号密码（会话 cookie 对应的账号）；错则 401 `LOGIN_BAD_CREDENTIALS`（与登录失败同口径）。成功 204、空响应体，并在 Redis 写 grant（`<redis_key_prefix>:stepup:<user_id>` = `1`，TTL 默认 300 秒）；Redis 写不进则 503「再认证暂不可用」。grant 只决定聊天求交时 `execute` / `manage` / `dangerous` 是否保留，仍受 `PERMISSION_CEILING` 约束 |
 
 ## chat（`app/api/chat.py`，prefix `/api`）
 

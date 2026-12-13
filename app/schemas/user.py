@@ -37,3 +37,14 @@ class PasswordChangeRequest(BaseModel):
 
     current_password: str = Field(min_length=1, max_length=128)
     new_password: str = Field(min_length=1, max_length=128)
+
+
+class StepUpRequest(BaseModel):
+    """step-up 再认证入参：只带当前密码，不带 user_id / 邮箱。
+
+    认证对象永远是会话 cookie 对应的账号（与改密同理：接受客户端指定身份等于
+    让端点变成「替任意账号试密码」）。长度上限与改密同为 128：同一口令要在两处
+    都能输入，且超长输入是对 Argon2 的免费放大量。
+    """
+
+    password: str = Field(min_length=1, max_length=128)

@@ -276,7 +276,9 @@ def test_explicit_full_list_is_the_only_way_to_open_everything(monkeypatch):
     monkeypatch.setattr(settings, "permission_ceiling", "read,write,execute,network,external,manage,dangerous")
 
     assert configured_ceiling() == frozenset(PERMISSION_BY_KEY)
-    assert resolve_granted_permissions(["execute", "manage", "dangerous"]) == {
+    # 全开还须 step-up grant：这一条验的是 ceiling 一侧，grant 显式给 True
+    # （无 grant 时三键被剥的语义见 tests/test_step_up.py）。
+    assert resolve_granted_permissions(["execute", "manage", "dangerous"], has_step_up_grant=True) == {
         "execute",
         "manage",
         "dangerous",
@@ -352,7 +354,11 @@ def test_ceiling_blocks_preauthorization_of_dangerous_operations(monkeypatch):
     from app.config import settings
 
     monkeypatch.setattr(settings, "permission_ceiling", "read,write,execute,network,external")
-    granted = resolve_granted_permissions(["read", "write", "execute", "network", "external", "manage"])
+    # grant 给 True 是刻意的：验的是「ceiling 没有 manage 时，即便有 grant 也被剥」，
+    # 不是 step-up 那一侧（那一侧见 tests/test_step_up.py）。
+    granted = resolve_granted_permissions(
+        ["read", "write", "execute", "network", "external", "manage"], has_step_up_grant=True
+    )
 
     assert requires_approval(
         RiskLevel.SAFE_WRITE,
@@ -366,7 +372,7 @@ def test_ceiling_includes_manage_when_it_is_granted(monkeypatch):
     from app.config import settings
 
     monkeypatch.setattr(settings, "permission_ceiling", "read,write,execute,network,external,manage")
-    granted = resolve_granted_permissions(["manage"])
+    granted = resolve_granted_permissions(["manage"], has_step_up_grant=True)
 
     assert not requires_approval(
         RiskLevel.SAFE_WRITE,
