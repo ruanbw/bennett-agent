@@ -25,9 +25,14 @@ import {
   artifactsExpired,
   describeArtifactCount,
   describeArtifactExpiry,
+  describeCommandCount,
+  describeCommandDuration,
+  describeCommandExitCode,
+  describeCommandTime,
   describeSandboxStatus,
+  truncateCommand,
 } from './view';
-import type { SandboxArtifact } from '../../lib/sandbox';
+import type { SandboxArtifact, SandboxCommand } from '../../lib/sandbox';
 
 const NOW = Date.parse('2026-10-28T10:00:00Z');
 
@@ -39,22 +44,47 @@ const artifact = (overrides: Partial<SandboxArtifact> = {}): SandboxArtifact => 
   ...overrides,
 });
 
+const command = (overrides: Partial<SandboxCommand> = {}): SandboxCommand => ({
+  seq: 1,
+  command: 'ls -la',
+  exit_code: 0,
+  duration_ms: 250,
+  output_bytes: 10,
+  output_head: 'total 0',
+  truncated: false,
+  // 无时区后缀按本地时刻解析：格式化断言不依赖测试机时区
+  created_at: '2026-10-28T10:05:00',
+  ...overrides,
+});
+
 const status = (state: string) => ({ state, expires_at: null, artifact_uri: null });
 
 /** 渲染面板内容（弹层里的那一块）。 */
 function renderPanel({
   view = describeSandboxStatus(status('ready')),
   artifacts = [] as SandboxArtifact[],
+  commands = [] as SandboxCommand[],
+  commandsTotal,
   loading = false,
   onRefresh,
 }: {
   view?: ReturnType<typeof describeSandboxStatus>;
   artifacts?: SandboxArtifact[];
+  commands?: SandboxCommand[];
+  commandsTotal?: number;
   loading?: boolean;
   onRefresh?: () => void;
 } = {}) {
   return renderToStaticMarkup(
-    createElement(SandboxPanelContent, { view, artifacts, now: NOW, loading, onRefresh })
+    createElement(SandboxPanelContent, {
+      view,
+      artifacts,
+      commands,
+      commandsTotal,
+      now: NOW,
+      loading,
+      onRefresh,
+    })
   );
 }
 
@@ -270,6 +300,92 @@ describe('SandboxPanelContent 面板结构', () => {
   });
 });
 
+describe('命令历史纯函数', () => {
+  it('退出码：null/undefined 说未知，0 说成功，非零原样带码', () => {
+    expect(describeCommandExitCode(null)).toBe('退出码未知');
+    expect(describeCommandExitCode(undefined)).toBe('退出码未知');
+    expect(describeCommandExitCode(Number.NaN)).toBe('退出码未知');
+    expect(describeCommandExitCode(0)).toBe('退出码 0（成功）');
+    expect(describeCommandExitCode(1)).toBe('退出码 1');
+    expect(describeCommandExitCode(-1)).toBe('退出码 -1');
+  });
+
+  it('耗时：毫秒原样、秒带必要小数、分钟以上拆分，null/负数说未知', () => {
+    expect(describeCommandDuration(null)).toBe('耗时未知');
+    expect(describeCommandDuration(undefined)).toBe('耗时未知');
+    expect(describeCommandDuration(-5)).toBe('耗时未知');
+    expect(describeCommandDuration(0)).toBe('0 毫秒');
+    expect(describeCommandDuration(999)).toBe('999 毫秒');
+    expect(describeCommandDuration(1000)).toBe('1 秒');
+    expect(describeCommandDuration(1500)).toBe('1.5 秒');
+    expect(describeCommandDuration(60_000)).toBe('1 分钟');
+    expect(describeCommandDuration(65_000)).toBe('1 分 5 秒');
+  });
+
+  it('时间：本地「月日 时:分」，解析不了返回空串而不是编时刻', () => {
+    expect(describeCommandTime('2026-10-28T10:05:00')).toBe('10月28日 10:05');
+    expect(describeCommandTime('')).toBe('');
+    expect(describeCommandTime('not-a-date')).toBe('');
+  });
+
+  it('长命令压成一行并截断，短命令原样', () => {
+    expect(truncateCommand('ls -la')).toBe('ls -la');
+    expect(truncateCommand('echo a\n  echo   b')).toBe('echo a echo b');
+
+    const long = `echo ${'x'.repeat(200)}`;
+    const truncated = truncateCommand(long, 20);
+
+    expect(truncated).toHaveLength(20);
+    expect(truncated.endsWith('…')).toBe(true);
+    expect(truncated).not.toContain('x'.repeat(30));
+  });
+
+  it('数量提示：优先服务端总数，没有总数时用已加载条数', () => {
+    expect(describeCommandCount([command(), command()])).toBe('2 条命令');
+    expect(describeCommandCount([command()], 42)).toBe('42 条命令');
+    expect(describeCommandCount([])).toBe('暂无命令');
+    expect(describeCommandCount([], 0)).toBe('暂无命令');
+  });
+});
+
+describe('SandboxPanelContent 命令区块', () => {
+  it('列出命令、退出码、耗时与时间，并用总数提示（本页只是其中一页）', () => {
+    const html = renderPanel({ commands: [command()], commandsTotal: 42 });
+
+    expect(html).toContain('最近命令');
+    expect(html).toContain('42 条命令');
+    expect(html).toContain('ls -la');
+    expect(html).toContain('退出码 0（成功）');
+    expect(html).toContain('250 毫秒');
+    expect(html).toContain('10月28日 10:05');
+  });
+
+  it('长命令在区块里截断展示，全文留在 title 上供悬浮查看', () => {
+    const longCommand = `echo ${'x'.repeat(200)}`;
+    const html = renderPanel({ commands: [command({ command: longCommand })] });
+
+    expect(html).toContain(`title="${longCommand}"`);
+    expect(html).toContain('…');
+  });
+
+  it('没有命令时是命令自己的空态，不冒充产物空态（两者并列）', () => {
+    const html = renderPanel({ commands: [], artifacts: [] });
+
+    expect(html).toContain('最近命令');
+    expect(html).toContain('还没有执行过命令');
+    expect(html).toContain('还没有产出文件');
+    expect(html).toContain('暂无命令');
+  });
+
+  it('有命令没产物时两块各说各的：命令区块不被产物空态顶替', () => {
+    const html = renderPanel({ commands: [command()], artifacts: [] });
+
+    expect(html).toContain('还没有产出文件');
+    expect(html).toContain('ls -la');
+    expect(html).not.toContain('还没有执行过命令');
+  });
+});
+
 describe('mergeSandboxProbe：两条请求互相降级', () => {
   const ready = { state: 'ready', expires_at: null, artifact_uri: null };
   const artifactList = [artifact()];
@@ -329,5 +445,41 @@ describe('mergeSandboxProbe：两条请求互相降级', () => {
 
     // 不能拿 artifact_uri 拼下载地址：预签名必须由服务端签
     expect(merged.artifacts?.artifacts).toEqual([]);
+  });
+
+  it('命令成功时原样带上列表与总数', () => {
+    const merged = mergeSandboxProbe(
+      { ok: true, value: ready },
+      { ok: true, value: { state: 'ready', artifacts: [] } },
+      { ok: true, value: { commands: [command()], total: 9 } },
+    );
+
+    expect(merged.commands).toHaveLength(1);
+    expect(merged.commandsTotal).toBe(9);
+    expect(merged.failed).toBe(false);
+  });
+
+  it('命令失败只降级成空列表：不挡状态与产物，也不把整体算成探测失败', () => {
+    const merged = mergeSandboxProbe(
+      { ok: true, value: ready },
+      { ok: true, value: { state: 'ready', artifacts: artifactList } },
+      { ok: false },
+    );
+
+    expect(merged.commands).toEqual([]);
+    expect(merged.commandsTotal).toBe(0);
+    expect(merged.status).toEqual(ready);
+    expect(merged.artifacts?.artifacts).toHaveLength(1);
+    expect(merged.failed).toBe(false);
+  });
+
+  it('不传命令结果时等同降级为空列表（旧两参调用不变）', () => {
+    const merged = mergeSandboxProbe(
+      { ok: true, value: ready },
+      { ok: true, value: { state: 'ready', artifacts: [] } },
+    );
+
+    expect(merged.commands).toEqual([]);
+    expect(merged.commandsTotal).toBe(0);
   });
 });

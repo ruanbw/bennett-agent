@@ -27,14 +27,19 @@ import { ChevronDown, Download, HardDrive, Loader2, RefreshCw } from 'lucide-rea
 import { Button } from '@/components/ui/button';
 import { Popover, PopoverContent, PopoverDescription, PopoverTitle, PopoverTrigger } from '@/components/ui/popover';
 import { cn } from '@/lib/utils';
-import { formatSandboxArtifactSize, type SandboxArtifact } from '../../lib/sandbox';
+import { formatSandboxArtifactSize, type SandboxArtifact, type SandboxCommand } from '../../lib/sandbox';
 import {
   SANDBOX_LABEL,
   artifactExpired,
   artifactsExpired,
   describeArtifactCount,
   describeArtifactExpiry,
+  describeCommandCount,
+  describeCommandDuration,
+  describeCommandExitCode,
+  describeCommandTime,
   describeSandboxStatus,
+  truncateCommand,
   type SandboxStatusView,
   type SandboxTone,
 } from './view';
@@ -65,6 +70,10 @@ export interface SandboxStatusProps {
     artifact_uri: string | null;
   } | null;
   artifacts: readonly SandboxArtifact[];
+  /** 最近命令（只读展示）；不传时面板按空列表渲染，不影响其他区块。 */
+  commands?: readonly SandboxCommand[];
+  /** 命令总数（分页提示）；不传时用已加载条数。 */
+  commandsTotal?: number;
   failed: boolean;
   loading?: boolean;
   /** 手动刷新（产物链接会过期，刷新是唯一的恢复办法）。 */
@@ -129,6 +138,36 @@ function ArtifactRow({
 }
 
 /**
+ * 单条命令行：命令文本等宽截断（全量在 `title` 上），退出码非零时染红，
+ * 耗时与时间走 `view.ts` 的纯函数——格式化规则只在那里写一次。
+ */
+function CommandRow({ command }: { command: SandboxCommand }) {
+  const time = describeCommandTime(command.created_at);
+  const failedExit = command.exit_code !== null && command.exit_code !== 0;
+
+  return (
+    <li className="rounded-md border border-border/60 bg-muted/20 px-2 py-1.5">
+      <div className="truncate font-mono text-[11px] text-foreground" title={command.command}>
+        {truncateCommand(command.command)}
+      </div>
+      <div className="mt-0.5 text-[10px] text-muted-foreground">
+        <span className={failedExit ? 'text-destructive' : undefined}>
+          {describeCommandExitCode(command.exit_code)}
+        </span>
+        {' · '}
+        {describeCommandDuration(command.duration_ms)}
+        {time ? (
+          <>
+            {' · '}
+            {time}
+          </>
+        ) : null}
+      </div>
+    </li>
+  );
+}
+
+/**
  * 面板内容。
  *
  * **单独导出**而不是内联在 `SandboxStatus` 里：它挂在 Base UI 的 Portal 上，而
@@ -143,6 +182,8 @@ function ArtifactRow({
 export function SandboxPanelContent({
   view,
   artifacts,
+  commands = [],
+  commandsTotal,
   now,
   loading = false,
   onRefresh,
@@ -151,6 +192,8 @@ export function SandboxPanelContent({
 }: {
   view: SandboxStatusView;
   artifacts: readonly SandboxArtifact[];
+  commands?: readonly SandboxCommand[];
+  commandsTotal?: number;
   now: number;
   loading?: boolean;
   onRefresh?: () => void;
@@ -158,6 +201,7 @@ export function SandboxPanelContent({
   description?: ReactNode;
 }) {
   const artifactCount = describeArtifactCount(artifacts);
+  const commandCount = describeCommandCount(commands, commandsTotal);
   const allExpired = artifactsExpired(artifacts, now);
 
   return (
@@ -210,6 +254,26 @@ export function SandboxPanelContent({
         </p>
       )}
 
+      <div className="mt-3 flex items-center justify-between border-t border-border/60 pt-2.5">
+        <span className="text-[11px] text-muted-foreground">最近命令</span>
+        <span className="text-[11px] tabular-nums text-foreground/90">{commandCount}</span>
+      </div>
+
+      {commands.length > 0 ? (
+        <ul className="mt-1.5 max-h-52 space-y-1.5 overflow-y-auto pr-0.5">
+          {commands.map((command) => (
+            <CommandRow
+              key={`${command.created_at}-${command.seq}-${command.command}`}
+              command={command}
+            />
+          ))}
+        </ul>
+      ) : (
+        <p className="mt-1.5 text-[10.5px] leading-relaxed text-muted-foreground/80">
+          还没有执行过命令。交给执行环境跑的命令会出现在这里。
+        </p>
+      )}
+
       <div className="mt-3 flex items-center gap-2">
         <Button
           type="button"
@@ -244,6 +308,8 @@ export function SandboxPanelContent({
 export function SandboxStatus({
   status,
   artifacts,
+  commands = [],
+  commandsTotal,
   failed,
   loading = false,
   onRefresh,
@@ -319,6 +385,8 @@ export function SandboxStatus({
         <SandboxPanelContent
           view={view}
           artifacts={artifacts}
+          commands={commands}
+          commandsTotal={commandsTotal}
           now={now}
           loading={loading}
           onRefresh={onRefresh}

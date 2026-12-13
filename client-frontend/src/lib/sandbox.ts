@@ -75,6 +75,24 @@ export interface SandboxArtifactsResult {
   artifacts: SandboxArtifact[];
 }
 
+/** 一条沙箱命令审计。字段名是线上契约（snake_case），与 `/api/sandbox/commands` 对齐。 */
+export interface SandboxCommand {
+  seq: number;
+  command: string;
+  exit_code: number | null;
+  duration_ms: number | null;
+  output_bytes: number | null;
+  output_head: string | null;
+  truncated: boolean;
+  created_at: string;
+}
+
+/** `/api/sandbox/commands` 的完整响应。 */
+export interface SandboxCommandsResult {
+  commands: SandboxCommand[];
+  total: number;
+}
+
 /**
  * 发一次心跳。
  *
@@ -199,6 +217,76 @@ function parseSandboxArtifacts(data: unknown): SandboxArtifactsResult {
     state: typeof record.state === 'string' && record.state ? record.state : null,
     artifacts,
   };
+}
+
+/**
+ * 查询当前用户在执行环境里跑过的命令（只读）。
+ *
+ * 与产物一样：404（没开沙箱或还没用过）退化成空列表；其他失败照旧上抛，由面板的
+ * 轮询合并层降级成「这一块没数据」，不挡状态与产物。`session_id` 只验形状、不参与
+ * 查询——归属在服务端按登录用户联表租约过滤。
+ */
+export async function fetchSandboxCommands(
+  sessionId: string,
+  options: { limit?: number; offset?: number } = {},
+): Promise<SandboxCommandsResult> {
+  if (!isSessionIdSendable(sessionId)) return { commands: [], total: 0 };
+
+  const limit = options.limit ?? 20;
+  const offset = options.offset ?? 0;
+  const query = new URLSearchParams({
+    session_id: sessionId,
+    limit: String(limit),
+    offset: String(offset),
+  });
+
+  const res = await apiFetch(`/api/sandbox/commands?${query.toString()}`, {
+    timeoutMs: SANDBOX_REQUEST_TIMEOUT_MS,
+  });
+  if (res.status === 404) return { commands: [], total: 0 };
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+
+  return parseSandboxCommands(await res.json());
+}
+
+function parseSandboxCommands(data: unknown): SandboxCommandsResult {
+  if (!data || typeof data !== 'object') return { commands: [], total: 0 };
+  const record = data as { commands?: unknown; total?: unknown };
+
+  const commands: SandboxCommand[] = [];
+  if (Array.isArray(record.commands)) {
+    for (const entry of record.commands) {
+      if (!entry || typeof entry !== 'object') continue;
+      const raw = entry as Partial<SandboxCommand>;
+      // 命令文本是这一行存在的理由：缺了就丢这一条，不编一个空命令出来冒充一次执行。
+      if (typeof raw.command !== 'string') continue;
+      commands.push({
+        seq:
+          typeof raw.seq === 'number' && Number.isFinite(raw.seq) ? raw.seq : 0,
+        command: raw.command,
+        exit_code: numberOrNull(raw.exit_code),
+        duration_ms: numberOrNull(raw.duration_ms),
+        output_bytes: numberOrNull(raw.output_bytes),
+        output_head: typeof raw.output_head === 'string' ? raw.output_head : null,
+        truncated: raw.truncated === true,
+        created_at: typeof raw.created_at === 'string' ? raw.created_at : '',
+      });
+    }
+  }
+
+  return {
+    commands,
+    // 总数缺失时用本页条数兜底：界面至少能提示已加载条数，不会拿 undefined 去算
+    total:
+      typeof record.total === 'number' && Number.isFinite(record.total) && record.total >= 0
+        ? record.total
+        : commands.length,
+  };
+}
+
+/** 数值字段缺失/类型不对时退化成 null（界面显示「未知」），不把 NaN 透传给渲染层。 */
+function numberOrNull(value: unknown): number | null {
+  return typeof value === 'number' && Number.isFinite(value) ? value : null;
 }
 
 /**

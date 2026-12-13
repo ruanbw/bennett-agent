@@ -248,9 +248,10 @@ X-RateLimit-Reset: 12
 | POST | `/api/sandbox/heartbeat` | Cookie | 无 | `SandboxHeartbeatRequest` → 204 | 会话页面可见时每 30 秒一次；恒 204，机器存在性无法探测 |
 | GET | `/api/sandbox/status` | Cookie | 无 | query → `SandboxStatusResponse` | 该用户最近一条租约（含已销毁的）；从来没有过环境 404 |
 | GET | `/api/sandbox/artifacts` | Cookie | 无 | query → `SandboxArtifactsResponse` | 把 `artifact_uri` 翻成预签名直链；恒 200（沙箱关闭时 404） |
+| GET | `/api/sandbox/commands` | Cookie | 无 | query（含 `limit`/`offset`）→ `SandboxCommandsResponse` | 只读：当前用户全部租约的命令历史（联表租约按用户过滤），`created_at DESC, id DESC` 分页，默认 `limit=50`、上限 200；沙箱关闭时 404 |
 
-没有直接 exec 的端点：执行只经由 Agent 的工具调用。两个 GET 都要求 `?session_id=sess_...`（≤64 字符，模式与心跳一致），但它只校验形状、不参与查询：机器按用户分，谎报别人的 id 也只能查到自己的租约。
-`SANDBOX_ENABLED=false` 时状态与产物端点返回 404 `未启用执行环境`。
+没有直接 exec 的端点：执行只经由 Agent 的工具调用。三个 GET 都要求 `?session_id=sess_...`（≤64 字符，模式与心跳一致），但它只校验形状、不参与查询：机器按用户分，谎报别人的 id 也只能查到自己的租约。
+`SANDBOX_ENABLED=false` 时状态、产物与命令端点返回 404 `未启用执行环境`。
 
 ### `SandboxHeartbeatRequest`
 
@@ -277,6 +278,16 @@ X-RateLimit-Reset: 12
 
 `SandboxArtifact` 四个字段：`name`（文件名，目前是 `workspace.tar.gz` 与 `manifest.txt`）、`size_bytes`（对象大小）、`download_url`（预签名直链，有时效，别缓存别转发）、`expires_at`（链接失效时间）。
 对象存储未配置时降级成空数组，而不是 503。
+
+### `SandboxCommandsResponse`
+
+| 字段 | 类型 | 含义 |
+| --- | --- | --- |
+| `session_id` | str | 请求里带的会话标识，仅回显 |
+| `commands` | `SandboxCommandEntry[]` | 时间倒序的一页命令；从未执行过时为空数组 |
+| `total` | int | 该用户命令总数（分页提示） |
+
+`SandboxCommandEntry` 字段：`seq`（租约内序号）、`command`（命令原文）、`exit_code` / `duration_ms` / `output_bytes`（可空，拿不到时为 `null`）、`output_head`（截断后的输出头，可空）、`truncated`（是否截断）、`created_at`。查询参数 `limit` 默认 50、上限 200，`offset` 默认 0。
 
 ## sync（`app/api/sync.py`，prefix `/api/sync`）
 
@@ -610,7 +621,7 @@ curl -s -b cookie.txt 'http://127.0.0.1:8000/api/sync/pull?cursor=v1:0'
 - `app/api/chat.py` — 模型列表、SSE 对话、模型与思考等级校验
 - `app/api/capabilities.py` — 能力探针
 - `app/api/usage.py` — 本人用量（`/api/usage/me`）；全站汇总在 `app/api/admin.py`
-- `app/api/sandbox.py` — 心跳、状态、产物
+- `app/api/sandbox.py` — 心跳、状态、产物、命令历史
 - `app/api/sync.py` — push / pull 与游标错误映射
 - `app/api/admin.py` — 提供商、模型、用户、角色
 - `app/api/ops.py` — 健康检查与指标

@@ -146,15 +146,16 @@ Redis 故障时回收会保守跳过这一轮：返回 `False` 会让回收循�
 
 ## 客户端端点
 
-三个端点都在 `app/api/sandbox.py`，都要求登录；**没有直接 exec 的接口**——那会多一个必须与工具层同等严格、却只服务「自己敲命令」的授权面。
+四个端点都在 `app/api/sandbox.py`，都要求登录；**没有直接 exec 的接口**——那会多一个必须与工具层同等严格、却只服务「自己敲命令」的授权面。
 
 | 端点 | 行为 |
 | --- | --- |
 | `POST /api/sandbox/heartbeat` | 永远 204。没有活动租约、Redis 写失败（只告警）、`SANDBOX_ENABLED=false` 也都是 204：有没有机器必须无法区分，心跳失败也不该在界面上冒错误 |
 | `GET /api/sandbox/status` | 返回该用户最近一条租约（含已销毁的），界面据此说「已回收，产物在这里」；404 只有两种意思：「从来没有过环境」与「未启用执行环境」 |
 | `GET /api/sandbox/artifacts` | 把 `artifact_uri` 同目录下的 `workspace.tar.gz` / `manifest.txt` 探测成预签名直链，白名单写死是为了不要 `s3:ListBucket`。启用时永远 200：没产物与对象存储未配置都返回空列表 |
+| `GET /api/sandbox/commands` | 只读：返回当前用户全部租约的命令历史（联表 `sandbox_lease.user_id` 过滤；命令表没有用户列），按 `created_at DESC, id DESC` 分页（`limit` 默认 50、上限 200，`offset` 默认 0），响应带总数 `total`。沙箱未启用时 404；供「我的电脑」面板展示，不加限流 |
 
-两个读端点都接收 `session_id`，但都不参与查询：`/status` 只按 `Query(pattern=...)` 校验形状、不回显；`/artifacts` 原样回显。机器按用户分。
+读端点都接收 `session_id`，但都不参与查询：`/status` 只按 `Query(pattern=...)` 校验形状、不回显；`/artifacts` 与 `/commands` 原样回显。机器按用户分。
 
 ## 容量
 
@@ -306,7 +307,7 @@ OpenSandbox 实现里有两个实测坑：
 - `app/services/sandbox/reaper.py` — 回收循环与强制销毁入口
 - `app/services/sandbox/opensandbox.py` — OpenSandbox 后端实现
 - `app/services/sandbox/artifacts.py` — 销毁前的产物导出
-- `app/api/sandbox.py` — 心跳 / 状态 / 产物三个客户端端点
+- `app/api/sandbox.py` — 心跳 / 状态 / 产物 / 命令历史四个客户端端点
 - `app/tools/sandbox.py` — 四个工具的契约与渲染
 - `app/runtime/scopes.py` — 沙箱作用域的注入与读取
 - `sql/init.sql` — `sandbox_lease` / `sandbox_command` 表与唯一索引

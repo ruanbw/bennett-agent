@@ -1,4 +1,4 @@
-"""沙箱的客户端端点：心跳与状态；租约一律由服务端按 `(user_id, session_id)` 解析。
+"""沙箱的客户端端点：心跳、状态、产物与命令历史；租约一律由服务端按当前用户解析。
 
 不给用户直接 exec 的接口：那会多一个必须与工具层同等严格、却只服务「自己敲命令」的授权面。
 心跳写 Redis 而非数据库：每 30 秒刷一次时间戳的 UPDATE 是纯写放大，而键没了就等于心跳断了。
@@ -19,6 +19,8 @@ from app.schemas.sandbox import (
     SESSION_ID_PATTERN,
     SandboxArtifact,
     SandboxArtifactsResponse,
+    SandboxCommandEntry,
+    SandboxCommandsResponse,
     SandboxHeartbeatRequest,
     SandboxStatusResponse,
 )
@@ -28,6 +30,7 @@ from app.services.sandbox.lease import (
     get_active_lease,
     get_latest_artifact_lease,
     get_latest_lease,
+    list_commands_for_user,
     touch_heartbeat,
 )
 
@@ -139,6 +142,48 @@ async def sandbox_artifacts(
         lease_id=lease.id,
         state=lease.state,
         artifacts=artifacts,
+    )
+
+
+@router.get(
+    "/commands",
+    response_model=SandboxCommandsResponse,
+    summary="当前用户的沙箱命令历史（只读、分页）",
+    responses={404: {"description": "未启用执行环境"}},
+)
+async def sandbox_commands(
+    session_id: str = SESSION_ID_QUERY,
+    limit: int = Query(50, ge=1, le=200, description="每页条数"),
+    offset: int = Query(0, ge=0, description="跳过的条数"),
+    user: User = Depends(current_active_user),  # noqa: B008
+    session: AsyncSession = Depends(get_async_session),  # noqa: B008
+) -> SandboxCommandsResponse:
+    """返回当前用户全部租约的命令历史（时间倒序），仅供「我的电脑」面板展示。
+
+    `session_id` 只校验形状、不参与查询：机器按用户分，归属靠联表
+    `sandbox_lease.user_id == 当前用户`（命令表没有用户列）。这里是面板打开/刷新时调的
+    只读查询，不加限流器；沙箱未启用时与其他端点一致返回 404。
+    """
+    if not settings.sandbox_enabled:
+        raise HTTPException(status_code=404, detail="未启用执行环境")
+
+    commands, total = await list_commands_for_user(session, user_id=user.id, limit=limit, offset=offset)
+    return SandboxCommandsResponse(
+        session_id=session_id,
+        commands=[
+            SandboxCommandEntry(
+                seq=command.seq,
+                command=command.command,
+                exit_code=command.exit_code,
+                duration_ms=command.duration_ms,
+                output_bytes=command.output_bytes,
+                output_head=command.output_head,
+                truncated=command.truncated,
+                created_at=command.created_at,
+            )
+            for command in commands
+        ],
+        total=total,
     )
 
 

@@ -16,7 +16,7 @@
  * 不想看这块东西」。
  */
 
-import type { SandboxArtifact, SandboxStatus } from '../../lib/sandbox';
+import type { SandboxArtifact, SandboxCommand, SandboxStatus } from '../../lib/sandbox';
 import { describeSandboxState } from '../../lib/sandbox';
 
 export type SandboxTone = 'muted' | 'ok' | 'busy' | 'warning' | 'error';
@@ -142,6 +142,77 @@ export function artifactsExpired(artifacts: readonly SandboxArtifact[], now: num
   if (artifacts.length === 0) return false;
   // 只要还有一个链接可用，就还能下载东西，不该把整块说成失效
   return artifacts.every((artifact) => artifactExpired(artifact.expires_at, now));
+}
+
+/** 命令列表数量提示：有总数时优先用总数（本页只是其中一页），否则用已加载条数。 */
+export function describeCommandCount(
+  commands: readonly SandboxCommand[],
+  total?: number,
+): string {
+  const count = total !== undefined && Number.isFinite(total) && total >= 0 ? total : commands.length;
+  return count > 0 ? `${count} 条命令` : '暂无命令';
+}
+
+/**
+ * 退出码文案。`null` 是「服务端没拿到退出码」，必须如实说未知——把它说成 0 会让
+ * 一次失败看起来像成功；非零不加褒贬，只说码本身，颜色由组件决定。
+ */
+export function describeCommandExitCode(exitCode: number | null | undefined): string {
+  if (exitCode === null || exitCode === undefined || !Number.isFinite(exitCode)) {
+    return '退出码未知';
+  }
+  return exitCode === 0 ? '退出码 0（成功）' : `退出码 ${exitCode}`;
+}
+
+/**
+ * 耗时文案：毫秒原样、秒保留必要的小数、分钟以上拆成「分+秒」。
+ * `null`/非法值说「耗时未知」，不显示 NaN 或负数。
+ */
+export function describeCommandDuration(durationMs: number | null | undefined): string {
+  if (
+    durationMs === null ||
+    durationMs === undefined ||
+    !Number.isFinite(durationMs) ||
+    durationMs < 0
+  ) {
+    return '耗时未知';
+  }
+  if (durationMs < 1000) return `${Math.round(durationMs)} 毫秒`;
+  if (durationMs < 60_000) {
+    const seconds = Math.round((durationMs / 1000) * 10) / 10;
+    return `${Number.isInteger(seconds) ? String(seconds) : seconds.toFixed(1)} 秒`;
+  }
+  const totalSeconds = Math.round(durationMs / 1000);
+  const minutes = Math.floor(totalSeconds / 60);
+  const seconds = totalSeconds % 60;
+  return seconds > 0 ? `${minutes} 分 ${seconds} 秒` : `${minutes} 分钟`;
+}
+
+/**
+ * 命令截断展示：先把换行/多余空白压成一行（面板一行放不下多行命令），
+ * 再按字符上限截断并以 `…` 收尾。原文仍在 `title` 上，截断只是版面需要。
+ */
+export function truncateCommand(command: string, maxLength = 72): string {
+  const oneLine = command.replace(/\s+/g, ' ').trim();
+  if (oneLine.length <= maxLength) return oneLine;
+  if (maxLength <= 1) return '…';
+  return `${oneLine.slice(0, maxLength - 1)}…`;
+}
+
+/**
+ * 命令时间文案（本地时区「10月28日 10:00」）。时刻解析不了返回空串：
+ * 不编一个时间出来冒充执行时刻，组件因此只在有值时拼接这一段。
+ */
+export function describeCommandTime(createdAt: string): string {
+  if (!createdAt) return '';
+  const at = Date.parse(createdAt);
+  if (!Number.isFinite(at)) return '';
+  const date = new Date(at);
+  const month = date.getMonth() + 1;
+  const day = date.getDate();
+  const hours = String(date.getHours()).padStart(2, '0');
+  const minutes = String(date.getMinutes()).padStart(2, '0');
+  return `${month}月${day}日 ${hours}:${minutes}`;
 }
 
 /** 单个产物是否已过期（行内要把「下载」灰掉）。 */

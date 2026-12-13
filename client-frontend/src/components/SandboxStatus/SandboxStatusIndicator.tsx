@@ -26,7 +26,7 @@ export function SandboxStatusIndicator({ sandboxAvailable = false }: SandboxStat
   // （展开时 20s、收起时 120s）。若让它留在组件里，就得再想办法把变化传出来。
   const [expanded, setExpanded] = useState(false);
 
-  const { status, artifacts, failed, loading, refresh } = useSandboxStatus(
+  const { status, artifacts, commands, commandsTotal, failed, loading, refresh } = useSandboxStatus(
     sessionId,
     sandboxAvailable,
     expanded,
@@ -40,6 +40,8 @@ export function SandboxStatusIndicator({ sandboxAvailable = false }: SandboxStat
     <SandboxStatus
       status={status}
       artifacts={artifacts}
+      commands={commands}
+      commandsTotal={commandsTotal}
       failed={failed}
       loading={loading}
       onRefresh={refresh}

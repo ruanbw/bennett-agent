@@ -4,6 +4,7 @@ import {
   SANDBOX_REQUEST_TIMEOUT_MS,
   describeSandboxState,
   fetchSandboxArtifacts,
+  fetchSandboxCommands,
   fetchSandboxStatus,
   formatSandboxArtifactSize,
   sendSandboxHeartbeat,
@@ -338,6 +339,117 @@ describe('fetchSandboxArtifacts', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+});
+
+describe('fetchSandboxCommands', () => {
+  it('按 session_id 查询并解析命令列表与总数，默认请求面板用的一页', async () => {
+    const calls = stubFetch({
+      status: 200,
+      json: async () => ({
+        session_id: SESSION_ID,
+        total: 42,
+        commands: [
+          {
+            seq: 3,
+            command: 'ls -la',
+            exit_code: 0,
+            duration_ms: 123,
+            output_bytes: 10,
+            output_head: 'total 0',
+            truncated: false,
+            created_at: '2026-10-28T10:00:00Z',
+          },
+        ],
+      }),
+    });
+
+    await expect(fetchSandboxCommands(SESSION_ID)).resolves.toEqual({
+      total: 42,
+      commands: [
+        {
+          seq: 3,
+          command: 'ls -la',
+          exit_code: 0,
+          duration_ms: 123,
+          output_bytes: 10,
+          output_head: 'total 0',
+          truncated: false,
+          created_at: '2026-10-28T10:00:00Z',
+        },
+      ],
+    });
+    expect(calls[0].url).toBe(
+      `/api/sandbox/commands?session_id=${SESSION_ID}&limit=20&offset=0`,
+    );
+  });
+
+  it('分页参数透传到 query', async () => {
+    const calls = stubFetch({ status: 200, json: async () => ({ commands: [], total: 0 }) });
+
+    await fetchSandboxCommands(SESSION_ID, { limit: 50, offset: 100 });
+
+    expect(calls[0].url).toContain('limit=50');
+    expect(calls[0].url).toContain('offset=100');
+  });
+
+  it('404 = 没有机器/没开沙箱，返回空列表而不是抛错', async () => {
+    stubFetch({ ok: false, status: 404 });
+
+    await expect(fetchSandboxCommands(SESSION_ID)).resolves.toEqual({ commands: [], total: 0 });
+  });
+
+  it('其余非 2xx 照旧上抛，由轮询合并层降级', async () => {
+    stubFetch({ ok: false, status: 502 });
+
+    await expect(fetchSandboxCommands(SESSION_ID)).rejects.toThrow('HTTP 502');
+  });
+
+  it('坏条目只丢自己；数值字段类型不对退化成 null，total 缺失退化成本页条数', async () => {
+    stubFetch({
+      status: 200,
+      json: async () => ({
+        commands: [
+          { command: 'pwd', exit_code: '0', duration_ms: 'x', output_bytes: null, truncated: 'yes' },
+          { exit_code: 0 },
+          'nope',
+          null,
+        ],
+      }),
+    });
+
+    const result = await fetchSandboxCommands(SESSION_ID);
+
+    expect(result.commands).toEqual([
+      {
+        seq: 0,
+        command: 'pwd',
+        exit_code: null,
+        duration_ms: null,
+        output_bytes: null,
+        output_head: null,
+        truncated: false,
+        created_at: '',
+      },
+    ]);
+    expect(result.total).toBe(1);
+  });
+
+  it('响应不是对象时不抛，返回空列表', async () => {
+    stubFetch({ status: 200, json: async () => null });
+
+    await expect(fetchSandboxCommands(SESSION_ID)).resolves.toEqual({ commands: [], total: 0 });
+  });
+
+  it('空值或形状不合法的 sessionId 不发请求', async () => {
+    const calls = stubFetch();
+
+    await expect(fetchSandboxCommands('')).resolves.toEqual({ commands: [], total: 0 });
+    await expect(fetchSandboxCommands('not-a-session')).resolves.toEqual({
+      commands: [],
+      total: 0,
+    });
+    expect(calls).toHaveLength(0);
   });
 });
 

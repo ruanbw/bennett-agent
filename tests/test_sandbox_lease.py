@@ -31,7 +31,7 @@ from app.config.settings import (
     SANDBOX_IDLE_OVER_EXEC_TIMEOUT_SECONDS,
     Settings,
 )
-from app.db import SandboxLease
+from app.db import SandboxCommand, SandboxLease
 from app.services.sandbox import artifacts, lease_service, reaper
 from app.services.sandbox import lease as lease_repo
 from app.services.sandbox.base import (
@@ -567,6 +567,53 @@ def test_vanished_lease_frees_both_the_unique_slot_and_the_capacity_slot():
     assert STATE_DESTROYED not in LIVE_STATES
     assert STATE_DESTROYED not in OPEN_STATES
     assert STATE_DESTROY_FAILED in OPEN_STATES
+
+
+# ---------------------------------------------------------------------
+# 3c. 命令历史只读查询：归属只能靠联表，分页与总数共用同一用户条件
+# ---------------------------------------------------------------------
+async def test_list_commands_for_user_joins_on_lease_owner_and_paginates():
+    """`sandbox_command` 没有 `user_id` 列：只过滤命令表会把别人的审计行一起返回。
+
+    因此列表页与总数都必须联表 `sandbox_lease.user_id == 当前用户`，按
+    `created_at DESC, id DESC` 倒序，并把 limit/offset 真正写进 SQL。
+    """
+    user_id = uuid.uuid4()
+    created = datetime(2026, 10, 28, 10, 0, tzinfo=timezone.utc)
+    row = SandboxCommand(
+        id=42,
+        lease_id="sbx_mine",
+        seq=3,
+        command="ls -la",
+        exit_code=1,
+        duration_ms=1234,
+        output_bytes=99,
+        output_head="total 0",
+        truncated=True,
+        created_at=created,
+    )
+    session = _RecordingSession(counts=[7], rows=[row])  # type: ignore[arg-type]
+
+    commands, total = await lease_repo.list_commands_for_user(cast(Any, session), user_id=user_id, limit=2, offset=5)
+
+    assert total == 7
+    assert len(commands) == 1
+    entry = commands[0]
+    assert (entry.seq, entry.command, entry.exit_code) == (3, "ls -la", 1)
+    assert (entry.duration_ms, entry.output_bytes, entry.output_head) == (1234, 99, "total 0")
+    assert entry.truncated is True
+    assert entry.created_at == created
+
+    count_sql, page_sql = (_sql(statement) for statement in session.statements[:2])
+    for sql in (count_sql, page_sql):
+        assert "sandbox_lease" in sql, "归属条件必须联表到租约，不能假设命令表带 user_id"
+        assert "user_id" in sql
+        assert str(user_id) in sql
+    assert "sandbox_command.lease_id = sandbox_lease.id" in page_sql
+    assert "created_at DESC" in page_sql
+    assert "sandbox_command.id DESC" in page_sql
+    assert "LIMIT 2" in page_sql
+    assert "OFFSET 5" in page_sql
 
 
 # ---------------------------------------------------------------------

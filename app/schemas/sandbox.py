@@ -1,4 +1,4 @@
-"""沙箱的两个客户端契约：心跳与状态。
+"""沙箱的客户端契约：心跳、状态、产物与命令历史。
 
 请求里只有 session_id 没有 lease_id：租约由服务端按登录态 user_id 解析，客户端拿不到可伪造的句柄。
 同一用户的会话共用一台机器，`session_id` 只校验形状并在响应里回显，不参与查询（见 `app/api/sandbox.py`）。
@@ -64,3 +64,31 @@ class SandboxArtifactsResponse(BaseModel):
         default_factory=list,
         description="已导出的产物；没有产物（还没销毁/导出失败/未配置对象存储）时为空数组",
     )
+
+
+class SandboxCommandEntry(BaseModel):
+    """一条沙箱命令审计（只读）。`output_head` 是落库的截断文本，不是原始输出。"""
+
+    seq: int = Field(description="租约内的序号")
+    command: str = Field(description="命令原文")
+    exit_code: int | None = Field(default=None, description="退出码；没有拿到时为 null")
+    duration_ms: int | None = Field(default=None, description="耗时（毫秒）；没有拿到时为 null")
+    output_bytes: int | None = Field(default=None, description="输出字节数；没有拿到时为 null")
+    output_head: str | None = Field(default=None, description="截断后的输出头；没有时为 null")
+    truncated: bool = Field(default=False, description="本次输出是否发生截断")
+    created_at: datetime = Field(description="命令执行时间")
+
+
+class SandboxCommandsResponse(BaseModel):
+    """当前用户全部租约的命令历史（分页）。
+
+    `total` 是联表过滤后（`sandbox_lease.user_id == 当前用户`）的总数，`commands` 是
+    `created_at DESC, id DESC` 顺序下的一页；前端靠它提示「还有更多」而不必再猜。
+    """
+
+    session_id: str = Field(description="请求里带的会话标识（仅回显，不参与查询）")
+    commands: list[SandboxCommandEntry] = Field(
+        default_factory=list,
+        description="按时间倒序的一页命令；从未执行过时为空数组",
+    )
+    total: int = Field(description="该用户命令总数（分页提示用）")

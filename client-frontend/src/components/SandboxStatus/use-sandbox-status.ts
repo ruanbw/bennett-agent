@@ -28,9 +28,12 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 
 import {
   fetchSandboxArtifacts,
+  fetchSandboxCommands,
   fetchSandboxStatus,
   type SandboxArtifact,
   type SandboxArtifactsResult,
+  type SandboxCommand,
+  type SandboxCommandsResult,
   type SandboxStatus,
 } from '../../lib/sandbox';
 
@@ -42,6 +45,8 @@ export const SANDBOX_STATUS_IDLE_POLL_MS = 120_000;
 export interface SandboxStatusState {
   status: SandboxStatus | null;
   artifacts: SandboxArtifact[];
+  commands: SandboxCommand[];
+  commandsTotal: number;
   /** 最近一次探测是否失败（成功即清空）。 */
   failed: boolean;
   /** 首次加载中（此时不该把「还没有环境」当成结论显示）。 */
@@ -54,13 +59,17 @@ interface LoadedSnapshot {
   sessionKey: string;
   status: SandboxStatus | null;
   artifacts: SandboxArtifact[];
+  commands: SandboxCommand[];
+  commandsTotal: number;
   failed: boolean;
 }
 
-/** 一次探测的原始结果（两条请求各自的成败）。 */
+/** 一次探测的原始结果（各条请求各自的成败）。 */
 export interface SandboxProbe {
   status: SandboxStatus | null;
   artifacts: SandboxArtifactsResult | null;
+  commands: SandboxCommand[];
+  commandsTotal: number;
   failed: boolean;
 }
 
@@ -77,11 +86,18 @@ export interface SandboxProbe {
  *
  * 产物列表只有 `/artifacts` 一条来源：`/status` 的 `artifact_uri` 是对象键，
  * 拿它去猜下载地址是错的（预签名必须由服务端签）。
+ *
+ * 命令历史是第三条只读来源：它失败只降级成空列表，**不参与** `failed` 判定——
+ * 「状态查不到」与「命令查不到」是两件不同的事，后者不该让整个指示器变黄。
+ * 第三参可选是为了旧调用（测试）不用为没传命令结果而改签名；不传时等同失败降级。
  */
 export function mergeSandboxProbe(
   statusResult: { ok: true; value: SandboxStatus | null } | { ok: false },
   artifactsResult:
     | { ok: true; value: SandboxArtifactsResult }
+    | { ok: false },
+  commandsResult?:
+    | { ok: true; value: SandboxCommandsResult }
     | { ok: false },
 ): SandboxProbe {
   const artifacts = artifactsResult.ok ? artifactsResult.value : null;
@@ -91,22 +107,28 @@ export function mergeSandboxProbe(
     status = { state: artifacts.state, expires_at: null, artifact_uri: null };
   }
 
+  const commands = commandsResult?.ok ? commandsResult.value : null;
+
   return {
     status,
     artifacts,
+    commands: commands?.commands ?? [],
+    commandsTotal: commands?.total ?? 0,
     failed: !statusResult.ok && !artifactsResult.ok,
   };
 }
 
 /**
- * 拉一次状态与产物，并交给 `mergeSandboxProbe` 合成。
+ * 拉一次状态、产物与命令历史，并交给 `mergeSandboxProbe` 合成。
  *
- * 两条请求用 `allSettled`：一条失败不该让另一条的结果被丢掉。
+ * 三条请求共用同一次轮询节拍（`allSettled`）：一条失败不该让另一条的结果被丢掉，
+ * 命令那条失败更是只降级成本块的空列表。
  */
 async function loadSandbox(sessionId: string): Promise<Omit<LoadedSnapshot, 'sessionKey'>> {
-  const [statusResult, artifactsResult] = await Promise.allSettled([
+  const [statusResult, artifactsResult, commandsResult] = await Promise.allSettled([
     fetchSandboxStatus(sessionId),
     fetchSandboxArtifacts(sessionId),
+    fetchSandboxCommands(sessionId),
   ]);
 
   if (statusResult.status === 'rejected') {
@@ -114,6 +136,9 @@ async function loadSandbox(sessionId: string): Promise<Omit<LoadedSnapshot, 'ses
   }
   if (artifactsResult.status === 'rejected') {
     console.debug('查询我的电脑产物失败:', artifactsResult.reason);
+  }
+  if (commandsResult.status === 'rejected') {
+    console.debug('查询我的电脑命令历史失败:', commandsResult.reason);
   }
 
   const merged = mergeSandboxProbe(
@@ -123,11 +148,16 @@ async function loadSandbox(sessionId: string): Promise<Omit<LoadedSnapshot, 'ses
     artifactsResult.status === 'fulfilled'
       ? { ok: true, value: artifactsResult.value }
       : { ok: false },
+    commandsResult.status === 'fulfilled'
+      ? { ok: true, value: commandsResult.value }
+      : { ok: false },
   );
 
   return {
     status: merged.status,
     artifacts: merged.artifacts?.artifacts ?? [],
+    commands: merged.commands,
+    commandsTotal: merged.commandsTotal,
     failed: merged.failed,
   };
 }
@@ -194,6 +224,8 @@ export function useSandboxStatus(
   return {
     status: fresh ? loaded.status : null,
     artifacts: fresh ? loaded.artifacts : [],
+    commands: fresh ? loaded.commands : [],
+    commandsTotal: fresh ? loaded.commandsTotal : 0,
     failed: fresh ? loaded.failed : false,
     loading: probing && !fresh,
     refresh,

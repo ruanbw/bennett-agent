@@ -99,6 +99,20 @@ class LeaseView:
 
 
 @dataclass(frozen=True, slots=True)
+class CommandView:
+    """命令审计的只读快照：字段与用户端响应一一对应，不带 `lease_id` 等服务端句柄。"""
+
+    seq: int
+    command: str
+    exit_code: int | None
+    duration_ms: int | None
+    output_bytes: int | None
+    output_head: str | None
+    truncated: bool
+    created_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
 class DestroyCandidate:
     """一条回收候选：租约 + 判定时算出的销毁原因。
     原因必须随候选一起返回：`hard_expires_at` / `last_activity` 不在 `LeaseView` 里，重算会分裂 now。
@@ -113,6 +127,19 @@ def new_lease_id() -> str:
     不用自增：id 会进日志与告警，自增值会泄露「全站建过多少台」。
     """
     return f"sbx_{uuid.uuid4().hex}"
+
+
+def _command_view(row: SandboxCommand) -> CommandView:
+    return CommandView(
+        seq=row.seq,
+        command=row.command,
+        exit_code=row.exit_code,
+        duration_ms=row.duration_ms,
+        output_bytes=row.output_bytes,
+        output_head=row.output_head,
+        truncated=row.truncated,
+        created_at=row.created_at,
+    )
 
 
 def _view(row: SandboxLease) -> LeaseView:
@@ -226,6 +253,39 @@ async def list_active_for_user(session: AsyncSession, *, user_id: uuid.UUID) -> 
         .order_by(SandboxLease.created_at.desc())
     )
     return [_view(row) for row in rows]
+
+
+async def list_commands_for_user(
+    session: AsyncSession,
+    *,
+    user_id: uuid.UUID,
+    limit: int = 50,
+    offset: int = 0,
+) -> tuple[list[CommandView], int]:
+    """该用户全部租约的命令历史（时间倒序，同刻按 `id` 倒序），连同总数。
+
+    `sandbox_command` 没有 `user_id` 列：归属只能联表到 `sandbox_lease.user_id`。
+    只按命令表过滤会在这里悄悄看到别人的审计行，所以联表条件与分页、总数共用同一条
+    基础查询形状，避免总数与列表各算各的。
+    """
+    filtered = (
+        select(SandboxCommand)
+        .join(SandboxLease, SandboxCommand.lease_id == SandboxLease.id)
+        .where(SandboxLease.user_id == user_id)
+    )
+    total = (
+        await session.scalar(
+            select(func.count())
+            .select_from(SandboxCommand)
+            .join(SandboxLease, SandboxCommand.lease_id == SandboxLease.id)
+            .where(SandboxLease.user_id == user_id)
+        )
+        or 0
+    )
+    rows = await session.scalars(
+        filtered.order_by(SandboxCommand.created_at.desc(), SandboxCommand.id.desc()).limit(limit).offset(offset)
+    )
+    return [_command_view(row) for row in rows], int(total)
 
 
 async def find_destroyable(
@@ -701,6 +761,7 @@ __all__ = [
     "STATE_PAUSED",
     "STATE_PROVISIONING",
     "STATE_READY",
+    "CommandView",
     "DestroyCandidate",
     "LeaseView",
     "ensure_lease",
@@ -712,6 +773,7 @@ __all__ = [
     "heartbeat_alive",
     "heartbeat_key",
     "list_active_for_user",
+    "list_commands_for_user",
     "mark_destroy_failed",
     "mark_destroyed",
     "mark_destroying",
