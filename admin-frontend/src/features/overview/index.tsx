@@ -1,7 +1,7 @@
 import { useMemo } from 'react'
 import { getRouteApi, Link } from '@tanstack/react-router'
 import { useQueries, useQuery } from '@tanstack/react-query'
-import { AlertTriangle, ArrowRight, Boxes, Server, UserX, Users } from 'lucide-react'
+import { AlertTriangle, ArrowRight, Boxes, Gauge, Server, UserX, Users } from 'lucide-react'
 
 import { Header } from '@/components/layout/header'
 import { Main } from '@/components/layout/main'
@@ -20,7 +20,10 @@ import {
 import { isSuperadmin } from '@/lib/auth'
 import { queryKeys } from '@/lib/query-keys'
 import {
+  billedTokenTotal,
   describeFailure,
+  formatTokenCount,
+  getAdminUsageSummary,
   listProviderModels,
   listProviders,
   listUsers,
@@ -39,6 +42,10 @@ const route = getRouteApi('/_authenticated')
  *
  * - 统计卡：提供商总数 / 已启用、模型总数 / 可路由（提供商与模型都启用）、用户总数、
  *   被封禁账号数。数字来自两个列表接口的组合，一次查询算完。
+ * - 本月 token 卡：全站本月用量（`GET /api/admin/usage/summary`），主数字是计费口径
+ *   合计 prompt + completion，缓存命中是 prompt 的子集不重复计入（卡上不展示）、
+ *   小字是轮次数。没有用量详情页所以不跳链接；取数失败只把这张卡降级成「—」，
+ *   不进顶部错误条、不连累其他统计。
  * - 需要处理：没有提供商的模型、没有设置默认模型、被封禁账号、无法路由的提供商
  *   （启用但零可用模型：对话里选不到任何模型，属于「看起来正常但实际坏了」）。
  * - 提供商一览：只读的小表，点进去才是管理页。
@@ -89,6 +96,13 @@ export function Overview() {
   const allUsersQuery = useQuery({
     queryKey: queryKeys.users({ query: '', status: 'all', limit: 1, offset: 0 }),
     queryFn: () => listUsers({ status: 'all', limit: 1, offset: 0 }),
+  })
+
+  // 本月用量单独一条：失败刻意不进下面的 `error`（顶部错误条只报配置类查询），
+  // 只让用量卡显示「—」占位——概览页其余数字仍要能看。
+  const usageQuery = useQuery({
+    queryKey: queryKeys.usageSummary,
+    queryFn: getAdminUsageSummary,
   })
 
   const allModelsLoaded =
@@ -211,7 +225,7 @@ export function Overview() {
           <div>
             <h2 className='text-2xl font-bold tracking-tight'>概览</h2>
             <p className='text-muted-foreground'>
-              当前配置的总体状况，以及需要处理的问题。点卡片进对应的管理页。
+              当前配置的总体状况，以及需要处理的问题。点配置类卡片进对应的管理页。
             </p>
           </div>
           <Button variant='outline' size='sm' asChild>
@@ -229,7 +243,7 @@ export function Overview() {
           </Alert>
         ) : null}
 
-        <div className='grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4'>
+        <div className='grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-5'>
           <StatCard
             icon={Server}
             label='提供商'
@@ -267,6 +281,23 @@ export function Overview() {
             hint='无法登录，会话已失效'
             to='/users'
             loading={bannedQuery.isPending}
+          />
+          {/* 纯展示：无用量详情页，不给 to、不造假链接。主数字 = prompt + completion
+              （缓存是 prompt 子集，不计入）；取数失败降级为「—」，不进顶部错误条。 */}
+          <StatCard
+            icon={Gauge}
+            label='本月 token'
+            value={
+              usageQuery.data ? formatTokenCount(billedTokenTotal(usageQuery.data)) : '—'
+            }
+            hint={
+              usageQuery.data
+                ? `共 ${formatTokenCount(usageQuery.data.turns)} 轮`
+                : usageQuery.isError
+                  ? '全站用量暂不可用'
+                  : '本月全站 token 合计'
+            }
+            loading={usageQuery.isPending}
           />
         </div>
 

@@ -55,6 +55,8 @@ import {
   type DetailLevel,
 } from '../lib/detail-level';
 import { PERFORMANCE_USAGE_OPTIONS, type PerformanceUsage } from '../lib/performance-usage';
+import { formatExactTokens } from '../lib/session-stats';
+import { billedTokenTotal, fetchMonthlyUsage, type MonthlyUsage } from '../lib/usage';
 import {
   MESSAGE_QUEUE_PREF_OPTIONS,
   type MessageQueuePreference,
@@ -376,7 +378,86 @@ export interface AccountSectionProps {
   onPasswordChanged?: () => void;
 }
 
-/** 账号与安全：登录身份 + 修改密码。 */
+/**
+ * 本月用量：本月 token 账本（`GET /api/usage/me`），口径与输入框下方的会话级统计不同。
+ *
+ * 主数字是计费口径合计（prompt + completion）；缓存命中是 prompt 的子集、已含在输入
+ * 里，只单列展示，不重复计入合计（见 `lib/usage` 文件头）。取数失败或还没回来时
+ * 整节不渲染——这是次要展示信息，不用错误条打扰改密码这些正事。
+ */
+function MonthlyUsageBlock() {
+  const [usage, setUsage] = useState<MonthlyUsage | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    void fetchMonthlyUsage().then((data) => {
+      if (!cancelled) setUsage(data);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  if (!usage) return null;
+
+  const detailRows: ReadonlyArray<{ label: string; value: number }> = [
+    { label: '输入', value: usage.prompt_tokens },
+    { label: '输出', value: usage.completion_tokens },
+    { label: '缓存命中（含在输入内）', value: usage.cache_read_tokens },
+  ];
+
+  return (
+    <SettingBlock
+      Icon={Activity}
+      title="本月用量"
+      description={`本月（${usage.month}，UTC）的 token 用量。主数字是输入与输出的合计；缓存命中已含在输入里，单列展示、不重复计算。这一口径按自然月累计，和输入框下方的本会话统计不是一回事。`}
+    >
+      <div className="space-y-4">
+        <div>
+          <div className="text-xs text-muted-foreground">本月 token</div>
+          <div className="mt-0.5 text-2xl font-semibold tabular-nums">
+            {formatExactTokens(billedTokenTotal(usage))}
+          </div>
+          <div className="mt-0.5 text-xs text-muted-foreground tabular-nums">
+            共 {formatExactTokens(usage.turns)} 轮
+          </div>
+        </div>
+
+        <dl className="grid grid-cols-3 gap-2">
+          {detailRows.map((row) => (
+            <div key={row.label} className="min-w-0">
+              <dt className="truncate text-xs text-muted-foreground">{row.label}</dt>
+              <dd className="mt-0.5 truncate text-sm tabular-nums" title={formatExactTokens(row.value)}>
+                {formatExactTokens(row.value)}
+              </dd>
+            </div>
+          ))}
+        </dl>
+
+        {usage.by_model.length > 0 && (
+          <ul className="divide-y divide-border/60 border-t border-border/60">
+            {usage.by_model.map((row) => (
+              <li key={row.model} className="flex items-baseline gap-3 py-2 text-sm">
+                <span className="min-w-0 flex-1 truncate" title={row.model}>
+                  {row.model}
+                </span>
+                <span className="shrink-0 tabular-nums">
+                  {formatExactTokens(billedTokenTotal(row))} token
+                  <span className="text-muted-foreground"> · {formatExactTokens(row.turns)} 轮</span>
+                </span>
+                <span className="shrink-0 text-xs text-muted-foreground tabular-nums">
+                  缓存 {formatExactTokens(row.cache_read_tokens)}
+                </span>
+              </li>
+            ))}
+          </ul>
+        )}
+      </div>
+    </SettingBlock>
+  );
+}
+
+/** 账号与安全：登录身份 + 本月用量 + 修改密码。 */
 export function AccountSection({
   userEmail,
   userRole = null,
@@ -415,6 +496,9 @@ export function AccountSection({
           </div>
         </div>
       </SettingBlock>
+
+      {/* 本月用量：取数失败/未回来时整节不渲染（见 MonthlyUsageBlock） */}
+      <MonthlyUsageBlock />
 
       {/* 修改密码：成功会让所有设备下线，由 App 统一退回登录页 */}
       <SettingBlock Icon={KeyRound} title="修改密码" description="修改成功后会自动退出当前登录，需要重新登录。">

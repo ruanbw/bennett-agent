@@ -98,6 +98,41 @@ export interface AdminUserPage {
   offset: number;
 }
 
+/**
+ * 一个窗口内的 token 合计。字段名与后端 `app/schemas/usage.py` 的 `TokenTotals`
+ * 同名（snake_case 线上契约），不在前端改名。
+ *
+ * 口径：计费主数字只算 `prompt_tokens + completion_tokens`；`cache_read_tokens`
+ * 是 prompt 的子集（命中提示缓存的那部分输入），已含在 prompt 里，只能单列展示，
+ * 不能再加进主数字——加了就是同一段输入算两次钱。`turns` 是轮次（账本行数），
+ * 不是请求数：一轮里有工具调用会发多次请求，但只落一行。
+ */
+export interface AdminTokenTotals {
+  prompt_tokens: number;
+  completion_tokens: number;
+  /** prompt 的子集，只单列、不进主合计。 */
+  cache_read_tokens: number;
+  turns: number;
+}
+
+/** 按模型的拆分；`model` 是路由键（answered_by），不是上游真实模型 id。 */
+export interface AdminModelUsageBreakdown extends AdminTokenTotals {
+  model: string;
+}
+
+/** 按用户的拆分（汇总用，本批只展示全站合计，不做用户排行）。 */
+export interface AdminUserUsageBreakdown extends AdminTokenTotals {
+  user_id: string;
+}
+
+/** `GET /api/admin/usage/summary`：某月全站用量，合计 + 按模型 / 按用户拆分。 */
+export interface AdminUsageSummary extends AdminTokenTotals {
+  /** 统计窗口，格式 `YYYY-MM`（UTC）。 */
+  month: string;
+  by_model: AdminModelUsageBreakdown[];
+  by_user: AdminUserUsageBreakdown[];
+}
+
 export interface ProviderSyncResult {
   fetched: number;
   created: number;
@@ -448,6 +483,17 @@ export function listUsers(params: {
 }
 
 /**
+ * 取全站本月用量汇总（`GET /api/admin/usage/summary`）。
+ *
+ * 不传 `month`：窗口由后端按当前月（UTC）默认，与用户端 `/api/usage/me` 同一窗口
+ * 口径（只是范围从「自己」换成「全站」）。失败照常上抛，由概览页把这张卡降级成
+ * 占位，不连累整页其他统计（见 overview 的取数注释）。
+ */
+export function getAdminUsageSummary(): Promise<AdminUsageSummary> {
+  return request<AdminUsageSummary>('/api/admin/usage/summary');
+}
+
+/**
  * 把页码偏移夹进「按当前总数仍存在的最后一页」。
  *
  * 典型场景：第 2 页只剩 1 个用户，管理员把他封禁后总数从 21 变成 20——原 offset=20
@@ -610,6 +656,30 @@ export function filterAdminModels<T extends { model_id: string; display_name: st
       model.model_id.toLowerCase().includes(needle) ||
       model.display_name.toLowerCase().includes(needle),
   );
+}
+
+/**
+ * 计费口径合计：prompt + completion。
+ *
+ * `cache_read_tokens` 是 prompt 的子集，刻意不在这里：把它加进来会把同一段输入
+ * 计两次。需要展示缓存时读原字段单列。
+ */
+export function billedTokenTotal(
+  totals: Pick<AdminTokenTotals, 'prompt_tokens' | 'completion_tokens'>,
+): number {
+  return totals.prompt_tokens + totals.completion_tokens;
+}
+
+/**
+ * token 总数的精确展示：千分位分隔（`1,234,567,890`），不缩写。
+ *
+ * 本月合计是账面数字，概览卡点开前后没有第二个地方补精度，缩写成 `1.2B` 会把
+ * 「到底多少」丢掉。管理端现有的 `formatContextWindow` 是窗口量级的 K/M 缩写、
+ * 口径不同，不复用。非有限/负数（取数形状不对时）返回占位符而非 NaN。
+ */
+export function formatTokenCount(value: number): string {
+  if (!Number.isFinite(value) || value < 0) return '—';
+  return Math.round(value).toLocaleString('en-US');
 }
 
 export function formatContextWindow(tokens: number | null): string {

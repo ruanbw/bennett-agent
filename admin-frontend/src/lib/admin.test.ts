@@ -4,6 +4,7 @@ import {
   ADMIN_REQUEST_TIMEOUT_MS,
   ADMIN_TIMEOUT_MESSAGE,
   AdminApiError,
+  billedTokenTotal,
   buildModelPayload,
   buildProviderPayload,
   clampUsersOffset,
@@ -15,6 +16,8 @@ import {
   describeProviderSync,
   filterAdminModels,
   formatContextWindow,
+  formatTokenCount,
+  getAdminUsageSummary,
   listProviders,
   listUsers,
   type ModelDraft,
@@ -567,5 +570,65 @@ describe('管理端请求超时', () => {
     apiMock.apiFetch.mockRejectedValue(boom);
 
     await expect(listProviders()).rejects.toBe(boom);
+  });
+});
+
+describe('本月用量汇总（getAdminUsageSummary / billedTokenTotal / formatTokenCount）', () => {
+  const jsonResponse = (body: unknown) =>
+    new Response(JSON.stringify(body), {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    });
+
+  it('打到 /api/admin/usage/summary（不带 month，窗口由后端默认当前月），并带统一超时', async () => {
+    apiMock.apiFetch.mockReset();
+    apiMock.apiFetch.mockResolvedValue(
+      jsonResponse({
+        month: '2026-12',
+        prompt_tokens: 1000,
+        completion_tokens: 250,
+        cache_read_tokens: 400,
+        turns: 3,
+        by_model: [],
+        by_user: [],
+      }),
+    );
+
+    const summary = await getAdminUsageSummary();
+
+    expect(summary.month).toBe('2026-12');
+    expect(summary.by_user).toEqual([]);
+    const [path, init] = apiMock.apiFetch.mock.calls[0];
+    expect(path).toBe('/api/admin/usage/summary');
+    expect(init.timeoutMs).toBe(ADMIN_REQUEST_TIMEOUT_MS);
+  });
+
+  it('计费合计只算 prompt + completion：缓存子集不重复计入主数字', () => {
+    const totals = { prompt_tokens: 1000, completion_tokens: 250, cache_read_tokens: 400 };
+
+    // 1250 而不是 1650：缓存命中已含在 prompt 里，再加就是同一段输入算两次钱
+    expect(billedTokenTotal(totals)).toBe(1250);
+  });
+
+  it('formatTokenCount 精确千分位：大数不缩写、0 原样', () => {
+    expect(formatTokenCount(0)).toBe('0');
+    expect(formatTokenCount(999)).toBe('999');
+    expect(formatTokenCount(1_000)).toBe('1,000');
+    expect(formatTokenCount(1_234_567_890)).toBe('1,234,567,890');
+  });
+
+  it('formatTokenCount 对坏值给占位符而不是 NaN（形状不对时概览卡降级为 —）', () => {
+    expect(formatTokenCount(Number.NaN)).toBe('—');
+    expect(formatTokenCount(Number.POSITIVE_INFINITY)).toBe('—');
+    expect(formatTokenCount(-1)).toBe('—');
+  });
+
+  it('合计与格式化衔接：十亿级全站账本从求和到显示一条链路', () => {
+    const total = billedTokenTotal({
+      prompt_tokens: 1_000_000_000,
+      completion_tokens: 234_567_890,
+    });
+
+    expect(formatTokenCount(total)).toBe('1,234,567,890');
   });
 });

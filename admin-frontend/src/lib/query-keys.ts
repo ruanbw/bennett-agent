@@ -20,4 +20,6 @@ export const queryKeys = {
    * 反而更容易出现「切到另一组看到旧值」。
    */
   systemConfig: ['admin', 'system-config'] as const,
+  /** 全站本月用量汇总（概览页统计卡；窗口月份由后端默认，键里不带月份参数）。 */
+  usageSummary: ['admin', 'usage-summary'] as const,
 };
