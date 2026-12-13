@@ -136,7 +136,8 @@ export function Providers() {
    *
    * 模型的启用状态会改变列表接口里的 `enabled_model_count`，只刷新其中一个会让主表的
    * 「已启用 / 总数」停在旧值上。`providerModels` 的 key 带 providerId，所以这里只会
-   * 重取这一个提供商的模型，不会牵动其它行。
+   * 重取这一个提供商的模型，不会牵动其它行。唯一的例外是「设默认模型」：默认全局唯一，
+   * 后端会清掉其它行的 `is_default`，见 `handleSetDefault`。
    */
   const refreshProvider = useCallback(
     async (providerId: string) => {
@@ -269,10 +270,19 @@ export function Providers() {
             toast.success(message)
           }
         )
-        if (ok) await refreshProvider(model.provider_id)
+        if (!ok) return
+        // 默认模型全局唯一：后端会把其它提供商行的 `is_default` 一并清掉。只按选中的
+        // providerId 失效，其它已展开的行会保留旧的「默认」徽标、概览页也停在旧值，
+        // 所以这里失效整个模型清单前缀（它包含选中行的 scoped key，无需再单独失效）。
+        await Promise.all([
+          queryClient.invalidateQueries({
+            queryKey: queryKeys.providerModelsAll,
+          }),
+          queryClient.invalidateQueries({ queryKey: queryKeys.providers }),
+        ])
       })()
     },
-    [refreshProvider, run]
+    [queryClient, run]
   )
 
   const handleDeleteModel = useCallback(
