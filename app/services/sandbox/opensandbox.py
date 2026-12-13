@@ -15,7 +15,7 @@ from opensandbox.config import ConnectionConfig
 from opensandbox.exceptions import SandboxError as OpenSandboxErrorCode
 from opensandbox.exceptions import SandboxException as OpenSandboxError
 from opensandbox.exceptions import SandboxRateLimitException
-from opensandbox.models.execd import RunCommandOpts
+from opensandbox.models.execd import ExecutionHandlers, RunCommandOpts
 
 from app.config import settings
 from app.services.sandbox.base import (
@@ -36,6 +36,57 @@ DEFAULT_WORKDIR = "/home/sandbox/workspace"
 
 #: 服务端「没容量」的状态码：429 是显式限流，507（Insufficient Storage）是节点池/磁盘配额打满。
 _CAPACITY_STATUS_CODES = frozenset({429, 507})
+
+#: 单条命令每个流最多保留的字符数：头 32k + 尾 16k。
+#: 渲染只展示 4k+2k，留出余量是为了审计文本与「中间省略」计数仍然可信。
+CAPTURED_HEAD_CHARS = 32_000
+CAPTURED_TAIL_CHARS = 16_000
+
+
+class _CappedStream:
+    """按字符数保留头尾，避免命令输出在 API 进程里无界累积。
+
+    背景：OpenSandbox SDK 默认把每个 stdout/stderr 分片 append 进 `execution.logs`，
+    只有传 `ExecutionHandlers(skip_accumulation=True)` 才跳过。一条 `yes` 在 120 秒内
+    可以产出数百 MB，先 `"".join` 再交给渲染层截断，OOM 的是整个服务进程。
+    这里在事件回调里直接丢弃超出部分，内存上限与 `timeout_s` 无关。
+    """
+
+    __slots__ = ("_head", "_head_chars", "_tail", "total_bytes", "total_chars")
+
+    def __init__(self) -> None:
+        self._head: list[str] = []
+        self._head_chars = 0
+        self._tail = ""
+        self.total_chars = 0
+        self.total_bytes = 0
+
+    def feed(self, text: str) -> None:
+        if not text:
+            return
+        self.total_chars += len(text)
+        # 与 token 估算同口径：孤代理字符不能让统计本身抛异常。
+        self.total_bytes += len(text.encode("utf-8", "surrogatepass"))
+
+        remaining = CAPTURED_HEAD_CHARS - self._head_chars
+        if remaining > 0:
+            head = text[:remaining]
+            self._head.append(head)
+            self._head_chars += len(head)
+            text = text[remaining:]
+        if text:
+            # 只留最后 CAPTURED_TAIL_CHARS 个字符：关键信息常在末尾（报错末行、结论）。
+            self._tail = (self._tail + text)[-CAPTURED_TAIL_CHARS:]
+
+    @property
+    def trimmed(self) -> bool:
+        """是否真的丢了中间内容。头尾容量之内即使超过头容量也没有信息损失。"""
+        return self.total_chars > CAPTURED_HEAD_CHARS + CAPTURED_TAIL_CHARS
+
+    def text(self) -> str:
+        # 头满了之后的所有内容都在 `_tail`（超过容量时只留最后 16k）。
+        # 不能只在 `trimmed` 时拼 tail：总量落在 32k~48k 之间时中间没有丢，但 tail 是剩余部分。
+        return "".join(self._head) + self._tail
 
 
 def _is_capacity_error(exc: OpenSandboxError) -> bool:
@@ -167,6 +218,21 @@ class OpenSandboxProvider:
         effective = max(1, min(int(timeout_s), MAX_EXEC_TIMEOUT_S))
         sandbox = await self._connect(ref, owner_tag)
         started = time.monotonic()
+        stdout_stream = _CappedStream()
+        stderr_stream = _CappedStream()
+
+        async def on_stdout(message: Any) -> None:  # noqa: ANN401 - SDK 的 OutputMessage
+            stdout_stream.feed(getattr(message, "text", "") or "")
+
+        async def on_stderr(message: Any) -> None:  # noqa: ANN401
+            stderr_stream.feed(getattr(message, "text", "") or "")
+
+        handlers = ExecutionHandlers(
+            on_stdout=on_stdout,
+            on_stderr=on_stderr,
+            # 关键：不让 SDK 再把分片累积进 execution.logs。内存上限由 _CappedStream 兜住。
+            skip_accumulation=True,
+        )
         try:
             execution = await sandbox.commands.run(
                 command,
@@ -174,6 +240,7 @@ class OpenSandboxProvider:
                     working_directory=workdir or DEFAULT_WORKDIR,
                     timeout=_seconds(effective),
                 ),
+                handlers=handlers,
             )
         except OpenSandboxError as exc:
             raise self._wrap(exc, "执行") from exc
@@ -181,8 +248,8 @@ class OpenSandboxProvider:
             await self._close_quietly(sandbox)
 
         duration_ms = int((time.monotonic() - started) * 1000)
-        stdout = _join_logs(execution.logs.stdout)
-        stderr = _join_logs(execution.logs.stderr)
+        stdout = stdout_stream.text()
+        stderr = stderr_stream.text()
         exit_code = execution.exit_code
         timed_out = exit_code == KILLED_EXIT_CODE
         if timed_out and not stderr:
@@ -197,6 +264,9 @@ class OpenSandboxProvider:
             stderr=stderr,
             duration_ms=duration_ms,
             timed_out=timed_out,
+            stdout_bytes=stdout_stream.total_bytes,
+            stderr_bytes=stderr_stream.total_bytes,
+            output_truncated=stdout_stream.trimmed or stderr_stream.trimmed,
         )
 
     async def put_file(self, ref: str, path: str, data: bytes, *, owner_tag: str | None = None) -> None:
@@ -260,19 +330,3 @@ def _seconds(value: int | float) -> Any:  # noqa: ANN401 - 返回 timedelta，�
     from datetime import timedelta
 
     return timedelta(seconds=float(value))
-
-
-def _join_logs(messages: Any) -> str:  # noqa: ANN401 - SDK 的日志模型
-    """把 SDK 的日志分片拼回纯文本。
-
-    分片按行给出，有的自带换行有的不带，所以按需补换行而不是直接 `"".join`。
-    """
-    if not messages:
-        return ""
-    parts: list[str] = []
-    for message in messages:
-        text = getattr(message, "text", "") or ""
-        parts.append(text)
-        if text and not text.endswith("\n"):
-            parts.append("\n")
-    return "".join(parts)

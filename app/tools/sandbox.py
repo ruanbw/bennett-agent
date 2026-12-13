@@ -100,7 +100,9 @@ def render_exec_result(result: ExecResult, command: str) -> str:
         parts.append("标准错误：")
         parts.append(stderr_text.strip())
 
-    if stdout_omitted or stderr_omitted:
+    if result.output_truncated:
+        parts.append("（输出超过采集上限，中间部分已丢弃；需要更多内容请用 grep / head / tail 缩小范围。）")
+    elif stdout_omitted or stderr_omitted:
         parts.append("（输出已截断，需要更多内容请用 grep / head / tail 缩小范围。）")
     return "\n".join(parts)
 

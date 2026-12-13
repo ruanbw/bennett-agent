@@ -171,3 +171,75 @@ async def test_get_file_returns_the_whole_file_when_it_fits(monkeypatch):
 
     assert raw == payload
     assert sandbox.files.calls == [{"path": REMOTE_PATH, "range_header": "bytes=0-10"}]
+
+
+# ---------------------------------------------------------------------
+# ④ 命令输出在采集层封顶，不依赖渲染层事后截断
+# ---------------------------------------------------------------------
+class _FakeCommands:
+    """按真实 SDK 的 handler 形状回放分片；记录 `skip_accumulation` 是否被设置。"""
+
+    def __init__(self, chunks: list[str]) -> None:
+        self.chunks = chunks
+        self.handlers: Any = None
+
+    async def run(self, command: str, *, opts: Any = None, handlers: Any = None) -> Any:  # noqa: ANN401, ARG002
+        self.handlers = handlers
+        for chunk in self.chunks:
+            await handlers.on_stdout(SimpleNamespace(text=chunk))
+        return SimpleNamespace(exit_code=0, error=None, logs=SimpleNamespace(stdout=[], stderr=[]))
+
+
+class _ExecSandbox:
+    def __init__(self, chunks: list[str]) -> None:
+        self.commands = _FakeCommands(chunks)
+        self.closed = False
+
+    async def get_info(self) -> Any:  # noqa: ANN401
+        return SimpleNamespace(metadata={"owner": OWNER})
+
+    async def close(self) -> None:
+        self.closed = True
+
+
+async def test_exec_caps_output_and_disables_sdk_accumulation(monkeypatch):
+    """一条 `yes` 不能把 API 进程读成 OOM。
+
+    SDK 默认把每个分片 append 进 `execution.logs`；只在渲染层截断等于先花掉几百 MB 再扔。
+    这里断言采集层传了 `skip_accumulation=True`，且 20 万分片只留头 32k + 尾 16k。
+    """
+    sandbox = _ExecSandbox(["a" * 10_000] * 20)
+    _install_fake_sandbox(monkeypatch, sandbox)  # type: ignore[arg-type]
+
+    result = await OpenSandboxProvider(base_url=SERVER_URL).exec(REF, "yes", timeout_s=1, owner_tag=OWNER)
+
+    assert sandbox.commands.handlers.skip_accumulation is True
+    assert len(result.stdout) == provider_module.CAPTURED_HEAD_CHARS + provider_module.CAPTURED_TAIL_CHARS
+    assert result.stdout_bytes == 200_000
+    assert result.output_truncated is True
+    # 审计拿到的是真实字节数，不是截断后的 48KB。
+    assert result.output_bytes == 200_000
+    assert sandbox.closed is True
+
+
+async def test_exec_keeps_everything_up_to_the_head_and_tail_capacity(monkeypatch):
+    """32k~48k 之间只是超过头容量，并没有丢内容；尾部必须拼回去。"""
+    sandbox = _ExecSandbox(["a" * 30_000, "b" * 10_000])
+    _install_fake_sandbox(monkeypatch, sandbox)  # type: ignore[arg-type]
+
+    result = await OpenSandboxProvider(base_url=SERVER_URL).exec(REF, "cat", timeout_s=1, owner_tag=OWNER)
+
+    assert result.stdout == "a" * 30_000 + "b" * 10_000
+    assert result.output_truncated is False
+    assert result.stdout_bytes == 40_000
+
+
+async def test_exec_keeps_small_output_byte_for_byte(monkeypatch):
+    sandbox = _ExecSandbox(["hello\n", "world\n"])
+    _install_fake_sandbox(monkeypatch, sandbox)  # type: ignore[arg-type]
+
+    result = await OpenSandboxProvider(base_url=SERVER_URL).exec(REF, "printf", timeout_s=1, owner_tag=OWNER)
+
+    assert result.stdout == "hello\nworld\n"
+    assert result.output_truncated is False
+    assert result.stdout_bytes == len(b"hello\nworld\n")

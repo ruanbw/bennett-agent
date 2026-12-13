@@ -71,7 +71,8 @@ class SandboxHandle:
 @dataclass(frozen=True, slots=True)
 class ExecResult:
     """一条命令的执行结果。
-    `stdout` / `stderr` 是未截断的原文，截断由 `app/tools/sandbox.py:render_exec_result` 负责。
+    `stdout` / `stderr` 是 provider 采集到的文本；展示层还会再截断（`render_exec_result`）。
+    采集本身有上限：一条 `yes` 不能把 API 进程的内存打满，见 `opensandbox._CappedStream`。
     """
 
     exit_code: int | None
@@ -79,10 +80,17 @@ class ExecResult:
     stderr: str
     duration_ms: int
     timed_out: bool = False
+    #: 采集前的总字节数。provider 截断后 `stdout` 只剩头尾，审计需要的是真实量级。
+    stdout_bytes: int | None = None
+    stderr_bytes: int | None = None
+    #: provider 采集阶段是否丢掉了中间输出（不是展示层截断）。
+    output_truncated: bool = False
 
     @property
     def output_bytes(self) -> int:
-        return len(self.stdout.encode()) + len(self.stderr.encode())
+        stdout = self.stdout_bytes if self.stdout_bytes is not None else len(self.stdout.encode())
+        stderr = self.stderr_bytes if self.stderr_bytes is not None else len(self.stderr.encode())
+        return stdout + stderr
 
 
 @runtime_checkable

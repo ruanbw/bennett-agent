@@ -394,6 +394,25 @@ def test_render_timeout_says_how_to_fix_it():
     assert "重建" not in text
 
 
+def test_render_marks_provider_level_collection_truncation():
+    """采集层丢过内容时必须告诉模型「这不是全部」。
+
+    只靠 `_truncate` 的省略计数不够：provider 早在 48k 处就停收了，渲染层看到的
+    「省略 N 字符」会低估真实丢掉的量。
+    """
+    result = ExecResult(
+        exit_code=0,
+        stdout="head" * 10,
+        stderr="",
+        duration_ms=1,
+        output_truncated=True,
+    )
+    text = render_exec_result(result, "yes")
+
+    assert "采集上限" in text
+    assert "中间部分已丢弃" in text
+
+
 def test_render_does_not_truncate_small_output():
     result = ExecResult(exit_code=0, stdout="ok\n", stderr="", duration_ms=5)
     text = render_exec_result(result, "true")
