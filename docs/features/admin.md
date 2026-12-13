@@ -74,7 +74,7 @@ description: 独立管理后台：提供商与模型 CRUD、同步与设默认�
 
 - `ProviderCreate`：`base_url` 与 `preset_key` 至少要有一个，都没有是 422；`base_url` 只接受 `http(s)://` 并会去掉尾斜杠。
 - `ProviderUpdate`：只处理请求里真正出现的键，显式传 `null` 对名称 / 地址 / 启用状态等于不修改（`api_key` 例外，`null` 表示清空）。
-- `ModelCreate` / `ModelUpdate`：`context_window` 与 `max_output_tokens` 必须落在 1024–10 000 000。下界是因为预算先扣约 1.5k 固定开销，填 1 会让该模型下每条对话都判超限；上界是因为列是 PG `INTEGER`，2³¹ 会让 asyncpg 抛 DataError 变 500。
+- `ModelCreate` / `ModelUpdate`：`context_window` 必须落在 4096–10 000 000，`max_output_tokens` 必须落在 1024–10 000 000。上下文窗口的下界是因为预算先扣约 1.5k 固定开销，填 4096 以下会让该模型下每条对话都判超限；上界是因为列是 PG `INTEGER`，2³¹ 会让 asyncpg 抛 DataError 变 500。
 - `RoleUpdate`：只接受 `user` / `admin`（`Literal`），传 `superadmin` 是 422。
 
 ## 提供商与模型的操作

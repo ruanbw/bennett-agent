@@ -94,12 +94,12 @@ export const modelDraftSchema = z.object({
       MAX_MODEL_DISPLAY_NAME_CHARS,
       `名称最多 ${MAX_MODEL_DISPLAY_NAME_CHARS} 字`
     ),
-  // 边界与后端 `ModelCreate/ModelUpdate` 一致（`ge=1024, le=10_000_000`）：本地放行一个
+  // 边界与后端 `ModelCreate/ModelUpdate` 一致（`ge=4096, le=10_000_000`）：本地放行一个
   // 服务端必拒的值，管理员会在提交后才拿到一条 pydantic 的英文报错。
   contextWindow: z
     .string()
-    .refine((value) => isOptionalIntInRange(value, 1024, 10_000_000), {
-      message: '上下文窗口必须是 1024–10 000 000 之间的整数，或留空',
+    .refine((value) => isOptionalIntInRange(value, 4096, 10_000_000), {
+      message: '上下文窗口必须是 4096–10 000 000 之间的整数，或留空',
     }),
   maxOutputTokens: z
     .string()

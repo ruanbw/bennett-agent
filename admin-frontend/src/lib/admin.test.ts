@@ -512,7 +512,7 @@ describe('modelDraftSchema（zod）', () => {
       })
     ).toEqual({
       field: 'contextWindow',
-      message: '上下文窗口必须是 1024–10 000 000 之间的整数，或留空',
+      message: '上下文窗口必须是 4096–10 000 000 之间的整数，或留空',
     })
   })
 

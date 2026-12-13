@@ -585,7 +585,7 @@ X-RateLimit-Reset: 12
 | `description` | str \| null（≤1000） | 否 | 说明 |
 | `reasoning` | bool \| null | 否 | 是否支持思考 |
 | `supported_reasoning_levels` | str[]（默认空） | 否 | 该模型接受的思考等级 |
-| `context_window` | int \| null（1024..10000000） | 否 | 上下文窗口；下界是给固定开销留余量 |
+| `context_window` | int \| null（4096..10000000） | 否 | 上下文窗口；下界是给固定开销留余量 |
 | `max_output_tokens` | int \| null（1024..10000000） | 否 | 输出上限 |
 | `enabled` | bool（默认 `true`） | 否 | 是否启用 |
 | `is_default` | bool（默认 `false`） | 否 | 是否设为默认 |
