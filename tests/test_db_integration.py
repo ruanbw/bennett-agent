@@ -754,13 +754,15 @@ async def test_deleting_a_user_cascades_ledgers_but_nulls_admin_audit_actor(engi
 # schema 路径：空库 init.sql + 迁移运行器 + schema guard（nightly 冒烟面）
 # ---------------------------------------------------------------------
 async def test_schema_migration_runner_on_empty_db_via_init_sql(engine, tmp_path, monkeypatch):
-    """空库 → `verify_schema_at_head` 建基线（版本 1 + guard 通过）→ 临时 002 迁移 → 版本 2 → 幂等重跑。
+    """空库 → `verify_schema_at_head` 建基线（当前基线版本 + guard 通过）→ 临时探针迁移 → 版本推进 → 幂等重跑。
 
+    基线版本不写死：从仓库生产迁移目录的最高序号导出（基线随真实迁移增长而变，写死会在
+    下一份迁移落地后静默过期）。
     接法（不改运行器生产签名）：`verify_schema_at_head` 内部用模块级 `engine` 全局，这里把它
     monkeypatch 到测试引擎（仅本用例内）；迁移运行器本身已有测试缝——
     `_migration_manifest(dir)` 收目录参数、`_run_migrations(..., begin_transaction=...)` 收事务
-    工厂，临时迁移目录直接传 `tmp_path` 建的目录即可，无需新增生产参数。`002` 用不幂等的
-    `ADD COLUMN`（无 IF NOT EXISTS）：重跑时运行器须靠锁内重读版本跳过实语句而非报错。
+    工厂，临时迁移目录直接传 `tmp_path` 建的目录即可，无需新增生产参数。探针迁移用不幂等的
+    `ADD COLUMN`（无 IF NOT EXISTS）：重跑时运行器须靠锁内重读版本跳过实语句而报错。
     """
     from sqlalchemy import text
 
@@ -771,30 +773,40 @@ async def test_schema_migration_runner_on_empty_db_via_init_sql(engine, tmp_path
     monkeypatch.setattr(schema_mod, "engine", engine)
     monkeypatch.setattr(schema_mod.settings, "database_apply_schema", True)
 
+    # 当前生产基线 = 生产迁移目录最高序号（与 init.sql 写入的 schema_version 对齐，运行器的
+    # 对齐校验保证了这一点）；探针迁移编号顺延在其后，与基线推进无关紧要。
+    from pathlib import Path
+
+    prod_dir = Path(schema_mod.__file__).resolve().parents[2] / "sql" / "migrations"
+    baseline = max(item.version for item in schema_mod._migration_manifest(prod_dir))
+    probe_version = baseline + 1
+
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.drop_all)
 
     try:
-        # 项目自身启动路径：init.sql 建表 + 生产迁移目录（001 基线）+ 逐列/键/索引 guard。
+        # 项目自身启动路径：init.sql 建表 + 生产迁移目录（至基线版）+ 逐列/键/索引 guard。
         await schema_mod.verify_schema_at_head()
 
         async with engine.begin() as conn:
             version = await conn.scalar(text("SELECT value FROM app_setting WHERE key = 'schema_version'"))
-        assert version == "1", "空库经 init.sql 应置基线版本 1"
+        assert version == str(baseline), "空库经 init.sql 应置当前基线版本"
 
         migrations_dir = tmp_path / "migrations"
         migrations_dir.mkdir()
-        (migrations_dir / "001_baseline.sql").write_text("-- 001 基线：测试目录内的空转起点。\n", encoding="utf-8")
-        (migrations_dir / "002_it_probe.sql").write_text(
+        (migrations_dir / f"{baseline:03d}_baseline.sql").write_text(
+            "-- 基线：测试目录内的空转起点。\n", encoding="utf-8"
+        )
+        (migrations_dir / f"{probe_version:03d}_it_probe.sql").write_text(
             "ALTER TABLE usage_ledger ADD COLUMN it_probe TEXT;\n", encoding="utf-8"
         )
         manifest = schema_mod._migration_manifest(migrations_dir)
         assert [(item.version, item.name) for item in manifest] == [
-            (1, "001_baseline.sql"),
-            (2, "002_it_probe.sql"),
+            (baseline, f"{baseline:03d}_baseline.sql"),
+            (probe_version, f"{probe_version:03d}_it_probe.sql"),
         ]
 
-        assert await schema_mod._run_migrations(manifest, 1, begin_transaction=engine.begin) == 2
+        assert await schema_mod._run_migrations(manifest, baseline, begin_transaction=engine.begin) == probe_version
 
         async with engine.begin() as conn:
             column_count = await conn.scalar(
@@ -804,12 +816,14 @@ async def test_schema_migration_runner_on_empty_db_via_init_sql(engine, tmp_path
                 )
             )
             version = await conn.scalar(text("SELECT value FROM app_setting WHERE key = 'schema_version'"))
-        assert column_count == 1, "002 应加列恰一次"
-        assert version == "2", "应用 002 后 schema_version 应推进到 2"
+        assert column_count == 1, "探针迁移应加列恰一次"
+        assert version == str(probe_version), "应用探针迁移后 schema_version 应推进"
 
-        # 幂等重跑：带旧版本 1 进来靠锁内重读跳过；带当前版本 2 进来靠外层过滤跳过。都不报错、不重复加列。
-        assert await schema_mod._run_migrations(manifest, 1, begin_transaction=engine.begin) == 2
-        assert await schema_mod._run_migrations(manifest, 2, begin_transaction=engine.begin) == 2
+        # 幂等重跑：带基线版本进来靠锁内重读跳过；带当前版本进来靠外层过滤跳过。都不报错、不重复加列。
+        assert await schema_mod._run_migrations(manifest, baseline, begin_transaction=engine.begin) == probe_version
+        assert (
+            await schema_mod._run_migrations(manifest, probe_version, begin_transaction=engine.begin) == probe_version
+        )
 
         async with engine.begin() as conn:
             column_count = await conn.scalar(
@@ -818,7 +832,7 @@ async def test_schema_migration_runner_on_empty_db_via_init_sql(engine, tmp_path
                     "WHERE table_name = 'usage_ledger' AND column_name = 'it_probe'"
                 )
             )
-        assert column_count == 1, "重跑不得重复执行 002"
+        assert column_count == 1, "重跑不得重复执行探针迁移"
     finally:
         # 探针列删掉，后续用例（若有）仍看到与模型一致的表形状；行由 autouse 清理负责。
         try:
