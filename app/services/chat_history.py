@@ -6,9 +6,12 @@
 
 import json
 import logging
+import uuid
+from collections.abc import Mapping
 from typing import Any
 
 from pydantic_ai.messages import (
+    BinaryContent,
     ModelMessage,
     ModelRequest,
     ModelResponse,
@@ -16,10 +19,12 @@ from pydantic_ai.messages import (
     TextPart,
     ThinkingPart,
     ToolCallPart,
+    UserContent,
     UserPromptPart,
 )
 
 from app.schemas.chat import ChatMessage
+from app.services.attachments import KIND_IMAGE, ResolvedAttachment
 
 logger = logging.getLogger(__name__)
 
@@ -35,11 +40,16 @@ def convert_chat_history(
     messages: list[ChatMessage],
     *,
     resuming: bool = False,
-) -> tuple[str | None, list[ModelMessage]]:
+    attachments: Mapping[uuid.UUID, ResolvedAttachment] | None = None,
+) -> tuple[str | list[UserContent] | None, list[ModelMessage]]:
     """把前端历史转成 PydanticAI 的 (prompt, message_history)；校验失败抛 `InvalidChatHistory`（文案可外泄）。
 
     `prompt` 只在续跑时为 `None` 而非 `""`：空串会产出一条 content 为空的 user 消息，Anthropic 系直接 400。
     工具调用必须与正文同放一个 `ModelResponse`，拆成两条会被判序列非法。
+
+    `attachments` 是本轮引用到的附件内容（服务层已按 `(id, user_id)` 校验并读出）。图片变成
+    `BinaryContent`，文本按文件名包成文本块内联。**缺任何一条都报错**：静默丢掉附件会让
+    用户以为图发上去了而模型根本没看到。
     """
     if not messages:
         raise InvalidChatHistory("消息列表不能为空")
@@ -58,24 +68,25 @@ def convert_chat_history(
 
     if resuming:
         # 续跑：末条是带工具调用的 assistant，没有新的用户提问；`None` 而非 `""` 见 docstring。
-        current_prompt: str | None = None
+        current_prompt: str | list[UserContent] | None = None
         replay = messages
         last = messages[-1]
         if last.role != "assistant" or not last.tool_calls:
             raise InvalidChatHistory("续跑审批时最后一条必须是带工具调用的 assistant 消息")
     else:
         last_msg = messages[-1]
-        if last_msg.role != "user" or not last_msg.content or not last_msg.content.strip():
+        if last_msg.role != "user" or (not last_msg.content.strip() and not last_msg.attachments):
             raise InvalidChatHistory("最后一条消息必须是内容非空的 user 消息")
-        current_prompt = last_msg.content
+        current_prompt = _user_content(last_msg, attachments)
         replay = messages[:-1]
 
     converted_history: list[ModelMessage] = []
 
     for msg in replay:
         if msg.role == "user":
-            if msg.content:
-                converted_history.append(ModelRequest(parts=[UserPromptPart(content=msg.content)]))
+            content = _user_content(msg, attachments)
+            if content is not None:
+                converted_history.append(ModelRequest(parts=[UserPromptPart(content=content)]))
         else:
             parts: list[ModelResponsePart] = []
             if msg.thinking:
@@ -98,6 +109,55 @@ def convert_chat_history(
                 converted_history.append(ModelResponse(parts=parts))
 
     return current_prompt, converted_history
+
+
+def _user_content(
+    msg: ChatMessage,
+    attachments: Mapping[uuid.UUID, ResolvedAttachment] | None,
+) -> str | list[UserContent] | None:
+    """一条 user 消息的正文：纯文本，或「文本块 + 图片二进制」的序列。
+
+    文本附件的包装用可读分隔符而不是 XML 标签：文件名来自用户，`<`/`&` 会破坏标签结构，
+    而提示模型「这是附件内容」只需要一对明确的开头/结尾。
+    """
+    if not msg.attachments:
+        return msg.content or None
+
+    if attachments is None:
+        raise InvalidChatHistory("附件不可用，请重新上传后再发送")
+
+    texts: list[str] = [msg.content] if msg.content.strip() else []
+    binaries: list[UserContent] = []
+    for ref in msg.attachments:
+        attachment = attachments.get(ref.id)
+        if attachment is None:
+            raise InvalidChatHistory(f"附件 {ref.id} 不存在或已失效，请重新上传后再发送")
+        if attachment.kind == KIND_IMAGE:
+            if not attachment.data:
+                raise InvalidChatHistory(f"图片附件 {attachment.filename} 内容为空")
+            binaries.append(
+                BinaryContent(
+                    data=attachment.data,
+                    media_type=attachment.content_type,
+                    identifier=str(attachment.id),
+                )
+            )
+        else:
+            texts.append(
+                f"【附件：{attachment.filename}】\n{attachment.text or ''}\n【附件结束：{attachment.filename}】"
+            )
+
+    parts: list[UserContent] = []
+    joined = "\n\n".join(texts).strip()
+    if joined:
+        parts.append(joined)
+    parts.extend(binaries)
+    if not parts:
+        raise InvalidChatHistory("消息没有任何可发送的内容")
+    # 单段文本仍然交回 str：pydantic-ai 对 str 的缓存与日志处理比单元素列表更直接。
+    if len(parts) == 1 and isinstance(parts[0], str):
+        return parts[0]
+    return parts
 
 
 def _parse_tool_args(args_text: str, tool_call_id: str) -> dict[str, Any] | str | None:

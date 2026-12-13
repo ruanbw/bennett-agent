@@ -1,7 +1,10 @@
+import uuid
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from pydantic_core import PydanticCustomError
+
+from app.config import settings
 
 # =====================================================================
 # 输入边界：成本与稳定性边界而非产品限制；逐字段上限约束不了总量，故 ChatRequest 另有总预算。
@@ -59,7 +62,7 @@ def _coerce_message_content(value: object) -> object:
             continue
         raise PydanticCustomError(
             "unsupported_content_part",
-            "本条消息包含 {kind} 类型的内容；后端目前只接受纯文本，附件与多模态暂不支持",
+            "本条消息包含 {kind} 类型的内容；后端目前只接受纯文本正文，图片与文件通过 attachments 字段按 id 引用",
             {"kind": str(kind)},
         )
     return "\n".join(texts)
@@ -90,6 +93,19 @@ class ReplayedToolCall(BaseModel):
     args: str = Field(default="{}", max_length=MAX_TOOL_ARGS_CHARS)
 
 
+class AttachmentRef(BaseModel):
+    """一条用户消息引用的已上传附件。
+
+    只带 id：文件名、类型、大小都以服务端库里那条记录为准。让客户端把 `filename` /
+    `content_type` 一起传看似省一次查询，实际会把「展示名」变成客户端可控的 prompt 内容，
+    而类型与大小是服务端已经验证过的事实。
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    id: uuid.UUID
+
+
 class ChatMessage(BaseModel):
     # 只允许 user/assistant：system 会被当成 SystemPromptPart 插进历史，等于让调用方注入系统提示词。
     role: Literal["user", "assistant"]
@@ -98,6 +114,12 @@ class ChatMessage(BaseModel):
     #: 这条助手消息里发起过的工具调用（只用于审批续跑，见 `ReplayedToolCall`）；
     #: 只有 assistant 允许带，user 带了等于伪造模型行为。
     tool_calls: list[ReplayedToolCall] = Field(default_factory=list)
+    #: 用户消息携带的附件（按 id 引用）。assistant 消息带附件没有意义：模型没有「发送
+    #: 文件」这条通道，放行只会让历史里出现一条永远渲染不出内容的消息。
+    attachments: list[AttachmentRef] = Field(default_factory=list)
+    #: 服务端预检前写入的附件 token 估算（按库里的真实大小算，客户端传什么都会被覆盖）。
+    #: `exclude=True`：它是预算口径的一部分，不该出现在任何对外的序列化结果里。
+    attachment_tokens: int = Field(default=0, exclude=True, ge=0)
 
     @model_validator(mode="after")
     def _check_tool_calls(self) -> "ChatMessage":
@@ -109,9 +131,25 @@ class ChatMessage(BaseModel):
             raise ValueError("只有 assistant 消息可以携带 tool_calls")
         if len(self.tool_calls) > MAX_REPLAYED_TOOL_CALLS:
             raise ValueError(f"单条消息的工具调用不能超过 {MAX_REPLAYED_TOOL_CALLS} 个")
+        if self.attachments and self.role != "user":
+            raise ValueError("只有 user 消息可以携带附件")
+        if len(self.attachments) > settings.attachment_max_per_message:
+            raise ValueError(f"单条消息的附件不能超过 {settings.attachment_max_per_message} 个")
         return self
 
     _coerce_content = field_validator("content", mode="before")(_coerce_message_content)
+
+    @field_validator("attachment_tokens")
+    @classmethod
+    def _reject_client_attachment_tokens(cls, value: int) -> int:
+        """附件 token 估算只能由服务端按库里的真实大小写入。
+
+        放行客户端值等于给它一条伪造预算的路：填 0 可以让多模态历史绕过预检，填极大值
+        又能把别人的请求顶成超限。字段设在服务端对象上、校验时必须是 0。
+        """
+        if value != 0:
+            raise ValueError("attachment_tokens 由服务端计算，客户端不能指定")
+        return value
 
     @model_validator(mode="after")
     def _require_user_content(self) -> "ChatMessage":
@@ -119,8 +157,8 @@ class ChatMessage(BaseModel):
 
         空白 user 只会让上游收到一次空 prompt；assistant 放行空串，因为只产出 thinking 的历史就是空 content。
         """
-        if self.role == "user" and not self.content.strip():
-            raise ValueError("user 消息内容不能为空白")
+        if self.role == "user" and not self.content.strip() and not self.attachments:
+            raise ValueError("user 消息内容不能为空白（只发附件时 content 可以为空）")
         return self
 
 
@@ -243,6 +281,18 @@ class ChatRequest(BaseModel):
                 f"审批决定里的工具调用 {missing[0]} 不在最后一条 assistant 消息里；"
                 "审批决定只能用于续跑最后一条 assistant 消息里的工具调用"
             )
+        return self
+
+    @model_validator(mode="after")
+    def _check_attachment_budget(self) -> "ChatRequest":
+        """整份历史的附件总数上限。
+
+        单条 6 个 × 最多 100 条 = 600 个对象读取，足以让一次请求把对象存储与内存打满。
+        这里只卡引用数量；授权与存在性在服务层按 `(id, user_id)` 校验。
+        """
+        total = sum(len(message.attachments) for message in self.messages)
+        if total > settings.attachment_max_per_request:
+            raise ValueError(f"本次请求引用的附件不能超过 {settings.attachment_max_per_request} 个")
         return self
 
     @model_validator(mode="after")

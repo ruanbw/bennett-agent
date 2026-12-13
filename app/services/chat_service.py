@@ -16,6 +16,7 @@ from pydantic_ai.messages import ModelResponse
 from pydantic_ai.run import AgentRunResultEvent
 
 from app.config import settings
+from app.db import Attachment, async_session_maker
 from app.runtime.guard import collect_tool_failures
 from app.runtime.permissions import AgentRunDeps, resolve_granted_permissions
 from app.runtime.scopes import cache_scope, sandbox_scope
@@ -38,6 +39,14 @@ from app.services.approval_flow import (
     build_resume_results_for,
 )
 from app.services.approval_token import verify_approvals
+from app.services.attachments import (
+    KIND_TEXT,
+    AttachmentValidationError,
+    ResolvedAttachment,
+    estimate_attachment_tokens,
+    load_attachment_contents,
+    resolve_attachment_rows,
+)
 from app.services.chat_history import InvalidChatHistory, convert_chat_history
 from app.services.context_compaction import (
     SUMMARY_TIMEOUT_SECONDS,
@@ -365,6 +374,45 @@ async def stream_chat_events(
     model_name = snapshot.key
     target = snapshot.target
 
+    # 附件的存在性与归属必须在预算预检之前定下来：预算要把「图片/文本占多少 token」算进去，
+    # 而这一步只需要元数据（不读对象存储）。按 `(id, user_id)` 一次取齐，顺手标记 used_at。
+    attachment_rows: dict[uuid.UUID, Attachment] = {}
+    if any(message.attachments for message in messages):
+        if user_id is None:
+            # 没有登录身份就无从校验归属；静默跳过等于让未授权的 id 进入 prompt 拼装。
+            yield StreamError(message="附件需要登录后使用，请刷新页面后重试", retryable=False)
+            return
+        try:
+            async with async_session_maker() as session:
+                attachment_rows = await resolve_attachment_rows(
+                    session,
+                    user_id,
+                    [ref.id for message in messages for ref in message.attachments],
+                )
+        except AttachmentValidationError as exc:
+            _record_rejected_stream("invalid_history")
+            yield StreamError(message=str(exc), retryable=False)
+            return
+        except Exception:
+            error_id = _new_error_id()
+            logger.exception("附件元数据读取失败 (error_id=%s)", error_id)
+            _record_rejected_stream("error")
+            yield StreamError(
+                message=f"附件读取失败，请重试（错误编号 {error_id}）",
+                retryable=True,
+                code="internal_error",
+            )
+            return
+
+        # 估算写回消息：`estimate_messages_tokens` 与压缩链共用同一个字段，漏写时 6 张图
+        # 只按结构性开销计入，上下文守卫对多模态历史完全失效。
+        for message in messages:
+            message.attachment_tokens = sum(
+                estimate_attachment_tokens(attachment_rows[ref.id])
+                for ref in message.attachments
+                if ref.id in attachment_rows
+            )
+
     # 预检异常不能突破生成器：传输层先发响应头再拉第一个事件，此时 200 已不可撤回，
     # 抛异常只会让客户端看到「200 + 断流」，连 error_id 都留不下。
     try:
@@ -481,8 +529,54 @@ async def stream_chat_events(
         )
         return
 
+    # 只读最终要发给模型的那批附件：压缩可能丢掉旧消息，提前把所有附件读出来等于白白占带宽。
+    resolved_attachments: dict[uuid.UUID, ResolvedAttachment] = {}
+    if attachment_rows:
+        referenced = {
+            ref.id
+            for message in effective_messages
+            for ref in message.attachments
+            if ref.id in attachment_rows
+        }
+        referenced_rows = [attachment_rows[attachment_id] for attachment_id in referenced]
+        # 一次性读进内存的绝对上限：24 张 10MB 图片 = 240MB，足以把进程打爆。
+        # 文本另有一条更小的上限：它没有降采样的余地，256KB 中文就是约 8.5 万 token。
+        # 只统计**压缩之后**仍要发给模型的那些行：被折叠掉的旧附件不会进入本轮 prompt。
+        total_bytes = sum(row.size_bytes for row in referenced_rows)
+        text_bytes = sum(row.size_bytes for row in referenced_rows if row.kind == KIND_TEXT)
+        if (
+            total_bytes > settings.attachment_max_request_bytes
+            or text_bytes > settings.attachment_max_text_total_bytes
+        ):
+            _record_rejected_stream("invalid_history")
+            yield StreamError(
+                message="本次对话引用的附件总量过大，请新建会话后重试",
+                retryable=False,
+            )
+            return
+        try:
+            resolved_attachments = await load_attachment_contents(referenced_rows)
+        except AttachmentValidationError as exc:
+            _record_rejected_stream("invalid_history")
+            yield StreamError(message=str(exc), retryable=False)
+            return
+        except Exception:
+            error_id = _new_error_id()
+            logger.exception("附件内容读取失败 (error_id=%s)", error_id)
+            _record_rejected_stream("error")
+            yield StreamError(
+                message=f"附件读取失败，请重试（错误编号 {error_id}）",
+                retryable=True,
+                code="internal_error",
+            )
+            return
+
     try:
-        current_prompt, history = convert_chat_history(effective_messages, resuming=resuming)
+        current_prompt, history = convert_chat_history(
+            effective_messages,
+            resuming=resuming,
+            attachments=resolved_attachments,
+        )
     except InvalidChatHistory as exc:
         # 文案是刻意写给用户看的，请求本身不合法，重试结果一样。
         _record_rejected_stream("invalid_history")

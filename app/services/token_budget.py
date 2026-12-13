@@ -186,6 +186,9 @@ def estimate_message_tokens(message: ChatMessage) -> int:
     total = MESSAGE_OVERHEAD_TOKENS
     total += estimate_tokens(message.content)
     total += estimate_tokens(message.thinking or "")
+    # 附件（图片的固定估算 / 文本的字节上界）由服务层在预检前写入。漏掉它时，一条只带
+    # 6 张图的消息会被算成只有结构性开销，上下文守卫对多模态历史完全失效。
+    total += message.attachment_tokens
     total += sum(
         estimate_tokens(call.args) + estimate_tokens(call.tool_call_id) + estimate_tokens(call.tool_name)
         for call in message.tool_calls
