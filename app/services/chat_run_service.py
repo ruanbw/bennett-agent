@@ -402,6 +402,46 @@ async def _transition(
     return won
 
 
+async def _park_waiting_approval(
+    run_id: str,
+    *,
+    values: dict[str, Any],
+) -> str:
+    """把 running 行停到 `waiting_approval`，但不吞掉同窗口落地的取消意图。
+
+    返回三种结局：`parked`（停车成功）、`cancelled`（取消在这场停车之前已受理）、
+    `lost`（行已被别的迁移推走）。
+
+    竞态：事件循环里的取消检查只发生在 append 之前，命中 `ApprovalRequiredEvent` 后直接 break，
+    随后无条件 CAS `running→waiting_approval`。用户恰在审批卡出现后点取消，`request_cancel`
+    对 running 行只写 `cancel_requested_at`（没有活任务才直接落终态），而本 executor 正是那个
+    「活任务」——意图落库、202 已返回，却再没有任何代码消费它，run 停在等待态直到机会式过期
+    （约 30 分钟后才转 paused）。所以停车 CAS 必须要求 `cancel_requested_at IS NULL`：抢输了
+    就说明取消先到，直接落 `cancelled` 终态。
+    """
+    async with async_session_maker() as session:
+        result = await session.execute(
+            update(ChatRun)
+            .where(
+                ChatRun.id == run_id,
+                ChatRun.state == "running",
+                ChatRun.cancel_requested_at.is_(None),
+            )
+            .values(state="waiting_approval", updated_at=_now(), **values)
+        )
+        won = cast(CursorResult[Any], result).rowcount == 1
+        await session.commit()
+    if won:
+        return "parked"
+    async with async_session_maker() as session:
+        row = (
+            await session.execute(select(ChatRun.state, ChatRun.cancel_requested_at).where(ChatRun.id == run_id))
+        ).first()
+    if row is not None and row.state == "running" and row.cancel_requested_at is not None:
+        return "cancelled"
+    return "lost"
+
+
 async def _transition_final_with_retry(
     run_id: str,
     *,
@@ -1374,20 +1414,45 @@ async def execute_segment(
 
     try:
         if saw_approval:
-            # 先落事件（上面已 append）再迁移；迁移用 CAS，失败说明行已被别人动过，只记警告。
-            won = await _transition(
+            # 先落事件（上面已 append）再迁移；停车 CAS 要求 `cancel_requested_at IS NULL`：
+            # 取消恰在这条审批事件之后、停车之前落地时，抢输的那一方必须落 `cancelled`，
+            # 否则意图已受理却没有 executor 会再消费，run 停在等待态。
+            outcome = await _park_waiting_approval(
                 run_id,
-                from_state="running",
-                to_state="waiting_approval",
                 values={
                     "last_seq": seq,
                     "error_code": final_error_code,
                     "finished_at": None,
                 },
             )
-            final_state = "waiting_approval"
-            if not won:
-                logger.warning("run %s 转 waiting_approval 时 CAS 未命中，行状态已被他人改变", run_id)
+            if outcome == "cancelled":
+                final_state = "cancelled"
+                try:
+                    await append_event(StreamError(message=_CANCELLED_EVENT_MESSAGE, retryable=False))
+                except _EventStoreUnavailableError:
+                    final_error_code = _ERROR_CODE_EVENT_STORE_UNAVAILABLE
+                except _EventLogFullError:
+                    final_error_code = _ERROR_CODE_EVENT_LOG_FULL
+                won = await _transition_final_with_retry(
+                    run_id,
+                    to_state="cancelled",
+                    values={
+                        "last_seq": seq,
+                        "error_code": _ERROR_CODE_CANCELLED,
+                        "finished_at": _now(),
+                    },
+                )
+                if not won:
+                    logger.warning("run %s 转 cancelled 时 CAS 未命中，行状态已被他人改变", run_id)
+                # 与其它终态一致：落终态后把键 TTL 重置为保留窗（best-effort）。
+                try:
+                    await client.expire(key, int(settings.chat_background_run_event_retention_seconds))
+                except Exception:  # noqa: BLE001
+                    warn_throttled("chat_run_event_store", f"run {run_id} 终态 TTL 重置失败")
+            else:
+                final_state = "waiting_approval"
+                if outcome == "lost":
+                    logger.warning("run %s 转 waiting_approval 时 CAS 未命中，行状态已被他人改变", run_id)
         else:
             assert final_state is not None  # 上面的无声结束分支已给全单结局
             won = await _transition_final_with_retry(

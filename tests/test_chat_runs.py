@@ -663,6 +663,49 @@ async def test_follow_drains_events_written_after_the_terminal_probe(db_factory,
     assert frames[0]["id"] == str(last_seq + 1)
 
 
+async def test_cancel_landing_between_approval_event_and_parking_ends_cancelled(db_factory, monkeypatch):
+    """取消落在「审批事件已写、run 还没停到 waiting_approval」之间：必须落 cancelled。
+
+    用户正是在审批卡刚出现时最容易点取消。`request_cancel` 对 running 行只写意图（活任务还在），
+    若停车 CAS 不检查 `cancel_requested_at`，意图就再没人消费，run 停在等待态直到机会式过期。
+    """
+    user_id = uuid.uuid4()
+    await _seed_user(db_factory, user_id)
+
+    async def make_gen(kwargs) -> AsyncIterator:  # noqa: ANN001
+        yield ContentDelta(delta="先")
+        yield _approval_event()
+
+    _install_fake_stream(monkeypatch, make_gen)
+
+    real_park = runs._park_waiting_approval
+    fired = False
+
+    async def park_with_cancel(run_id: str, *, values):  # noqa: ANN001, ANN202
+        nonlocal fired
+        if not fired:
+            fired = True
+            # 复刻「审批事件已落日志、停车尚未发生」的窗口里用户点取消
+            await runs.request_cancel(run_id, user_id)
+        return await real_park(run_id, values=values)
+
+    monkeypatch.setattr(runs, "_park_waiting_approval", park_with_cancel)
+    created = await runs.create_and_start_segment(
+        user_id=user_id, snapshot=SimpleNamespace(key="test/model"), request=_request()
+    )
+    assert await _wait_segment(created.run_id) == "cancelled"
+
+    row = await runs.get_owned_run(created.run_id, user_id)
+    assert row.state == "cancelled"
+    assert row.error_code == "cancelled_by_user"
+    assert row.cancel_requested is True
+    assert row.finished_at is not None
+    types = [json.loads(payload)["type"] for _, payload in await runs.read_events_after(created.run_id, 0)]
+    assert types[-1] == "error"
+    last = json.loads((await runs.read_events_after(created.run_id, len(types) - 1))[0][1])
+    assert last["message"] == "生成已取消"
+
+
 async def test_follow_live_then_resume_segment_appends(db_factory, monkeypatch):
     """活着的 run 上开续看：先回放已发生的、再等新事件；段停在审批时连接结束，
     续跑后的事件续写同一序列，再开一条续看能从游标处接着看。"""
