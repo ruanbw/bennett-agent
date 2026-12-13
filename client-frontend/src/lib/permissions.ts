@@ -24,6 +24,28 @@ export interface PermissionStorage {
 /** 与后端 `DEFAULT_PERMISSION_KEYS` 对齐：只读 + 联网。 */
 export const FALLBACK_DEFAULT_PERMISSIONS: readonly string[] = ['read', 'network'];
 
+/**
+ * 需要重新验证密码（step-up）才能由关到开的权限键，与后端 grant 语义对齐。
+ *
+ * 服务端 grant 有效期 5 分钟：其间对话请求携带这三键才会被保留，无有效 grant 时
+ * 服务端剥掉三键（工具退回逐次审批）。前端只在「由关到开」这一刻拦截；已经开着的
+ * 开关重复触发、以及任何由开到关都不拦截。
+ */
+export const STEP_UP_PERMISSION_KEYS: readonly string[] = ['execute', 'manage', 'dangerous'];
+
+/** step-up 对话框标题。 */
+export const STEP_UP_DIALOG_TITLE = '验证密码后开启高风险权限';
+
+/**
+ * step-up 对话框说明：说清对象与有效期。有效期以分钟计（约 5 分钟），不写死秒数，
+ * 免得前端文案与服务端 grant 的实际剩余时长对不上。
+ */
+export const STEP_UP_DIALOG_DESCRIPTION =
+  '执行命令、环境管理与高风险操作需要重新验证当前密码。验证成功后约 5 分钟内有效，过后服务端会把这些权限恢复为逐次审批。';
+
+/** step-up 对话框确认按钮：验证通过后才真正打开开关（或套用预设）。 */
+export const STEP_UP_CONFIRM_LABEL = '验证并开启';
+
 /** 后端不可达时的兜底目录；字段与 `PermissionOption` 一致。 */
 export const FALLBACK_PERMISSION_CATALOG: readonly PermissionOption[] = [
   {
@@ -302,6 +324,47 @@ export function togglePermission(
   const permissions = catalog.filter((option) => next.has(option.key)).map((option) => option.key);
   // 未知键（理论上已被 sanitize 清掉）不在这里补回；权限必须是目录里声明过的。
   return { mode: inferMode(permissions, presets), permissions };
+}
+
+/** 这个权限键本身是否属于需要 step-up 的高权限键（不看当前是否已开）。 */
+export function requiresStepUp(permissionKey: string): boolean {
+  return STEP_UP_PERMISSION_KEYS.includes(permissionKey);
+}
+
+/**
+ * 逐项开关「由关到开」是否需要先过 step-up。
+ *
+ * 已开着时返回 false：重复点击走的是关闭语义（见 `togglePermission`），不是再开一次；
+ * 由开到关同理不拦截。普通权限（read/write/network/external）永远不拦截。
+ */
+export function toggleRequiresStepUp(currentPermissions: readonly string[], permissionKey: string): boolean {
+  return requiresStepUp(permissionKey) && !currentPermissions.includes(permissionKey);
+}
+
+/** 从 `current` 到 `next` 新增加的高权限键（保序去重）；预设展开与逐项勾选共用这一判断。 */
+export function newlyAddedStepUpKeys(
+  currentPermissions: readonly string[],
+  nextPermissions: readonly string[],
+): string[] {
+  const current = new Set(currentPermissions);
+  const added = new Set<string>();
+  for (const key of nextPermissions) {
+    if (requiresStepUp(key) && !current.has(key)) added.add(key);
+  }
+  return [...added];
+}
+
+/**
+ * 一次选择变更（预设或自定义）是否需要先过 step-up：当且仅当它新增了高权限键。
+ *
+ * 预设 `auto` 含 `execute`，所以点预设同样要走这道门；但如果 `execute` 已经开着，
+ * 切到 `auto` 不新增任何高权限键，不重复弹密码框。
+ */
+export function selectionRequiresStepUp(
+  currentPermissions: readonly string[],
+  nextPermissions: readonly string[],
+): boolean {
+  return newlyAddedStepUpKeys(currentPermissions, nextPermissions).length > 0;
 }
 
 /** 触发器的第二段文字：预设名，或「自定义」。 */

@@ -1,9 +1,23 @@
-import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
-import { Check, ChevronDown, ShieldAlert, ShieldCheck, SlidersHorizontal } from 'lucide-react';
+import { useCallback, useEffect, useId, useMemo, useRef, useState, type FormEvent } from 'react';
+import { Check, ChevronDown, Loader2, ShieldAlert, ShieldCheck, SlidersHorizontal } from 'lucide-react';
 
+import { Button } from '@/components/ui/button';
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from '@/components/ui/dialog';
+import { Input } from '@/components/ui/input';
 import { useChatSessionId } from '@/context/chat-session';
+import { verifyStepUp } from '@/lib/auth';
 import {
   FALLBACK_DEFAULT_PERMISSIONS,
+  STEP_UP_CONFIRM_LABEL,
+  STEP_UP_DIALOG_DESCRIPTION,
+  STEP_UP_DIALOG_TITLE,
   sessionPermissionStorage,
   normalizeCatalog,
   normalizePresets,
@@ -11,7 +25,9 @@ import {
   sanitizePermissionList,
   selectionForPreset,
   selectionLabel,
+  selectionRequiresStepUp,
   togglePermission,
+  toggleRequiresStepUp,
   writeSessionPermissions,
   type PermissionMode,
   type PermissionSelection,
@@ -26,6 +42,13 @@ export interface PermissionSelectorProps {
   defaultPermissions?: readonly string[];
   disabled?: boolean;
 }
+
+/**
+ * 被 step-up 拦下的待决定动作：逐项开关（记权限键）或预设档位（记预设键）。
+ *
+ * 只在密码验证通过那一刻才真正执行；取消/Esc 就直接丢弃，开关保持原样。
+ */
+type PendingStepUp = { kind: 'toggle'; key: string } | { kind: 'preset'; mode: PermissionMode };
 
 /**
  * 输入框里的权限选择器（模型选择器旁边的盾牌按钮）。
@@ -73,9 +96,16 @@ export function PermissionSelector({
     ),
   );
   const [isOpen, setIsOpen] = useState(false);
+  // step-up 对话框状态：密码只活在内存里（提交即清空），不进 selection、localStorage 或草稿。
+  const [pendingStepUp, setPendingStepUp] = useState<PendingStepUp | null>(null);
+  const [stepUpPassword, setStepUpPassword] = useState('');
+  const [stepUpError, setStepUpError] = useState<string | null>(null);
+  const [stepUpSubmitting, setStepUpSubmitting] = useState(false);
   const containerRef = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
   const id = useId();
+  const stepUpPasswordId = `${id}-stepup-password`;
+  const stepUpErrorId = `${id}-stepup-error`;
 
   // 切换会话/目录时重读：每个会话有自己的一份权限选择，不能把上个会话的授权带过去。
   // 用渲染期状态调整而不是 effect：effect 会先渲染一帧旧授权，用户能看见选择器闪一下
@@ -96,11 +126,17 @@ export function PermissionSelector({
       ),
     );
     setIsOpen(false);
+    // 会话/目录换了，待决定动作与输入框都还指向旧选择：直接取消，不让旧会话的验证结果落到新会话上。
+    setPendingStepUp(null);
+    setStepUpPassword('');
+    setStepUpError(null);
   }
 
   // 点击外部与 Escape 关闭：菜单是绝对定位的，必须自己处理这两条，否则会一直挂着。
+  // step-up 对话框打开时这两条让给 Dialog 自己处理：对话框是 portal（在 container 外），
+  // 不挡的话点一下密码框就会把背后的菜单关掉，Esc 也会被菜单和对话框各处理一遍。
   useEffect(() => {
-    if (!isOpen) return undefined;
+    if (!isOpen || pendingStepUp !== null) return undefined;
     const onPointerDown = (event: MouseEvent | TouchEvent) => {
       const target = event.target;
       if (target instanceof Node && containerRef.current?.contains(target)) return;
@@ -119,7 +155,7 @@ export function PermissionSelector({
       document.removeEventListener('touchstart', onPointerDown);
       document.removeEventListener('keydown', onKeyDown);
     };
-  }, [isOpen]);
+  }, [isOpen, pendingStepUp]);
 
   const persist = useCallback(
     (next: PermissionSelection) => {
@@ -129,20 +165,94 @@ export function PermissionSelector({
     [sessionId],
   );
 
+  const openStepUp = useCallback((pending: PendingStepUp) => {
+    setPendingStepUp(pending);
+    setStepUpPassword('');
+    setStepUpError(null);
+  }, []);
+
+  const closeStepUp = useCallback(() => {
+    // 提交中不关：请求还没回来就关掉，成功后会往已关闭的对话框后面执行待决定动作。
+    if (stepUpSubmitting) return;
+    setPendingStepUp(null);
+    setStepUpPassword('');
+    setStepUpError(null);
+  }, [stepUpSubmitting]);
+
+  const submitStepUp = useCallback(
+    async (event: FormEvent) => {
+      event.preventDefault();
+      if (!pendingStepUp || stepUpSubmitting) return;
+      const pending = pendingStepUp;
+      const password = stepUpPassword;
+      if (!password) {
+        setStepUpError('请输入密码');
+        return;
+      }
+      // 先清输入框再发请求：密码只留在这个局部变量里完成本次提交，
+      // 失败留在对话框也需要重输，不把口令留在任何状态/草稿里过夜。
+      setStepUpPassword('');
+      setStepUpSubmitting(true);
+      setStepUpError(null);
+      try {
+        const result = await verifyStepUp(password);
+        if (!result.ok) {
+          // 对话框保留、开关仍关闭；错误文案由 verifyStepUp 按 401/503/服务端 detail 归一化。
+          setStepUpError(result.message);
+          return;
+        }
+        setPendingStepUp(null);
+        if (pending.kind === 'toggle') {
+          persist(togglePermission(selection, pending.key, effectivePresets, effectiveCatalog));
+        } else {
+          persist(selectionForPreset(pending.mode, effectivePresets, effectiveDefaults));
+          setIsOpen(false);
+          triggerRef.current?.focus();
+        }
+      } finally {
+        setStepUpSubmitting(false);
+      }
+    },
+    [
+      pendingStepUp,
+      stepUpSubmitting,
+      stepUpPassword,
+      selection,
+      persist,
+      effectivePresets,
+      effectiveCatalog,
+      effectiveDefaults,
+    ],
+  );
+
+  /**
+   * 预设入口（含 `auto`）：`auto` 展开含 `execute`，一键打开同样必须过 step-up 门，
+   * 没有绕过路径；但若高权限键已经开着（不新增），则不重复弹密码框。
+   */
   const choosePreset = useCallback(
     (mode: PermissionMode) => {
-      persist(selectionForPreset(mode, effectivePresets, effectiveDefaults));
+      const next = selectionForPreset(mode, effectivePresets, effectiveDefaults);
+      if (selectionRequiresStepUp(selection.permissions, next.permissions)) {
+        openStepUp({ kind: 'preset', mode });
+        return;
+      }
+      persist(next);
       setIsOpen(false);
       triggerRef.current?.focus();
     },
-    [persist, effectivePresets, effectiveDefaults],
+    [persist, selection, effectivePresets, effectiveDefaults, openStepUp],
   );
 
+  /** 逐项开关入口：只有「由关到开」高权限键才拦截，其余（关闭、普通权限）直接走既有路径。 */
   const toggle = useCallback(
     (key: string) => {
+      if (toggleRequiresStepUp(selection.permissions, key)) {
+        openStepUp({ kind: 'toggle', key });
+        return;
+      }
       persist(togglePermission(selection, key, effectivePresets, effectiveCatalog));
     },
-    [persist, selection, effectivePresets, effectiveCatalog],
+    [persist, selection, effectivePresets, effectiveCatalog, openStepUp],
   );
 
   const label = selectionLabel(selection, effectivePresets);
@@ -249,6 +359,61 @@ export function PermissionSelector({
           </p>
         </div>
       )}
+
+      {/* step-up 密码框：复用应用既有的 Dialog 基元（与 ConfirmDialog 同一套），
+          不自创弹窗样式。Esc / 点遮罩 / 取消都走 onOpenChange 关闭并丢弃待决定动作；
+          提交中（stepUpSubmitting）关闭请求被忽略，按钮禁用防连点。 */}
+      <Dialog
+        open={pendingStepUp !== null}
+        onOpenChange={(open) => {
+          if (!open) closeStepUp();
+        }}
+      >
+        <DialogContent className="gap-3.5">
+          <form onSubmit={submitStepUp} aria-busy={stepUpSubmitting}>
+            <DialogHeader>
+              <DialogTitle>{STEP_UP_DIALOG_TITLE}</DialogTitle>
+              <DialogDescription>{STEP_UP_DIALOG_DESCRIPTION}</DialogDescription>
+            </DialogHeader>
+            <div className="mt-4 space-y-1.5">
+              <label htmlFor={stepUpPasswordId} className="block text-xs text-muted-foreground">
+                当前密码
+              </label>
+              <Input
+                id={stepUpPasswordId}
+                type="password"
+                name="password"
+                value={stepUpPassword}
+                onChange={(event) => {
+                  setStepUpPassword(event.target.value);
+                  if (stepUpError) setStepUpError(null);
+                }}
+                autoComplete="current-password"
+                disabled={stepUpSubmitting}
+                aria-invalid={stepUpError ? true : undefined}
+                aria-describedby={stepUpError ? stepUpErrorId : undefined}
+                autoFocus
+              />
+              {stepUpError && (
+                <p id={stepUpErrorId} role="alert" className="text-[11px] text-destructive">
+                  {stepUpError}
+                </p>
+              )}
+            </div>
+            <DialogFooter className="mt-4">
+              <Button type="button" variant="outline" onClick={closeStepUp} disabled={stepUpSubmitting}>
+                取消
+              </Button>
+              <Button type="submit" disabled={stepUpSubmitting || !stepUpPassword}>
+                {stepUpSubmitting ? (
+                  <Loader2 className="size-3 animate-spin" aria-hidden="true" />
+                ) : null}
+                {STEP_UP_CONFIRM_LABEL}
+              </Button>
+            </DialogFooter>
+          </form>
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }

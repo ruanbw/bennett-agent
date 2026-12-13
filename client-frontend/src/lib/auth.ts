@@ -164,6 +164,68 @@ export async function changePassword(input: ChangePasswordInput): Promise<AuthRe
   return { ok: false, message: describeAuthError(await readErrorDetail(response), response.status) };
 }
 
+/** step-up 密码不正确时的兜底文案（拿不到服务端可读 detail 时用）。 */
+export const STEP_UP_BAD_PASSWORD_MESSAGE = '密码不正确';
+
+/** step-up 服务暂不可用（503）且拿不到服务端可读 detail 时的兜底文案。 */
+export const STEP_UP_UNAVAILABLE_MESSAGE = '验证服务暂时不可用，请稍后重试';
+
+const STEP_UP_ERROR_MESSAGES: Record<string, string> = {
+  STEP_UP_BAD_CREDENTIALS: STEP_UP_BAD_PASSWORD_MESSAGE,
+  STEP_UP_BAD_PASSWORD: STEP_UP_BAD_PASSWORD_MESSAGE,
+  STEP_UP_UNAVAILABLE: STEP_UP_UNAVAILABLE_MESSAGE,
+};
+
+/**
+ * step-up 错误 → 用户可读文案。
+ *
+ * 优先级：已知错误码映射 > 服务端中文 detail 原样透出（可读文案优先用服务端的）>
+ * 按状态码兜底（401 → 「密码不正确」、503 → 服务暂不可用）> 既有认证错误口径
+ * （如 422 的字段校验映射）。401 兜底成「密码不正确」是因为密码错是这条接口的
+ * 预期失败：读不到 detail 也不该把一句 `请求失败（HTTP 401）` 丢给用户。
+ */
+export function describeStepUpError(detail: string, status?: number): string {
+  const known = STEP_UP_ERROR_MESSAGES[detail];
+  if (known) return known;
+  if (detail && /[\u4e00-\u9fff]/.test(detail)) return detail;
+  if (status === 401) return STEP_UP_BAD_PASSWORD_MESSAGE;
+  if (status === 503) return STEP_UP_UNAVAILABLE_MESSAGE;
+  return describeAuthError(detail, status);
+}
+
+/**
+ * 重新验证当前账号密码（step-up），为开启 execute / manage / dangerous 换取服务端 grant。
+ *
+ * 契约：`POST /api/auth/step-up`，JSON body `{"password": "..."}`，成功 204（无响应体，
+ * 不要按 200 解析 body）；密码错 401；服务暂不可用 503。成功后 grant 有效期 5 分钟，
+ * 其间对话请求携带高权限键才会被服务端保留。
+ *
+ * `notifyUnauthorized: false` 不能漏：401 在这里是「密码错」的预期结果，不是会话失效，
+ * 若走全局 401 通知，输错一次密码就会被登出（与改密码表单「400 留在原地重试」同理，
+ * 只是这里的错误码是 401）。密码只出现在本次请求的 body 里：不落任何持久化，
+ * 调用方提交后应立即清空输入状态，日志也只记异常本身、不记密码。
+ */
+export async function verifyStepUp(password: string): Promise<AuthResult> {
+  let response: Response;
+  try {
+    response = await apiFetch('/api/auth/step-up', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ password }),
+      notifyUnauthorized: false,
+      timeoutMs: AUTH_TIMEOUT_MS,
+    });
+  } catch (err) {
+    console.error('step-up 验证请求失败:', err);
+    return { ok: false, message: describeConnectionError(err) };
+  }
+
+  // 204 是成功：响应体为空，只看状态不解析 body（response.ok 覆盖 204）
+  if (response.ok) return { ok: true };
+
+  return { ok: false, message: describeStepUpError(await readErrorDetail(response), response.status) };
+}
+
 /** 注册。成功返回 201，但**不会自动登录**——调用方需要再走一次 `login`。
  *
  * 注册完全开放，只需邮箱 + 密码；建出来的账号是普通用户（`role=user`）。

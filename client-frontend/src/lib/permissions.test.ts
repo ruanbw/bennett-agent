@@ -4,19 +4,27 @@ import {
   FALLBACK_DEFAULT_PERMISSIONS,
   FALLBACK_PERMISSION_CATALOG,
   FALLBACK_PERMISSION_PRESETS,
+  STEP_UP_CONFIRM_LABEL,
+  STEP_UP_DIALOG_DESCRIPTION,
+  STEP_UP_DIALOG_TITLE,
+  STEP_UP_PERMISSION_KEYS,
   addSessionPermissions,
   defaultSelection,
   inferMode,
   matchingPreset,
+  newlyAddedStepUpKeys,
   normalizeCatalog,
   normalizePresets,
   permissionLabel,
   permissionLabels,
   readSessionPermissions,
+  requiresStepUp,
   sanitizePermissionList,
   selectionForPreset,
   selectionLabel,
+  selectionRequiresStepUp,
   togglePermission,
+  toggleRequiresStepUp,
   writeSessionPermissions,
   type PermissionStorage,
   type PermissionSelection,
@@ -158,5 +166,83 @@ describe('会话级持久化', () => {
       'read',
       'execute',
     ]);
+  });
+});
+
+describe('step-up 拦截判定', () => {
+  // 七个权限键逐项：只有 execute / manage / dangerous 需要重新验证密码。
+  it.each([
+    ['read', false],
+    ['write', false],
+    ['execute', true],
+    ['network', false],
+    ['external', false],
+    ['manage', true],
+    ['dangerous', true],
+  ])('requiresStepUp(%s) === %s', (key, expected) => {
+    expect(requiresStepUp(key)).toBe(expected);
+  });
+
+  it('step-up 键集合恰好是 execute / manage / dangerous，未知键不拦截', () => {
+    expect(STEP_UP_PERMISSION_KEYS).toEqual(['execute', 'manage', 'dangerous']);
+    expect(requiresStepUp('future_permission')).toBe(false);
+    expect(requiresStepUp('')).toBe(false);
+  });
+
+  it('由关到开高权限键拦截：逐项开关的触发点', () => {
+    expect(toggleRequiresStepUp(['read', 'network'], 'execute')).toBe(true);
+    expect(toggleRequiresStepUp(['read', 'network'], 'manage')).toBe(true);
+    expect(toggleRequiresStepUp(['read', 'network'], 'dangerous')).toBe(true);
+    expect(toggleRequiresStepUp(['read', 'network'], 'write')).toBe(false);
+    expect(toggleRequiresStepUp(['read', 'network'], 'external')).toBe(false);
+  });
+
+  it('已经开着的开关重复触发不拦截（由开到关不是再开一次）', () => {
+    expect(toggleRequiresStepUp(['read', 'execute', 'network'], 'execute')).toBe(false);
+    expect(toggleRequiresStepUp(['manage'], 'manage')).toBe(false);
+    expect(toggleRequiresStepUp(['dangerous'], 'dangerous')).toBe(false);
+  });
+
+  it('预设展开新增高权限键要拦截：auto 含 execute，从 ask/standard 切过去都被拦', () => {
+    const ask = selectionForPreset('ask', FALLBACK_PERMISSION_PRESETS);
+    const standard = selectionForPreset('standard', FALLBACK_PERMISSION_PRESETS);
+    const auto = selectionForPreset('auto', FALLBACK_PERMISSION_PRESETS);
+    expect(auto.permissions).toContain('execute');
+    expect(selectionRequiresStepUp(ask.permissions, auto.permissions)).toBe(true);
+    expect(selectionRequiresStepUp(standard.permissions, auto.permissions)).toBe(true);
+    expect(newlyAddedStepUpKeys(standard.permissions, auto.permissions)).toEqual(['execute']);
+  });
+
+  it('预设不新增高权限键时不拦截：execute 已开时切 auto、以及 ask/standard 之间互切', () => {
+    const withExecute = togglePermission(defaultSelection(), 'execute', FALLBACK_PERMISSION_PRESETS);
+    const auto = selectionForPreset('auto', FALLBACK_PERMISSION_PRESETS);
+    expect(selectionRequiresStepUp(withExecute.permissions, auto.permissions)).toBe(false);
+
+    const ask = selectionForPreset('ask', FALLBACK_PERMISSION_PRESETS);
+    const standard = selectionForPreset('standard', FALLBACK_PERMISSION_PRESETS);
+    expect(selectionRequiresStepUp(ask.permissions, standard.permissions)).toBe(false);
+    expect(selectionRequiresStepUp(standard.permissions, ask.permissions)).toBe(false);
+  });
+
+  it('由开到关、或只增普通权限都不拦截；同时新增多个高权限键逐个列出', () => {
+    expect(selectionRequiresStepUp(['read', 'execute', 'manage'], ['read'])).toBe(false);
+    expect(selectionRequiresStepUp(['read'], ['read', 'write', 'network'])).toBe(false);
+    expect(newlyAddedStepUpKeys(['read'], ['read', 'manage', 'execute', 'dangerous'])).toEqual([
+      'manage',
+      'execute',
+      'dangerous',
+    ]);
+    // next 里重复键不重复列
+    expect(newlyAddedStepUpKeys([], ['execute', 'execute'])).toEqual(['execute']);
+  });
+
+  it('对话框文案说清对象与约 5 分钟有效期', () => {
+    expect(STEP_UP_DIALOG_TITLE).toContain('验证密码');
+    expect(STEP_UP_DIALOG_DESCRIPTION).toContain('执行命令');
+    expect(STEP_UP_DIALOG_DESCRIPTION).toContain('环境管理');
+    expect(STEP_UP_DIALOG_DESCRIPTION).toContain('高风险操作');
+    expect(STEP_UP_DIALOG_DESCRIPTION).toContain('重新验证当前密码');
+    expect(STEP_UP_DIALOG_DESCRIPTION).toContain('5 分钟');
+    expect(STEP_UP_CONFIRM_LABEL).toBe('验证并开启');
   });
 });

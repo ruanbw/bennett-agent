@@ -25,6 +25,7 @@ import {
 import {
   describeAuthError,
   describeConnectionError,
+  describeStepUpError,
   fetchCurrentUser,
   login,
   loginWithSession,
@@ -33,6 +34,7 @@ import {
   modeAfterRegister,
   register,
   registerWithSession,
+  verifyStepUp,
   withPending,
 } from './auth'
 
@@ -672,6 +674,99 @@ describe('describeAuthError', () => {
 
   it('未知内容补中文前缀，但原文保留（不吞可诊断信息）', () => {
     expect(describeAuthError('SOME_NEW_CODE')).toBe('认证请求失败：SOME_NEW_CODE')
+  })
+})
+
+// ---------------------------------------------------------------------
+// verifyStepUp：契约 POST /api/auth/step-up，204 成功、401 密码错、503 服务暂不可用
+// （后端由并行批次实现，这里按契约形状 mock fetch）
+// ---------------------------------------------------------------------
+describe('verifyStepUp', () => {
+  it('发 JSON {password} 到 /api/auth/step-up，带 cookie 且不触发全局 401', async () => {
+    const { calls } = stubFetch({ ok: true, status: 204 })
+    const onUnauthorized = vi.fn()
+    trackListener(onUnauthorized)
+
+    await verifyStepUp('hunter2hunter2')
+
+    expect(calls[0].url).toBe(`${API_BASE_URL}/api/auth/step-up`)
+    expect(calls[0].init.method).toBe('POST')
+    expect(calls[0].init.credentials).toBe('include')
+    expect(calls[0].init.headers).toMatchObject({ 'Content-Type': 'application/json' })
+    expect(JSON.parse(calls[0].init.body as string)).toEqual({ password: 'hunter2hunter2' })
+    expect(calls[0].init.signal).toBeInstanceOf(AbortSignal)
+    expect(onUnauthorized).not.toHaveBeenCalled()
+  })
+
+  it('204（无响应体）算成功，不解析 body', async () => {
+    stubFetch({
+      ok: true,
+      status: 204,
+      json: async () => {
+        throw new Error('204 不应读 body')
+      },
+    })
+
+    await expect(verifyStepUp('hunter2hunter2')).resolves.toEqual({ ok: true })
+  })
+
+  it('401 密码错且无可读 detail 时兜底「密码不正确」，且不触发全局登出', async () => {
+    stubFetch({ ok: false, status: 401, json: async () => ({}) })
+    const onUnauthorized = vi.fn()
+    trackListener(onUnauthorized)
+
+    await expect(verifyStepUp('wrong')).resolves.toEqual({ ok: false, message: '密码不正确' })
+    expect(onUnauthorized).not.toHaveBeenCalled()
+  })
+
+  it('401 且 detail 是已知错误码时翻译成「密码不正确」', async () => {
+    stubFetch({ ok: false, status: 401, json: async () => ({ detail: 'STEP_UP_BAD_CREDENTIALS' }) })
+
+    await expect(verifyStepUp('wrong')).resolves.toEqual({ ok: false, message: '密码不正确' })
+  })
+
+  it('401 且 detail 是服务端可读中文文案时优先透出服务端文案', async () => {
+    stubFetch({ ok: false, status: 401, json: async () => ({ detail: '当前密码不正确' }) })
+
+    await expect(verifyStepUp('wrong')).resolves.toEqual({ ok: false, message: '当前密码不正确' })
+  })
+
+  it('503 服务暂不可用时兜底成可重试文案，不说成密码错', async () => {
+    stubFetch({ ok: false, status: 503, json: async () => ({}) })
+
+    await expect(verifyStepUp('hunter2hunter2')).resolves.toEqual({
+      ok: false,
+      message: '验证服务暂时不可用，请稍后重试',
+    })
+  })
+
+  it('网络故障翻译成「无法连接服务器」', async () => {
+    stubFetch({ error: new TypeError('Failed to fetch') })
+
+    await expect(verifyStepUp('hunter2hunter2')).resolves.toEqual({
+      ok: false,
+      message: '无法连接服务器，请检查网络后重试',
+    })
+  })
+})
+
+// ---------------------------------------------------------------------
+// describeStepUpError
+// ---------------------------------------------------------------------
+describe('describeStepUpError', () => {
+  it('401 兜底「密码不正确」，503 兜底服务暂不可用', () => {
+    expect(describeStepUpError('', 401)).toBe('密码不正确')
+    expect(describeStepUpError('SOME_UNKNOWN_CODE', 401)).toBe('密码不正确')
+    expect(describeStepUpError('', 503)).toBe('验证服务暂时不可用，请稍后重试')
+    expect(describeStepUpError('STEP_UP_UNAVAILABLE', 503)).toBe('验证服务暂时不可用，请稍后重试')
+  })
+
+  it('服务端中文 detail 优先于状态码兜底', () => {
+    expect(describeStepUpError('密码已过期，请重新登录', 401)).toBe('密码已过期，请重新登录')
+  })
+
+  it('其余状态退回既有认证错误口径（422 字段校验映射）', () => {
+    expect(describeStepUpError('password: Field required', 422)).toBe('密码为必填项')
   })
 })
 
