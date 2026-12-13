@@ -16,6 +16,7 @@ import re
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from decimal import Decimal
 
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -44,9 +45,11 @@ class ModelUsage(TokenTotals):
     model: str = ""
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, kw_only=True)
 class UserUsage(TokenTotals):
-    user_id: uuid.UUID | None = None
+    # `usage_ledger.user_id` 列 NOT NULL（且无登录身份的轮次在 `record_turn_usage` 跳过），
+    # 分组行恒有具体用户；kw_only 才能让本字段必填而不被基类默认值顺序挡住。
+    user_id: uuid.UUID
 
 
 @dataclass(frozen=True)
@@ -144,8 +147,16 @@ async def record_turn_usage(
 
 
 def _as_int(value: object) -> int:
-    """汇总结果整形：SUM 在空集上是 NULL（已用 coalesce 兜，但行内仍可能为 None）。"""
-    return int(value or 0)
+    """汇总结果整形：SUM 在空集上是 NULL（已用 coalesce 兜，但行内仍可能为 None）。
+
+    PG 的 SUM(numeric/bigint) 可能回 Decimal，COUNT 回 int，字符串数值也可能出现；
+    其余外来值不是合法汇总结果，抛 TypeError 而不是硬转（与原 `int(value or 0)` 的失败路径一致）。
+    """
+    if not value:
+        return 0
+    if isinstance(value, (int, float, str, Decimal)):
+        return int(value)
+    raise TypeError(f"无法整形为 int 的汇总值: {value!r}")
 
 
 def _totals_from_row(row) -> TokenTotals:  # noqa: ANN001

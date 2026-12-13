@@ -398,7 +398,9 @@ async def sandbox_file_download(
         raise HTTPException(status_code=404, detail="未启用执行环境")
 
     rel = _validated_relative_path(path)
-    target = _workspace_target(rel) if rel else None
+    if not rel:
+        raise _invalid_path_http()
+    target = _workspace_target(rel)
     if target is None:
         raise _invalid_path_http()
 
