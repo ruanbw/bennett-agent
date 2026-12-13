@@ -54,14 +54,37 @@ description: 零基础设施的后端测试怎么跑、tests/ 与 quality/tests/
 这部分由 nightly 门禁自动兜底：`.github/workflows/nightly.yml`（workflow 名 **Nightly**）每天
 UTC 02:17 由 `schedule` 触发，也可在 Actions 页手动 `workflow_dispatch`。它用 `services:` 起与
 `docker-compose.yml` 同版本的 `postgres:17-alpine`、`redis:7-alpine`（`REDIS_URL` 指向后者；
-当前集成文件实际只连 Postgres，文件级跳过条件只有 `SYNC_IT_DATABASE_URL` 一个，Redis 是按
-compose 形状预留的依赖面），job 名「真库集成测试（nightly Postgres + Redis）」。**Nightly 红了
-看什么**：进 Actions 页点开当次 Nightly 运行——「schema 冒烟（空库 init.sql + 迁移运行器 +
-schema guard）」step 红了先定位 `test_schema_migration_runner_on_empty_db_via_init_sql`；
-「真库集成测试（全文件）」step 再按失败用例名分到同步引擎 / 模型目录 / 三张新表那一组。
+集成文件本身只连 Postgres，文件级跳过条件只有 `SYNC_IT_DATABASE_URL` 一个，Redis service 则被
+下面的应用启动冒烟真用上：就绪探针里的 redis 项与登录的会话缓存都落这台），job 名「真库集成测试
+（nightly Postgres + Redis）」。**Nightly 红了看什么**：进 Actions 页点开当次 Nightly 运行——
+「schema 冒烟（空库 init.sql + 迁移运行器 + schema guard）」step 红了先定位
+`test_schema_migration_runner_on_empty_db_via_init_sql`；「真库集成测试（全文件）」step 再按失败
+用例名分到同步引擎 / 模型目录 / 三张新表那一组；「应用启动冒烟」红看脚本打出的 uvicorn 日志尾部
+（起不来多半在 lifespan 的建库/guard/装配期）；「沙箱链路冒烟」红先分清在 `docker build` 段、
+opensandbox-server 起不来段还是 `smoke_sandbox.py` 段（脚本失败时打 server 日志尾部）。
+
+同一 job 还跑两步进程级冒烟（逻辑都在 `scripts/nightly_smoke.sh`，workflow 只调用，两步失败都让
+job 红、没有 `continue-on-error` 假绿）：
+
+- **应用启动冒烟**（排在集成测试之前、空库上）：在同一组 PG/Redis service 上真起
+  `uvicorn app.server:app` 进程，轮询 `/health/ready` 到 200（启动期 `sql/init.sql` + 迁移运行器 +
+  schema guard 对真库全程执行），再用种子管理员走一次表单登录（`POST /api/auth/login`，204）与
+  `GET /api/auth/me`。口令 `bennett-dev-2026` 是 `sql/init.sql` 注释里的仓库公开开发口令，只在这台
+  一次性 service 库里生效；脚本内固定 `APP_ENV=development` 是为了让 init.sql 种子 INSERT 的生产
+  闸门放行（production/staging 下该账号根本不会插入）——这与生产管理员走 `scripts/seed_admin.py`
+  是两条无关的轨。排在集成测试之前是为了测空库冷启动这条路径；本步写下的行随后会被集成用例清表。
+- **沙箱链路冒烟**（排最后）：`docker build` 构建 `bennett-sandbox:0.1`（构建失败即本步红）→
+  `uvx opensandbox-server` 起本地 Docker 运行时（`docker/opensandbox.toml` 同源配置，只把端口写到
+  一份临时副本；server 用隔离 HOME，sqlite store 每次都干净）→ `scripts/smoke_sandbox.py` 真建机、
+  跑命令、传文件、验归属与超时、销毁。覆盖的是「provider 在真 server + 真镜像上成立」这一面；
+  产物导出到对象存储不在这步内（脚本显式置空 `S3_ENDPOINT_URL`，冒烟脚本会明确打印跳过），生产
+  K8s/Firecracker 运行时也不在这步内。runner 自带 docker 引擎是这步的前提（与 `ci.yml`
+  deploy-config 的 `docker build` 同前提）；opensandbox-server 经 `uvx` 拉最新（与冒烟脚本头注释的
+  本地人工命令同一形式），版本漂移打断兼容性时红落在 nightly 而不是 PR。
+
 nightly 独立成文件而不进 `ci.yml`：常规 CI 的零基础设施（不启任何 service，逼用例不能偷连
-真实依赖）原样保留在 PR 门禁里，真库这一跑不阻塞合并、只留信号。这个文件不覆盖真实 S3、
-真实沙箱链路与真实模型 SSE 端到端（见下表「不测什么」）。
+真实依赖）原样保留在 PR 门禁里，真库与两步冒烟这一跑不阻塞合并、只留信号。这个文件仍不覆盖真实
+S3、生产沙箱运行时（K8s/Firecracker）与真实模型 SSE 端到端（见下表「不测什么」）。
 
 本地等价跑法与 nightly 相同（命令不变，新增用例都在全文件内，照样整文件跑）：
 
@@ -73,6 +96,37 @@ docker rm -f sync-it
 ```
 
 指向**一次性**的库：用例在每个用例前清空表。不复用 `DATABASE_URL` 就是这个原因。
+
+两步进程冒烟的本地等价跑法（与 nightly 调用同一脚本；端口用备用值避免撞本机 dev compose）：
+
+```bash
+# 应用启动冒烟：临时 PG/Redis（与 nightly 同版本）+ 真 uvicorn + 种子登录
+docker run --rm -d --name nightly-smoke-pg -e POSTGRES_PASSWORD=nightly-it -p 55432:5432 postgres:17-alpine
+docker run --rm -d --name nightly-smoke-redis -p 56379:6379 redis:7-alpine
+DATABASE_URL=postgresql+asyncpg://postgres:nightly-it@127.0.0.1:55432/postgres \
+REDIS_URL=redis://127.0.0.1:56379/15 \
+NIGHTLY_SMOKE_PORT=18000 \
+  bash scripts/nightly_smoke.sh app
+docker rm -f nightly-smoke-pg nightly-smoke-redis
+
+# 沙箱链路冒烟：构建镜像 + 起隔离的 opensandbox-server + smoke_sandbox.py 全流程
+# （默认端口 8080；本机 dev server 已占用时换空闲端口，脚本会改写临时配置的端口）
+bash scripts/nightly_smoke.sh sandbox
+# SANDBOX_SMOKE_PORT=18080 bash scripts/nightly_smoke.sh sandbox
+```
+
+沙箱的人工底层落点（只想单独调试某一层、或复现脚本内部的 server 时）：
+
+```bash
+docker build -f docker/sandbox.Dockerfile -t bennett-sandbox:0.1 .
+OPENSANDBOX_INSECURE_SERVER=YES uvx opensandbox-server --config docker/opensandbox.toml
+uv run python scripts/smoke_sandbox.py
+```
+
+第二条命令的前台进程就是 server 本体（另开终端跑第三条）；`OPENSANDBOX_INSECURE_SERVER=YES` 只对应
+「回环、无 api_key 的一次性本地配置」（见 `docker/opensandbox.toml` 注释），生产必须配 api_key 且只在
+内网暴露。人工方式默认连本机 8080 上已有的 server、产物导出会按当时的 `S3_*` 配置走或明确跳过，
+与 nightly 那步「隔离 HOME + 备用端口 + 显式不测 S3 导出」的边界不同，调试时不要混为一谈。
 
 ### 常用命令
 
@@ -124,9 +178,9 @@ vitest 跑的是 **node 环境的纯逻辑测试**：`environment: 'node'`，`in
 | 不测 | 原因 | 改用什么 |
 | --- | --- | --- |
 | 真实模型调用 | 花钱、慢、会漂移 | `quality/` 的 `--driver openai` 是发版前的人工动作；框架自测用 `--driver scripted` |
-| 真实沙箱隔离 | 需要容器运行时 | `scripts/smoke_sandbox.py` 是端到端冒烟，不在 CI |
-| 真实 Postgres / Redis / S3 行为 | 测试基座刻意不依赖它们，避免「跑个测试还要起环境」 | 用例只测逻辑；Postgres 的真实 SQL 语义（同步/模型开关、账本与两张审计表、迁移运行器与 schema guard）由 nightly 真库门禁覆盖，Redis/S3 行为仍靠人工冒烟 |
-| nightly 仍不覆盖的真依赖：真实 S3、真实沙箱链路、真实模型 SSE 端到端 | nightly 只起了 Postgres + Redis service，没有对象存储、沙箱运行时与模型上游；这三条链路的失败形态（桶不存在、容器起不来、上游断流）与库语义不是一类问题，混进 nightly 只会让红的原因不可读 | S3 与沙箱走各自的人工冒烟（`scripts/smoke_sandbox.py` 等），模型端到端走 `quality/` 发版前人工评测；nightly 守的始终只是「SQL 语义在真 PG 上成立」这一面 |
+| 真实沙箱隔离 | 需要容器运行时 | 本地 Docker 运行时链路已由 nightly「沙箱链路冒烟」自动化（`scripts/nightly_smoke.sh sandbox` 调 `scripts/smoke_sandbox.py`，非常规 PR CI）；生产 K8s/Firecracker 隔离仍靠预发/人工验证 |
+| 真实 Postgres / Redis / S3 行为 | 测试基座刻意不依赖它们，避免「跑个测试还要起环境」 | 用例只测逻辑；Postgres 的真实 SQL 语义（同步/模型开关、账本与两张审计表、迁移运行器与 schema guard）由 nightly 真库门禁覆盖，真 Redis 参与应用启动冒烟的就绪探针与登录；Redis 业务行为（限流计数等）与真实 S3 仍靠人工冒烟 |
+| nightly 仍不覆盖的真依赖：真实 S3、生产沙箱运行时（K8s/Firecracker）、真实模型 SSE 端到端 | nightly 沙箱步测的是本地 Docker 运行时（产物导出显式跳过），没有对象存储、生产隔离运行时与模型上游；这三条链路的失败形态（桶不存在、Firecracker 池起不来、上游断流）与已覆盖面不是一类问题，混进来只会让红的原因不可读 | S3 走人工冒烟（compose 起 rustfs 后按 `S3_*` 配置跑 `scripts/smoke_sandbox.py` 等），生产沙箱运行时靠预发环境验证，模型端到端走 `quality/` 发版前人工评测；nightly 守的是「SQL 语义在真 PG 上成立 + 应用进程真启动 + 本地沙箱 provider 链路真建机」这三面 |
 | 端到端请求链路 | 慢且脆，失败时定位成本高 | 直接调函数，替身协作者 |
 | 文档样式 | 不是行为 | 死链由 VitePress build 检出 |
 
@@ -164,7 +218,7 @@ ruff 配置在 `pyproject.toml`：`target-version = "py310"`、`line-length = 12
 - `tests/conftest.py`：环境变量、fakeredis 注入、状态复位
 - `pyproject.toml`：pytest 与 ruff 的全部配置
 - `.github/workflows/ci.yml`：四个 CI job（零基础设施，不启 service）
-- `.github/workflows/nightly.yml`：真库集成门禁（schedule + 手动触发，service 起 Postgres/Redis）
+- `.github/workflows/nightly.yml`：真库集成门禁 + 应用启动/沙箱链路冒烟（schedule + 手动触发，service 起 Postgres/Redis，逻辑在 `scripts/nightly_smoke.sh`）
 - `quality/tests/README.md`：为什么评测自测不放在根 `tests/`
 - `client-frontend/vite.config.js` 与 `admin-frontend/vite.config.js`：vitest 的环境与收集范围
 - `evals/harness.py`：行为断言框架的纯逻辑（刻意不导入 `app`）

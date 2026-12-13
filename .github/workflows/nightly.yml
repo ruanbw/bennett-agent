@@ -10,6 +10,17 @@ name: Nightly
 # 只能对真实 Postgres 验：起在 PR 的每一次检查里太重、又会稀释零基础设施门禁的信号，
 # 故独立成 nightly，由下面的 schedule 自动跑，失败不阻塞合并、但会留下一条红的 Nightly。
 #
+# 覆盖面（本文件现在就这三段）：① 真库集成测试（下面两个既有 step，逐字不动）；
+# ② 应用启动冒烟——在同一组 PG/Redis service 上真起 uvicorn 进程，轮询
+# /health/ready（启动期 init.sql + 迁移 + schema guard 在真库全程跑），再用
+# sql/init.sql 注释里的开发默认账号走表单登录 + GET /api/auth/me；
+# ③ 沙箱链路冒烟——构建 bennett-sandbox 镜像、起本地 Docker 运行时的
+# opensandbox-server、跑 scripts/smoke_sandbox.py 真建机（此步失败即红，
+# 镜像构建失败同样算这一步失败）。②③ 的进程/轮询/清理逻辑都在
+# scripts/nightly_smoke.sh 里，workflow 只调用——本地可用同一脚本复现，
+# 命令见 docs/ops/testing.md。②③ 不覆盖：真实 S3 产物导出、生产
+# K8s/Firecracker 沙箱运行时、真实模型 SSE 端到端。
+#
 # `uses:` 全部钉到 40 位 SHA（理由与升级流程见 ci.yml 顶部的同名注释：tag 可移动，
 # SHA 不可移动，行尾保留版本号便于升级判断）。
 
@@ -32,9 +43,13 @@ concurrency:
 jobs:
   integration:
     # job 名同时是文档约定（docs/ops/testing.md「需要真库的用例」）：Nightly 红了先进
-    # Actions 页看这条 job，按下面两个 step 分流——「schema 冒烟」失败先看
+    # Actions 页看这条 job，按下面 step 分流——「schema 冒烟」失败先看
     # test_schema_migration_runner_on_empty_db_via_init_sql（init.sql/迁移/guard），
-    # 「真库集成测试」失败再按用例名定位 sync / 模型目录 / 三张新表哪一组。
+    # 「真库集成测试」失败再按用例名定位 sync / 模型目录 / 三张新表哪一组；
+    # 「应用启动冒烟」失败看脚本打出的 uvicorn 日志尾部（起不来多半在 lifespan 的
+    # 建库/guard/装配期），「沙箱链路冒烟」失败先分清红在 docker build 段、
+    # opensandbox-server 起不来段还是 smoke_sandbox.py 段（脚本失败时会打 server
+    # 日志尾部）。
     name: 真库集成测试（nightly Postgres + Redis）
     runs-on: ubuntu-latest
     timeout-minutes: 25
@@ -83,6 +98,25 @@ jobs:
         # --locked：uv.lock 与 pyproject.toml 不一致时直接失败（与 ci.yml 同口径）。
         run: uv sync --locked
 
+      - name: 应用启动冒烟（uvicorn 真进程 + 就绪探针 + 种子登录）
+        # 在既有 step 之前、空的 service 库上真起 uvicorn app.server:app：轮询
+        # /health/ready 直到成功（init.sql + 迁移 + schema guard 在启动期对真库
+        # 全程执行），再走种子管理员登录 + GET /api/auth/me。进程、轮询与退出
+        # 收尾都在 scripts/nightly_smoke.sh app 里（本地同一脚本可复现）。
+        # 排在集成测试之前是刻意的：空库冷启动才测得到「第一次建库」这条路径；
+        # 本步写入的会话等行随后会被集成用例逐个清表，不污染它们。
+        #
+        # 口令说明（不是秘密、也不是生产种子问题）：admin@example.com 的口令
+        # bennett-dev-2026 是 sql/init.sql 注释里既有的仓库公开开发口令，只在
+        # 这个一次性 service 库里生效。脚本内固定 APP_ENV=development，正是为了
+        # 让 init.sql 那条种子 INSERT 的生产闸门放行（production/staging 下该账号
+        # 根本不会被插入）；生产管理员仍走 scripts/seed_admin.py，与这步无关。
+        env:
+          # 与 SYNC_IT_DATABASE_URL 同指上面 service 的一次性库，但供应用进程读；
+          # 只设在本 step，不进 job env（集成用例只认 SYNC_IT_DATABASE_URL）。
+          DATABASE_URL: postgresql+asyncpg://postgres:nightly-it@127.0.0.1:5432/postgres
+        run: bash scripts/nightly_smoke.sh app
+
       - name: schema 冒烟（空库 init.sql + 迁移运行器 + schema guard）
         # 不另起应用进程：tests/test_db_integration.py 的
         # test_schema_migration_runner_on_empty_db_via_init_sql 在测试内先把库清空，
@@ -95,3 +129,18 @@ jobs:
         # 同步引擎 / 模型目录开关 / usage_ledger / admin_audit / tool_audit / 外键 ON DELETE
         # 全在这一文件里；文件级 xdist_group 已把本组锁单 worker 串行（共用一个一次性库）。
         run: uv run pytest tests/test_db_integration.py -q
+
+      - name: 沙箱链路冒烟（OpenSandbox server + 沙箱镜像 + smoke_sandbox.py）
+        # 排最后：本地 Docker 运行时的 opensandbox-server 与真沙箱容器链路，
+        # 进程/轮询/清理都在 scripts/nightly_smoke.sh sandbox 里（本地同一脚本
+        # 可复现，命令见 docs/ops/testing.md）。三个已知前提写明在这里：
+        # - runner 自带 docker 引擎（与 ci.yml deploy-config 的 docker build 同前提）；
+        # - 沙箱镜像在本步现场构建（docker/sandbox.Dockerfile），构建失败即本步红；
+        # - opensandbox-server 经 uvx 拉起（不带版本号，与 scripts/smoke_sandbox.py
+        #   文档里的本地人工命令同一形式）——版本漂移若打断兼容性，红会落在 nightly，
+        #   不会落进 PR 门禁，这正是它该待的位置。server 子进程内设
+        #   OPENSANDBOX_INSECURE_SERVER=YES：仅回环、无 api_key 的一次性本地配置
+        #   （docker/opensandbox.toml 的注释要求无鉴权时显式确认），不代表生产用法。
+        # 不覆盖：真实 S3 产物导出（脚本内显式置空 S3_ENDPOINT_URL，冒烟脚本打印跳过）、
+        # 生产 K8s/Firecracker 运行时、真实模型调用。本步没有 continue-on-error。
+        run: bash scripts/nightly_smoke.sh sandbox
