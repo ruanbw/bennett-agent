@@ -35,17 +35,18 @@ def test_migration_chain_is_single_linear_chain_with_the_latest_head():
     """迁移链必须是一条单链（无分叉多头），头是最后一个增量脚本。"""
     script = _script_directory()
 
-    assert script.get_heads() == ["0003_sanitize_context_window"]
+    assert script.get_heads() == ["0004_attachment"]
 
     # walk 从 base 到 head 恰好一条链：每个增量接在前一个后面。
     walked = list(script.walk_revisions())
     assert [rev.revision for rev in walked] == [
+        "0004_attachment",
         "0003_sanitize_context_window",
         "0002_sync_tombstone_gc",
         "0001_baseline",
     ]
     assert walked[-1].down_revision is None
-    assert walked[0].down_revision == "0002_sync_tombstone_gc"
+    assert walked[0].down_revision == "0003_sanitize_context_window"
 
 
 def test_baseline_module_exports_alembic_identifiers():

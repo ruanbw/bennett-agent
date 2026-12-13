@@ -101,9 +101,9 @@ def reset_object_store() -> None:
 class S3ObjectStore:
     """`ObjectStore` 的 S3 实现。所有 boto3 调用都在线程池里执行。
 
-    这里不认键前缀：键由唯一的生产者 `app/services/sandbox/artifacts.py:_artifact_key` 用
-    `S3_PREFIX` 拼好（如果这一层再拼一次，就变成 `sandbox/sandbox/…`；而它不拼又会让
-    `S3_PREFIX` 成为改了不起作用的死配置）。
+    这里不认键前缀：键由调用方拼好——沙箱产物用 `S3_PREFIX`（`app/services/sandbox/artifacts.py`），
+    聊天附件固定用 `attachments/`（`app/services/attachments/service.py`）。这一层再拼一次
+    会得到 `sandbox/sandbox/…`；而它完全没有前缀概念，附件与产物才各有各的回收策略。
     """
 
     def __init__(self, bucket: str | None = None) -> None:

@@ -40,7 +40,7 @@ class ObjectStore(Protocol):
         ...
 
     async def get_bytes(self, key: str) -> bytes:
-        """读取整个对象。仅用于小对象（当前实现里没有调用方；产物走预签名直链）。"""
+        """读取整个对象。仅用于小对象（聊天附件 ≤10MB）；沙箱产物走预签名直链。"""
         ...
 
     async def delete(self, key: str) -> None:

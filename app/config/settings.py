@@ -648,6 +648,92 @@ class Settings(BaseSettings):
     )
 
     # ------------------------------------------------------------------
+    # 聊天附件（输入框里的图片与文本文件）
+    # ------------------------------------------------------------------
+    attachment_max_bytes: int = Field(
+        default=10 * 1024 * 1024,
+        ge=1024,
+        le=32 * 1024 * 1024,
+        description=(
+            "单张图片附件的字节上限。10MB 覆盖手机原图，同时让「一次请求带 6 张」"
+            "落在 32MB 请求体上限与上游图片大小限制之内。"
+        ),
+    )
+    attachment_max_text_bytes: int = Field(
+        default=256 * 1024,
+        ge=1024,
+        le=2 * 1024 * 1024,
+        description=(
+            "单个文本附件的字节上限。文本会被内联进 prompt，2MB 的中文就是约 70 万 token，"
+            "远超任何模型的窗口；256KB 已能覆盖绝大多数日志/代码片段。"
+        ),
+    )
+    attachment_max_per_message: int = Field(
+        default=6,
+        ge=1,
+        le=20,
+        description="单条消息最多携带的附件数。逐条限制挡不住总量，请求级上限见下一条。",
+    )
+    attachment_max_per_request: int = Field(
+        default=24,
+        ge=1,
+        le=100,
+        description=(
+            "整份回放历史里最多解析的附件数。历史由客户端全量回放，只限单条时，"
+            "25 条消息各带 6 张图就能让一次请求读上百个对象。"
+        ),
+    )
+    attachment_rate_limit_per_minute: int = Field(
+        default=30,
+        ge=0,
+        description=(
+            "每用户每分钟的附件上传次数上限，0 表示不限制。上传会写对象存储与数据库，"
+            "没有这一道时一次脚本循环就能把桶刷满配额；与对话限流分开计数。"
+        ),
+    )
+    attachment_max_request_bytes: int = Field(
+        default=40 * 1024 * 1024,
+        ge=1024 * 1024,
+        le=256 * 1024 * 1024,
+        description=(
+            "一次聊天请求最多读取的附件总字节（默认 40MB）。附件在服务端是一次性读进内存"
+            "再转给模型的，24 张 10MB 图片就是 240MB；没有这道上限，一条历史就能把进程打爆。"
+        ),
+    )
+    attachment_max_text_total_bytes: int = Field(
+        default=256 * 1024,
+        ge=1024,
+        le=2 * 1024 * 1024,
+        description=(
+            "一次聊天请求最多内联的文本附件总字节（默认 256KB）。文本不像图片可以降采样："
+            "256KB 中文约 8.5 万 token，再大就会把 128k 窗口的会话直接顶穿。"
+        ),
+    )
+    attachment_max_total_bytes_per_user: int = Field(
+        default=200 * 1024 * 1024,
+        ge=10 * 1024 * 1024,
+        description=(
+            "每个用户可占用的附件总字节数（默认 200MB）。没有这道配额时，任何登录用户都能"
+            "用无限上传把桶和账单填满；配额只统计元数据，孤儿会在回收后自动释放。"
+        ),
+    )
+    attachment_max_files_per_user: int = Field(
+        default=500,
+        ge=10,
+        le=100000,
+        description="每个用户最多保留的附件条数。防「一堆 1KB 小文件」把行数刷爆。",
+    )
+    attachment_orphan_retention_hours: int = Field(
+        default=24,
+        ge=1,
+        le=720,
+        description=(
+            "从未被聊天请求引用过的附件保留多少小时。上传成功但发送失败（断网、关页面、"
+            "请求被拒）会留下孤儿对象；它们没有任何界面能删，只能由回收循环清理。"
+        ),
+    )
+
+    # ------------------------------------------------------------------
     # 对象存储（S3 / RustFS）：上传文件的原件
     # ------------------------------------------------------------------
     s3_endpoint_url: str = Field(

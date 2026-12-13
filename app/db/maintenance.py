@@ -9,8 +9,10 @@ from sqlalchemy import delete, select, text
 
 from app.config.secret_box import PREFIX, SecretDecryptError, decrypt_secret
 from app.db.base import async_session_maker
+from app.db.models.attachment import Attachment
 from app.db.models.user import AccessToken
 from app.db.session_cache import _session_cache_delete
+from app.services.storage import ObjectStoreError, get_object_store
 
 logger = logging.getLogger(__name__)
 
@@ -230,6 +232,85 @@ async def run_tombstone_sweeper(
         except asyncio.TimeoutError:
             continue
     logger.info("墓碑回收循环已停止")
+
+
+#: 单轮附件回收的上限：孤儿通常只有几个，但一次「上传后集体失败」可能积下几百个；
+#: 分批删避免一条 DELETE 长时间持锁，也避免一次性对对象存储发几百个并发请求。
+ATTACHMENT_GC_BATCH = 200
+
+#: 附件回收循环的间隔（秒）。孤儿只在「上传成功但一直没被聊天引用」时产生，
+#: 6 小时一轮足够，和墓碑回收共用同一个节奏。
+ATTACHMENT_SWEEP_INTERVAL_SECONDS = 6 * 60 * 60
+
+
+async def cleanup_unused_attachments(retention_hours: int) -> int:
+    """删除「上传后从未被聊天引用」的附件，返回真正清掉的对象数。
+
+    顺序是**先对象、后记录**：反过来的话，对象删除失败就永远失去键名（记录已删），
+    桶里留下一个谁也不知道的 10MB 文件。删除成功的才删行，失败的留到下一轮重试。
+
+    `used_at` 由聊天请求在解析附件时写入（见 `services/attachments/service.py`），
+    所以「创建超过保留期且没有 used_at」等价于「用户传了但从来没发出去」。
+    """
+    if retention_hours <= 0:
+        return 0
+
+    cutoff = datetime.now(timezone.utc) - timedelta(hours=retention_hours)
+    async with async_session_maker() as session:
+        rows = (
+            await session.execute(
+                select(Attachment.id, Attachment.storage_key)
+                .where(Attachment.used_at.is_(None), Attachment.created_at < cutoff)
+                .order_by(Attachment.created_at)
+                .limit(ATTACHMENT_GC_BATCH)
+            )
+        ).all()
+
+    if not rows:
+        return 0
+
+    store = get_object_store()
+    removed_ids: list[uuid.UUID] = []
+    for attachment_id, storage_key in rows:
+        try:
+            await store.delete(storage_key)
+        except ObjectStoreError:
+            logger.warning("删除孤儿附件对象失败（下一轮重试）: key=%s", storage_key, exc_info=True)
+            continue
+        removed_ids.append(attachment_id)
+
+    if removed_ids:
+        async with async_session_maker() as session:
+            await session.execute(delete(Attachment).where(Attachment.id.in_(removed_ids)))
+            await session.commit()
+        logger.info("孤儿附件回收: 删除=%d (保留 %d 小时)", len(removed_ids), retention_hours)
+    return len(removed_ids)
+
+
+async def run_attachment_sweeper(
+    stop: asyncio.Event,
+    *,
+    retention_hours: int,
+    interval_seconds: float = ATTACHMENT_SWEEP_INTERVAL_SECONDS,
+) -> None:
+    """常驻的孤儿附件回收循环；写法与 `run_tombstone_sweeper` 一致。
+
+    单轮失败只记日志：对象存储的瞬时故障不该永久关掉回收（它没有别的地方会再启动）。
+    """
+    if retention_hours <= 0 or interval_seconds <= 0:
+        logger.info("附件回收循环未启动（retention=%sh interval=%ss）", retention_hours, interval_seconds)
+        return
+
+    while not stop.is_set():
+        try:
+            await cleanup_unused_attachments(retention_hours)
+        except Exception:  # noqa: BLE001 - 单轮失败不能让循环退出
+            logger.warning("孤儿附件回收失败（下一轮重试）", exc_info=True)
+        try:
+            await asyncio.wait_for(stop.wait(), timeout=interval_seconds)
+        except asyncio.TimeoutError:
+            continue
+    logger.info("附件回收循环已停止")
 
 
 async def delete_user_access_tokens(user_id: uuid.UUID) -> int:

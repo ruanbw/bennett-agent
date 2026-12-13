@@ -26,9 +26,12 @@ from app.db.maintenance import (
     audit_provider_key_decryption,  # noqa: F401
     cleanup_expired_access_tokens,
     cleanup_sync_tombstones,
+    cleanup_unused_attachments,
     delete_user_access_tokens,
+    run_attachment_sweeper,
     run_tombstone_sweeper,
 )
+from app.db.models.attachment import Attachment
 from app.db.models.provider import AppSetting, ModelProvider, ProviderModel
 from app.db.models.sandbox import SandboxCommand, SandboxLease  # noqa: F401
 from app.db.models.sync import Conversation, Message, SyncCounter
@@ -50,6 +53,7 @@ __all__ = [
     "DATABASE_URL",
     "AccessToken",
     "AppSetting",
+    "Attachment",
     "Base",
     "Conversation",
     "HashedAccessTokenDatabase",
@@ -62,12 +66,14 @@ __all__ = [
     "build_engine",
     "cleanup_expired_access_tokens",
     "cleanup_sync_tombstones",
+    "cleanup_unused_attachments",
     "delete_user_access_tokens",
     "engine",
     "get_access_token_db",
     "get_async_session",
     "get_user_db",
     "hash_access_token",
+    "run_attachment_sweeper",
     "run_tombstone_sweeper",
     "verify_schema_at_head",
 ]

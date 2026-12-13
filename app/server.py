@@ -13,6 +13,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.openapi.utils import get_openapi
 
 from app.api.admin import router as admin_router
+from app.api.attachments import router as attachments_router
 from app.api.auth import router as auth_router
 from app.api.capabilities import router as capabilities_router
 from app.api.chat import router as api_router
@@ -25,7 +26,9 @@ from app.db import (
     audit_provider_key_decryption,
     cleanup_expired_access_tokens,
     cleanup_sync_tombstones,
+    cleanup_unused_attachments,
     engine,
+    run_attachment_sweeper,
     run_tombstone_sweeper,
     verify_schema_at_head,
 )
@@ -55,6 +58,18 @@ async def _cleanup_expired_sessions_on_startup() -> None:
 
     if removed:
         logger.info("启动清理过期会话: 删除=%d", removed)
+
+
+async def _sweep_unused_attachments_on_startup() -> None:
+    """启动时回收一次孤儿附件（best-effort）。与其它维护动作同一条原则：失败不影响启动。"""
+    try:
+        removed = await cleanup_unused_attachments(settings.attachment_orphan_retention_hours)
+    except Exception:  # noqa: BLE001 - 维护动作的任何故障都必须与启动隔离
+        logger.warning("启动回收孤儿附件失败（不影响启动）", exc_info=True)
+        return
+
+    if removed:
+        logger.info("启动回收孤儿附件: 删除=%d", removed)
 
 
 async def _sweep_sync_tombstones_on_startup() -> None:
@@ -136,6 +151,7 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
 
     await _cleanup_expired_sessions_on_startup()
     await _sweep_sync_tombstones_on_startup()
+    await _sweep_unused_attachments_on_startup()
     _warn_if_auth_rate_limit_is_global()
     await _warn_if_provider_keys_are_undecryptable()
     await _ensure_object_storage()
@@ -160,6 +176,16 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         name="sync-tombstone-sweeper",
     )
 
+    # 孤儿附件（上传成功但从未发送）没有界面可删，只能靠时间驱动回收。
+    stop_attachments = asyncio.Event()
+    attachment_task = asyncio.create_task(
+        run_attachment_sweeper(
+            stop_attachments,
+            retention_hours=settings.attachment_orphan_retention_hours,
+        ),
+        name="attachment-sweeper",
+    )
+
     try:
         yield
     finally:
@@ -168,10 +194,16 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         stop_reaper.set()
         # 墓碑回收只是几条 SQL，不涉及外部 provider：等不到就直接取消，不给停机加延迟。
         stop_tombstones.set()
+        stop_attachments.set()
         try:
             await asyncio.wait_for(tombstone_task, timeout=5)
         except (asyncio.TimeoutError, asyncio.CancelledError):
             tombstone_task.cancel()
+        try:
+            # 一轮回收最多删 200 个对象；停机只等 5 秒，等不到就取消（下一轮重来）。
+            await asyncio.wait_for(attachment_task, timeout=5)
+        except (asyncio.TimeoutError, asyncio.CancelledError):
+            attachment_task.cancel()
         try:
             # 等当前这一轮回收跑完（通常 <5s）：正在销毁的机器不能被半路取消，否则租约停在
             # `destroying`，要等 15 分钟才能被重抢。上限 15s 是为了和 `docker-compose.yml` 的
@@ -315,6 +347,13 @@ _API_TAGS = [
     {
         "name": "chat",
         "description": "模型列表、SSE 对话与标题生成。`POST /api/chat` 返回 `text/event-stream`。",
+    },
+    {
+        "name": "attachments",
+        "description": (
+            "聊天附件：上传原件到对象存储、按 id 读取。附件是用户私有的，下载按 "
+            "`(id, user_id)` 鉴权；聊天请求里只引用 id。"
+        ),
     },
     {
         "name": "capabilities",
@@ -482,6 +521,7 @@ def create_app() -> FastAPI:
     app.add_middleware(SecurityHeadersMiddleware, hsts=settings.auth_cookie_secure)
 
     app.include_router(auth_router)
+    app.include_router(attachments_router)
     app.include_router(api_router)
     app.include_router(capabilities_router)
     app.include_router(sandbox_router)

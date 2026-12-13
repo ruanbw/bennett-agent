@@ -121,6 +121,27 @@ CREATE TABLE IF NOT EXISTS message (
 -- 不再建 ix_message_conversation：uq_message_conversation_seq 已给出同列的 btree。
 CREATE INDEX IF NOT EXISTS ix_message_pull ON message (user_id, version);
 
+CREATE TABLE IF NOT EXISTS attachment (
+    id           UUID         NOT NULL PRIMARY KEY,
+    user_id      UUID         NOT NULL REFERENCES "user" (id) ON DELETE CASCADE,
+    filename     VARCHAR(200) NOT NULL,
+    content_type VARCHAR(100) NOT NULL,
+    -- 取值见 app/db/models/attachment.py:ATTACHMENT_KINDS。拼错会让图片被当文本内联。
+    kind         VARCHAR(16)  NOT NULL,
+    size_bytes   BIGINT       NOT NULL,
+    -- 上传时算好的上下文 token 估算：预检不能为了估 token 先把图片从对象存储拉下来。
+    token_estimate INTEGER    NOT NULL,
+    -- 对象键由服务端生成（attachments/<user_id>/<uuid>），文件名永远不进键。
+    storage_key  VARCHAR(512) NOT NULL UNIQUE,
+    created_at   TIMESTAMPTZ  NOT NULL DEFAULT now(),
+    -- 第一次被聊天请求引用时写入；NULL = 上传后从未发送的孤儿，由回收循环清理。
+    used_at      TIMESTAMPTZ,
+    CONSTRAINT ck_attachment_kind CHECK (kind IN ('image', 'text'))
+);
+CREATE INDEX IF NOT EXISTS ix_attachment_user_created ON attachment (user_id, created_at);
+-- 回收形状：WHERE used_at IS NULL AND created_at < cutoff（见 db/maintenance.py）
+CREATE INDEX IF NOT EXISTS ix_attachment_gc ON attachment (created_at) WHERE used_at IS NULL;
+
 CREATE TABLE IF NOT EXISTS sandbox_lease (
     id               VARCHAR(64)  NOT NULL PRIMARY KEY,
     user_id          UUID         NOT NULL REFERENCES "user" (id) ON DELETE CASCADE,
