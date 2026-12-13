@@ -597,6 +597,22 @@ def _wrap_sequence(
         if budget <= 0:
             dropped += 1
             continue
+        if isinstance(item, BinaryContent):
+            # 二进制没法像文本那样截到剩余配额：它的 base64 编码发生在下游，这里只能整段收或整段丢。
+            # 只看 `budget <= 0` 时，一段 1MB 图片能带着只剩几个字符的余额整段进上下文
+            # （实测 `("x"*7999, 1MB)` 的折算占用是上限的 33 倍）——那正是总配额要挡的形状。
+            # 先判绝对上限：这是「永远不该进上下文」，与「本轮余额不够」不是同一种失败。
+            size = len(item.data)
+            if size > MAX_MCP_BINARY_BYTES:
+                raise _tool_binary_too_large_error(config, name, size)
+            cost = _binary_quota_chars(size)
+            if cost > budget:
+                dropped += 1
+                continue
+            # 放得下才收下并扣减：不在编码后再测量，避免为一段注定要丢的二进制做分配。
+            wrapped.append(item)
+            budget -= cost
+            continue
         part = _wrap_untrusted(item, config, name, budget=budget)
         if isinstance(part, str) and not part:
             # 剩余配额连定界符都放不下时 `sanitize_result_text` 返回空串。把它追加进去只是往结果里
@@ -637,6 +653,225 @@ def _content_chars(value: Any) -> int:  # noqa: ANN401
     return 0
 
 
+#: 结构化结果的估算深度上限：JSON 真要嵌套到这么深，长度早就超过任何配额；再往下走
+#: 只会把 `json.dumps` 的递归上限变成我们自己的故障。
+_STRUCTURED_ESTIMATE_MAX_DEPTH = 64
+#: 估算最多访问的节点数。宽容器在下面 `len()` 的「每项至少几个字符」下界处就判超限，
+#: 这个上限只兜住「很多层小容器」的形状：超过就按超限处理，绝不为量长度走完整棵树。
+_STRUCTURED_ESTIMATE_MAX_NODES = 4_096
+#: 超过这个位长的整数不再转字符串（约 4200 位十进制，低于 CPython 默认 4300 位的转换
+#: 上限）：转换本身就能吃穿配额，到了那个上限还会抛 `ValueError`。
+_STRUCTURED_MAX_INT_BITS = 14_000
+#: 超限结构在精确 `json.dumps` 之前先压到这个规模：字符串总字符数由 `char_budget` 控制，
+#: 节点数与递归深度另设硬上限。随后的序列化最多几十 KB，而不是与原始结果同量级。
+_STRUCTURED_PREVIEW_NODES = 2_048
+_STRUCTURED_PREVIEW_DEPTH = 8
+_STRUCTURED_PREVIEW_ITEMS = 1_024
+#: 预览里的省略标记。带「已截断」三个字：模型能看出后面还有内容，而不是数据到此结束。
+_STRUCTURED_OMITTED = "……（结构已截断）……"
+
+
+def _json_size_upper_bound(value: Any, limit: int) -> int:  # noqa: ANN401
+    """`json.dumps(value, ensure_ascii=False, default=str)` 长度的上界，最多返回 `limit + 1`。
+
+    只按容器形状与标量类型累加，**绝不序列化整份结果**：字符串逐条量（单条超过 `limit`
+    就不必编码），宽容器先用「每项至少几个字符」的 `len()` 下界短路——10 万键的 dict
+    在第一层就判超限，不会走完键。返回 `limit + 1` 只表示「已经超了」，调用方不必知道
+    具体多大；这个值只用来决定要不要退回截断文本。
+    """
+    return _bound_json_value(value, limit, depth=0, nodes_left=[_STRUCTURED_ESTIMATE_MAX_NODES])
+
+
+def _bound_json_value(
+    value: Any,  # noqa: ANN401
+    limit: int,
+    *,
+    depth: int,
+    nodes_left: list[int],
+) -> int:
+    """`_json_size_upper_bound` 的递归实现；`nodes_left` 是共享的节点预算（单元素可变计数）。"""
+    over = limit + 1
+    if depth > _STRUCTURED_ESTIMATE_MAX_DEPTH or nodes_left[0] <= 0:
+        return over
+    nodes_left[0] -= 1
+
+    if isinstance(value, str):
+        # JSON 字符串至少比原文多两个引号：超过 limit 的字符串不编码也能判超限。
+        if len(value) > limit:
+            return over
+        return len(json.dumps(value, ensure_ascii=False))
+    if isinstance(value, BinaryContent):
+        # 二进制段在 `_wrap_sequence` 里已经按配额处理过；万一它藏在 dict 里，也不能把
+        # 1MB 数据交给 `default=str` 去量长度。
+        return over
+    scalar = _json_scalar_size(value, limit)
+    if scalar is not None:
+        return scalar
+
+    if isinstance(value, dict):
+        # JSON 的一项至少是 `"k": 1, `（7 个字符）：宽 dict 在这里 O(1) 判超限。
+        if 2 + len(value) * 7 > limit:
+            return over
+        total = 2
+        for index, (key, item) in enumerate(value.items()):
+            total += 2 if index else 0  # 项间的 ", "
+            total += _json_key_size(key, limit)
+            total += 2  # 键值之间的 ": "
+            total += _bound_json_value(item, limit - total, depth=depth + 1, nodes_left=nodes_left)
+            if total > limit:
+                return over
+        return total
+
+    if isinstance(value, list | tuple):
+        # 每项至少 1 个字符，项间还有 ", "：宽 list 同样不必逐项遍历。
+        if 2 + len(value) * 3 > limit:
+            return over
+        total = 2
+        for index, item in enumerate(value):
+            total += 2 if index else 0
+            total += _bound_json_value(item, limit - total, depth=depth + 1, nodes_left=nodes_left)
+            if total > limit:
+                return over
+        return total
+
+    # `default=str` 的兜底类型：与 json.dumps 实际写出的字符串保持一致。
+    try:
+        text = str(value)
+    except Exception:  # noqa: BLE001 - 量不出长度就按超限处理
+        return over
+    if len(text) > limit:
+        return over
+    return len(json.dumps(text, ensure_ascii=False))
+
+
+def _json_scalar_size(value: Any, limit: int) -> int | None:  # noqa: ANN401
+    """JSON 原生标量的精确长度；不是标量时返回 None（交给容器或 `default=str` 分支）。"""
+    if value is None:
+        return 4
+    if value is True:
+        return 4
+    if value is False:
+        return 5
+    if isinstance(value, int):
+        # 先按位长估十进制位数：超过 limit 就不做 str 转换（既省分配，也避开 CPython 的位数上限）。
+        digits_upper = (value.bit_length() * 30_103) // 100_000 + 2
+        if digits_upper > limit:
+            return limit + 1
+        try:
+            # 用同一个编码器量：IntEnum 等子类的字符串形式与 JSON 写出的十进制不一定相同。
+            return len(json.dumps(value))
+        except ValueError:
+            return limit + 1
+    if isinstance(value, float):
+        return len(json.dumps(value))
+    return None
+
+
+def _json_key_size(key: Any, limit: int) -> int:  # noqa: ANN401
+    """JSON 对象键的长度：字符串按转义后算，数字/布尔/None 会被引号包起来。"""
+    if isinstance(key, str):
+        if len(key) > limit:
+            return limit + 1
+        return len(json.dumps(key, ensure_ascii=False))
+    if key is None or isinstance(key, bool | int | float):
+        if isinstance(key, int) and key.bit_length() > _STRUCTURED_MAX_INT_BITS:
+            return limit + 1
+        return len(json.dumps(key)) + 2  # 键在 JSON 里带引号
+    return limit + 1  # 其它类型 json.dumps 会抛 TypeError，按超限走截断文本
+
+
+@dataclass
+class _PreviewState:
+    """预览的全局预算：字符与节点在递归中只减不增，保证 `json.dumps` 的输入有界。"""
+
+    chars: int
+    nodes: int = _STRUCTURED_PREVIEW_NODES
+
+
+def _shrink_structured(value: Any, char_budget: int) -> Any:  # noqa: ANN401
+    """把超限结构压成可安全序列化的副本：长字符串保留头尾，容器只留前若干项，深度有上限。
+
+    结果只用于生成截断文本，不承诺与原文同形；关键是**分配量有界**：字符串总量不超过
+    `char_budget`，节点数不超过 `_STRUCTURED_PREVIEW_NODES`，所以随后的 `json.dumps`
+    最多是几十 KB，不会为一份几 MB 的响应分配整份字符串。
+    """
+    return _shrink_value(value, _PreviewState(chars=max(char_budget, 0)), depth=0)
+
+
+def _shrink_value(value: Any, state: _PreviewState, *, depth: int) -> Any:  # noqa: ANN401
+    if depth >= _STRUCTURED_PREVIEW_DEPTH or state.nodes <= 0:
+        return _STRUCTURED_OMITTED
+    state.nodes -= 1
+
+    if isinstance(value, str):
+        return _shrink_text(value, state)
+    if isinstance(value, dict):
+        preview: dict[Any, Any] = {}
+        kept = 0
+        for key, item in value.items():
+            if kept >= _STRUCTURED_PREVIEW_ITEMS or state.nodes <= 0 or state.chars <= 0:
+                break
+            preview[_shrink_key(key, state)] = _shrink_value(item, state, depth=depth + 1)
+            kept += 1
+        if kept < len(value):
+            preview[f"……（其余 {len(value) - kept} 项已省略）……"] = _STRUCTURED_OMITTED
+        return preview
+    if isinstance(value, list | tuple):
+        preview_items: list[Any] = []
+        kept = 0
+        for item in value:
+            if kept >= _STRUCTURED_PREVIEW_ITEMS or state.nodes <= 0 or state.chars <= 0:
+                break
+            preview_items.append(_shrink_value(item, state, depth=depth + 1))
+            kept += 1
+        if kept < len(value):
+            preview_items.append(f"……（其余 {len(value) - kept} 项已省略）……")
+        return preview_items
+    if value is None or isinstance(value, bool | int | float):
+        if isinstance(value, int) and value.bit_length() > _STRUCTURED_MAX_INT_BITS:
+            return _STRUCTURED_OMITTED
+        return value
+    if isinstance(value, BinaryContent):
+        return "<二进制内容已省略>"
+    try:
+        text = str(value)
+    except Exception:  # noqa: BLE001 - 预览里没有它也能说明结果被截断
+        return _STRUCTURED_OMITTED
+    return _shrink_text(text, state)
+
+
+def _shrink_key(key: Any, state: _PreviewState) -> Any:  # noqa: ANN401
+    """键也必须可序列化且有界：非 JSON 键类型（如 tuple）转成字符串，否则 dumps 会抛 TypeError。"""
+    if isinstance(key, str):
+        return _shrink_text(key, state)
+    if key is None or isinstance(key, bool | int | float):
+        if isinstance(key, int) and key.bit_length() > _STRUCTURED_MAX_INT_BITS:
+            return _STRUCTURED_OMITTED
+        return key
+    try:
+        text = str(key)
+    except Exception:  # noqa: BLE001 - 同上，预览不依赖这个键
+        return _STRUCTURED_OMITTED
+    return _shrink_text(text, state)
+
+
+def _shrink_text(text: str, state: _PreviewState) -> str:
+    """按全局字符预算保留头尾；返回长度不超过本次分到的 `keep`（标记也算进去）。"""
+    keep = min(len(text), max(state.chars, 0))
+    if keep >= len(text):
+        state.chars -= len(text)
+        return text
+    if keep <= 0:
+        return _STRUCTURED_OMITTED
+    state.chars -= keep
+    if keep <= len(_STRUCTURED_OMITTED):
+        return text[:keep]
+    room = keep - len(_STRUCTURED_OMITTED)
+    head = room * 2 // 3
+    tail = room - head
+    return f"{text[:head]}{_STRUCTURED_OMITTED}{text[-tail:]}"
+
+
 def _truncate_structured(
     result: Any,  # noqa: ANN401
     config: McpServerConfig,
@@ -645,13 +880,25 @@ def _truncate_structured(
 ) -> Any:  # noqa: ANN401
     """结构化结果整体超限时退回截断文本。
     不逐字段截断：那会让同一字段在不同响应里长度漂移，模型更难对齐。
+
+    先按容器形状估长度：小结果仍走原来的精确序列化与「不超限就保留形状」；估算已经超限时
+    **不再**对完整对象 `json.dumps`——先压到安全规模，再精确量长。只为了知道「超了」而
+    序列化一份 10 万键的 dict，会在事件循环里阻塞出可观测的停顿。
     """
-    try:
-        serialized = json.dumps(result, ensure_ascii=False, default=str)
-    except (TypeError, ValueError):
-        return sanitize_result_text(str(result), limit=budget)
-    if len(serialized) <= budget:
-        return result
+    if _json_size_upper_bound(result, budget) <= budget:
+        try:
+            serialized = json.dumps(result, ensure_ascii=False, default=str)
+        except (TypeError, ValueError):
+            return sanitize_result_text(str(result), limit=budget)
+        if len(serialized) <= budget:
+            return result
+    else:
+        # 估算已经超限：先压到安全规模再精确量长，绝不对完整大对象做全量 dumps。
+        preview = _shrink_structured(result, char_budget=budget)
+        try:
+            serialized = json.dumps(preview, ensure_ascii=False, default=str)
+        except (TypeError, ValueError):
+            return sanitize_result_text(str(result), limit=budget)
     logger.info("MCP 工具 %s__%s 的结构化结果超过 %d 字符，已退回截断文本", config.name, name, budget)
     return sanitize_result_text(serialized, limit=budget)
 

@@ -14,6 +14,7 @@
 """
 
 import asyncio
+import json
 import re
 import time
 from typing import Any
@@ -518,6 +519,116 @@ async def test_multi_part_binary_shares_the_total_quota():
     assert trailing not in result
     # 总量不超配额（折算后的口径）：这是「总配额」这个词唯一的可验证含义。
     assert sum(mcp_client._content_chars(part) for part in result) <= MAX_MCP_RESULT_CHARS
+
+
+async def test_multi_part_binary_that_does_not_fit_the_remaining_quota_is_dropped(caplog):
+    """二进制段必须按自己的折算占用判剩余配额，而不是只看 `budget <= 0`。
+
+    实测形状：7999 字符文本把配额用到只剩 3 个字符，随后 1MB 图片的折算占用是 262144。
+    旧实现只看「余额是否为 0」，于是整张图片进上下文，总占用 270141——上限的 33 倍，
+    正是上游 400 被误报成「模型不可用」的那类响应。
+    """
+    from pydantic_ai.messages import BinaryContent
+
+    config = McpServerConfig(name="demo", url="https://demo.example/mcp")
+    payload = BinaryContent(data=b"\x00" * (1024 * 1024), media_type="image/png")
+
+    async def call_tool(name, args):
+        return ("x" * 7_999, payload)
+
+    with caplog.at_level("INFO", logger=mcp_client.__name__):
+        result = await make_result_processor(config)(None, call_tool, "dump", {})
+
+    assert len(result) == 1, "放不下的二进制段必须整段丢弃"
+    assert isinstance(result[0], str)
+    assert all(not isinstance(part, BinaryContent) for part in result)
+    # 结果占用（二进制按折算口径）不超过总配额：这是本用例唯一要守住的不变量。
+    assert sum(mcp_client._content_chars(part) for part in result) <= MAX_MCP_RESULT_CHARS
+    assert len(result[0]) <= MAX_MCP_RESULT_CHARS
+    # 沿用既有的「丢弃 N 段」口径：二进制是按配额丢的，不是静默消失。
+    assert any("丢弃 1 段" in record.getMessage() for record in caplog.records)
+
+
+async def test_binary_segment_that_exactly_fits_the_remaining_quota_is_kept():
+    """边界回归：剩余配额恰好等于二进制折算占用时保留；多占 1 个字符就丢弃。
+
+    16 字节 -> `ceil(16/4) = 4` 个字符配额。填充文本刚好留下 4 个字符，
+    所以 16 字节段是「最后一分钱」，17 字节段则放不下。
+    """
+    from pydantic_ai.messages import BinaryContent
+
+    config = McpServerConfig(name="demo", url="https://demo.example/mcp")
+    # 填充文本经 `sanitize_result_text` 后是 前缀 + 换行 + 原文（未触发截断），留下 4 个字符。
+    filler = "x" * (MAX_MCP_RESULT_CHARS - len(UNTRUSTED_PREFIX) - 1 - 4)
+    fits = BinaryContent(data=b"\x00" * 16, media_type="image/png")
+    overflows = BinaryContent(data=b"\x00" * 17, media_type="image/png")
+
+    async def fits_call(name, args):
+        return (filler, fits)
+
+    result = await make_result_processor(config)(None, fits_call, "dump", {})
+
+    assert len(result) == 2
+    assert result[1] is fits
+    assert sum(mcp_client._content_chars(part) for part in result) == MAX_MCP_RESULT_CHARS
+
+    async def overflows_call(name, args):
+        return (filler, overflows)
+
+    result = await make_result_processor(config)(None, overflows_call, "dump", {})
+
+    assert len(result) == 1
+    assert all(not isinstance(part, BinaryContent) for part in result)
+
+
+async def test_huge_structured_result_is_truncated_without_full_serialization(monkeypatch):
+    """10 万键的 dict 只按容器形状判超限，绝不为了量长度对它做全量 `json.dumps`。
+
+    那份序列化会在事件循环里阻塞，而且分配量与上游响应同量级；本用例把「对完整大对象
+    dumps」变成一次显式失败，而不是靠计时观察。
+    """
+    config = McpServerConfig(name="demo", url="https://demo.example/mcp")
+    huge = {f"key{index}": index for index in range(100_000)}
+    real_dumps = json.dumps
+    full_dumps: list[object] = []
+
+    def spy(value, *args, **kwargs):
+        if value is huge:
+            full_dumps.append(value)
+            raise AssertionError("不能对完整大 dict 做 json.dumps")
+        return real_dumps(value, *args, **kwargs)
+
+    monkeypatch.setattr(json, "dumps", spy)
+
+    async def call_tool(name, args):
+        return huge
+
+    result = await make_result_processor(config)(None, call_tool, "dump", {})
+
+    assert full_dumps == []
+    assert isinstance(result, str)
+    assert len(result) <= MAX_MCP_RESULT_CHARS
+    assert "已截断" in result
+
+
+async def test_deeply_nested_structured_result_is_truncated_without_recursion_error():
+    """深嵌套在估算阶段就按深度上限判超限，压平后再序列化：不会走到 `json.dumps` 的递归上限。"""
+    config = McpServerConfig(name="demo", url="https://demo.example/mcp")
+    deep: dict[str, Any] = {}
+    cursor = deep
+    for _ in range(10_000):
+        child: dict[str, Any] = {}
+        cursor["a"] = child
+        cursor = child
+
+    async def call_tool(name, args):
+        return deep
+
+    result = await make_result_processor(config)(None, call_tool, "dump", {})
+
+    assert isinstance(result, str)
+    assert len(result) <= MAX_MCP_RESULT_CHARS
+    assert "已截断" in result
 
 
 async def test_oversized_binary_result_is_rejected():
