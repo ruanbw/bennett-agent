@@ -33,6 +33,14 @@ async def verify_schema_at_head() -> None:
     # SQLAlchemy 的 text() 走预处理语句，一次只能一条命令；这里逐句执行。
     statements = [s.strip() for s in init_sql_text().split(";") if s.strip()]
     async with engine.begin() as connection:
+        # 把当前环境名交给 SQL（`current_setting('bennett.app_env')`）。init.sql 末尾的开发
+        # 默认账号靠它判断要不要播种：生产级环境下那条 INSERT 命中不了 WHERE。
+        # `set_config(..., true)` 的第三个参数是 is_local——随事务结束自动失效，不会顺着
+        # 连接池把「development」带到下一个拿这条连接的请求里。
+        await connection.execute(
+            text("SELECT set_config('bennett.app_env', :app_env, true)"),
+            {"app_env": settings.app_env},
+        )
         for statement in statements:
             await connection.execute(text(statement))
 
