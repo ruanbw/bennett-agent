@@ -17,11 +17,17 @@ HttpOnly Cookie 会话。这页给的是接口面的契约与约定：路径、�
 
 | 方法 | 路径 | 认证 | 限流 | 说明 |
 | --- | --- | --- | --- | --- |
-| POST | `/api/auth/register` | 无 | IP 桶 | 邮箱 + 密码（≥8 位）。恒返回 202，不泄露邮箱是否存在 |
-| POST | `/api/auth/login` | 无 | IP 桶 | **表单编码**（`username` / `password`），成功 204 + Set-Cookie |
+| POST | `/api/auth/register` | 无 | IP 桶 | 邮箱 + 密码（12–128 位）。恒返回 202，不泄露邮箱是否存在 |
+| POST | `/api/auth/login` | 无 | IP 桶 | **表单编码**（`username` / `password`），成功 204 + Set-Cookie；启用两步验证时回 200 `{mfa_required, mfa_token}`，不发 cookie |
 | POST | `/api/auth/logout` | Cookie | 无 | 删服务端会话行并清 cookie。需有效会话，重复调用返回 401，客户端按 401 视为已登出 |
 | GET | `/api/auth/me` | Cookie | 无 | 当前用户（含 `role`），前端用它判登录态 |
 | POST | `/api/auth/change-password` | Cookie | 账号桶 | 校验当前密码；成功后该账号全部会话立即失效 |
+| POST | `/api/auth/reset-password` | 无 | IP 桶 | 凭管理员签发的一次性令牌设置新密码；成功后全部会话失效，已启用的 MFA 一并关闭 |
+| POST | `/api/auth/step-up` | Cookie | 账号桶 | 再输当前密码换近期凭据（`execute` / `manage` / `dangerous` 权限求交用），默认 300 秒 |
+| POST | `/api/auth/mfa/setup` | Cookie | 账号桶 | 生成待确认 TOTP secret，回 `{secret, otpauth_uri}`；已启用 409 |
+| POST | `/api/auth/mfa/confirm` | Cookie | 账号桶 | 用六位验证码确认启用；码错 400，未 setup 400 |
+| POST | `/api/auth/mfa/disable` | Cookie | 账号桶 | 当前密码 + 验证码双因子确认后关闭 |
+| POST | `/api/auth/mfa/verify` | 无 | IP 桶 | 登录第二步：半程令牌 + 验证码换会话 cookie；一切失败统一 401 |
 
 注册时新账号角色固定为 `user`：没有任何请求参数能指定角色。
 管理员身份只能由 `scripts/seed_admin.py` 播种或由超管在后台授予。
