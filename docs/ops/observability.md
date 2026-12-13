@@ -192,6 +192,19 @@ tail -n 20 quality/runs/core-behavior/<run_id>/audit.jsonl
 | API Key 解不开 | 启动日志的 `API Key 解密失败` | 严重 |
 | 预算中断 | 报告里 `report.config.partial` 为 true | 严重（结论不可用） |
 
+## 告警规则示例
+
+`docs/ops/alert-rules.yaml` 是给外部 Prometheus 的告警规则示例（拷到 Prometheus 的 `rule_files` 并重载后生效；本仓库运行时不加载它，仓库里也没有 Prometheus/Alertmanager 部署件）。阈值与持续时间是可商榷的示例值，按现场流量校准——比率类规则在低流量实例上噪声很大，上线前先看一段真实速率再定。
+
+指标前提与上文「指标端点」同一组约束：`/api/metrics` 需 `METRICS_ENABLED=true` 才有数据，且它是免登录端点（默认关闭、关闭时 404），开了就要用反向代理把它挡在内网或白名单后面。指标是进程内的：重启归零、多实例各一份，`rate()` / `increase()` 已处理计数器重置，跨实例需按 job/instance 聚合。
+
+文件里活动规则都只用仓库真实产出的指标，每条上方注释标注出处（指标名常量与打点位置）：`http_requests_total{status="5xx"}` 的 5xx 错误率、`redis_unavailable_total` 的增长、`model_upstream_errors_total` 的速率，以及一条走外部 blackbox_exporter 探测 `/health/ready` 的就绪规则（`probe_success` 是 blackbox 的指标，不是本应用的；它只覆盖回 503 的情况，整体 `degraded` 时仍是 200，覆盖不到）。
+
+两个事项仓库里尚无对应指标，规则文件只以注释呈现缺口、不写能跑的假规则：
+
+- **密钥解不开**：`/health/ready` 的 `provider_keys` 项解不开时回 `{"status": "degraded", "reason": "undecryptable", "providers_undecryptable": N}`，整体仍是 degraded/200，所以状态码探针测不出、Prometheus 也不能直读 JSON。接法是用外部 json_exporter 把 `.provider_keys.providers_undecryptable` 映射成 gauge（示例名 `bennett_provider_keys_undecryptable`，由 exporter 产出，不是本应用的指标），校准后再启用注释里那条规则；细节见规则文件末尾注释。
+- **沙箱销毁失败 / 回收积压**：无回收指标，只有日志（`回收：销毁失败`、`租约卡在 provisioning` 与每轮回收汇总）。过渡期可用日志告警匹配这两个字串；规则文件注释里给了建议的将来指标名（`sandbox_destroy_failures_total` 等），须后端先在 `app/services/metrics.py` 登记并发射后再把规则转正。
+
 ## 相关源码
 
 - `app/api/ops.py`：三个运维端点
@@ -202,3 +215,4 @@ tail -n 20 quality/runs/core-behavior/<run_id>/audit.jsonl
 - `app/db/maintenance.py`：API Key 解密审计与过期会话清理
 - `quality/audit.py`：append-only 审计
 - `quality/runner/report.py`：JSON / HTML / verdicts 产物
+- `docs/ops/alert-rules.yaml`：外部 Prometheus 告警规则示例（仓库运行时不加载）

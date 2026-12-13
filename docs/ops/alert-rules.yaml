@@ -1,0 +1,143 @@
+# 本文件的身份：给外部 Prometheus 的告警规则**示例**——把它拷到 Prometheus 的
+# rule_files 目录（或配置管理里对应的路径）并重载 Prometheus 后生效；本仓库运行时
+# 不加载它（仓库里没有 Prometheus/Alertmanager 部署件），也不存在自动同步机制。
+#
+# 前提条件（缺了任何一条，下面的规则都不会有数据、不会触发）：
+#   1. Prometheus 抓取本服务 /api/metrics，且部署侧已开 METRICS_ENABLED=true。
+#      该端点免登录，须挡在内网或反代白名单之后，见 docs/ops/observability.md「指标端点」。
+#   2. probe 组规则另需外部 blackbox_exporter 探测 /health/ready（配置示例在该组注释里）；
+#      probe_success / probe_http_code 是 blackbox 产出的指标，不是本应用产出。
+#
+# 阈值与持续时间（for）都是可商榷的示例值，按现场流量校准：比率类规则在低流量实例上
+# 噪声很大（如 5xx 规则），上线前先看一周真实速率再定阈值，不要照抄。
+#
+# 指标是进程内计数：重启归零、多实例各一份（见 docs/ops/observability.md「指标端点」），
+# rate()/increase() 会处理计数器重置；跨多实例时按 job/instance 用 sum 或 sum by 聚合，
+# 单实例数字只代表它自己处理的那部分流量（指标端点本身有 per-metric 序列上限，
+# 超限记 metrics_series_dropped_total，规则触发异常时顺带看它一眼）。
+#
+# 每条规则上方的注释写明它用到的指标与出处（文件:行）；仓库里查不到真实指标的事项
+# （密钥解不开、沙箱回收失败）只以注释呈现缺口与接法，不写成能跑的规则——假装能跑的
+# 规则比没有规则更危险，它会让人以为「没告警就是没问题」。
+
+groups:
+  - name: bennett-http
+    rules:
+      # 出处：http_requests_total。名字常量在 app/services/metrics.py:191
+      # （HTTP_REQUESTS_TOTAL）；每次响应后在 app/observability.py:191-196 计数，
+      # 标签为 method / route（路由模板）/ status（状态码百位分类，如 5xx）。
+      # status 分类见 app/observability.py:200-207：0（响应前断开）记 none，
+      # 不混进 5xx；未捕获异常强制记 5xx，所以服务端真出 500 时这里看得见。
+      # /health*、/api/metrics 与 OPTIONS 预检不计入（docs/ops/observability.md 指标清单）。
+      - alert: BennettHigh5xxRate
+        expr: 'sum(rate(http_requests_total{status="5xx"}[5m])) / sum(rate(http_requests_total[5m])) > 0.05'
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "HTTP 5xx 错误率升高"
+          description: "先按 route 拆 http_requests_total{status=\"5xx\"} 定位是哪个端点在 500，再用日志里同时段的未处理异常（带 error_id）查根因；实例流量很小的时候先确认速率的绝对量级再下判断，比率可能只是噪声。"
+
+  - name: bennett-redis
+    rules:
+      # 出处：redis_unavailable_total。字面量写在 app/services/redis_client.py:66
+      # （warn_throttled 里，是 metrics.py 集中口径的唯一例外，见
+      # docs/ops/observability.md「指标清单」开头）。标签 reason 是稳定标识
+      # （redis_client.py:59-66），当前调用点包括 rate_limit（如
+      # app/services/rate_limit/inflight.py:93、limiter.py 的限流路径）、
+      # search_cache（app/tools/tavily_cache.py:114 等）、step_up
+      # （app/services/step_up.py:73）、approval_token
+      # （app/services/approval_token.py:249）。
+      # 语义：Redis 不可用时的降级计数，只增不减，所以用 increase 窗口判「在增长」。
+      - alert: BennettRedisUnavailableIncreasing
+        expr: 'sum(increase(redis_unavailable_total[5m])) > 0'
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Redis 不可用降级计数在增长"
+          description: "查 Redis 本身连通性、超时与多套部署的 REDIS_KEY_PREFIX 是否撞车。降级期间限流退回进程内计数（实际配额按实例数放大）、搜索缓存按未命中处理，数据本身无损；恢复连通后计数停止增长即可，无需回滚。"
+
+  - name: bennett-model
+    rules:
+      # 出处：model_upstream_errors_total。名字常量在 app/services/chat_service.py:145
+      # （MODEL_UPSTREAM_ERRORS_TOTAL），终态打点在同文件 :906-910，标签为
+      # provider（提供商名）与 status_class；status_class 是有限集合
+      # 4xx/5xx/timeout/transport/pool/other（chat_service.py:143-144 的注释与
+      # app/services/upstream_errors.py:161-181 的实现）。注意 pool 是本地连接池
+      # 超时、不是上游故障（upstream_errors.py:169-176），需要纯上游口径时可加
+      # status_class!~"pool"。本规则按绝对速率判（示例阈值 0.1/s ≈ 6 次/分钟持续），
+      # 因为仓库没有「上游请求尝试总数」这个分母指标可算失败率。
+      - alert: BennettModelUpstreamErrorsHigh
+        expr: 'sum(rate(model_upstream_errors_total[5m])) > 0.1'
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "模型上游错误速率升高"
+          description: "按 provider 与 status_class 拆分定位：4xx 多为 key 或请求参数问题，timeout/transport 多为网络或上游可用性，pool 是本机连接池耗尽而非上游故障；同时看 model_fallbacks_total（app/services/metrics.py:210）是否已在切换备用模型、切换后是否恢复。"
+
+  - name: bennett-probe
+    rules:
+      # 出处（外部组件）：probe_success / probe_http_code 由 blackbox_exporter 产出，
+      # 不是本应用指标。前提是部署侧已有 blackbox_exporter 并按如下方式（片段，按其
+      # 版本的官方配置校准）探测 /health/ready，job 名与下面的 expr 对齐：
+      #   scrape_configs:
+      #     - job_name: bennett-ready
+      #       metrics_path: /probe
+      #       params:
+      #         module: [http_2xx]
+      #       static_configs:
+      #         - targets: ["http://<app 可达地址>:8000/health/ready"]
+      # 覆盖范围：/health/ready（app/api/ops.py:68-99）在 required 依赖失败时回 503
+      # （同文件 :90-93），其余降级仍回 200（:94-95）——所以本规则只抓得到 503/超时，
+      # 抓不到 degraded：包括 provider_keys 解不开，见文件末尾的缺口注释。
+      - alert: BennettReadinessProbeFailing
+        expr: 'probe_success{job="bennett-ready"} == 0'
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "就绪探针 /health/ready 探测失败（实例不就绪）"
+          description: "多半是当前必需依赖（默认 database）不可用：curl 一下 /health/ready 看 JSON 里哪一项 degraded/unavailable。注意探针 200 不等于全好——Redis、对象存储、provider_keys 降级时整体仍是 200/degraded，本规则覆盖不到，需另看上面各组与文件末尾注释。"
+
+# ---------------------------------------------------------------------------
+# 以下两条是现状缺口，暂时没有可运行的规则，只以注释呈现，不写进上面的 groups：
+# ---------------------------------------------------------------------------
+
+# 缺口一：提供商 API Key 解不开（providers_undecryptable）。
+# 现状指标：没有。/health/ready 的 provider_keys 项在解不开时返回
+#   {"status": "degraded", "reason": "undecryptable", "providers_undecryptable": <数量>}
+# （app/api/ops.py:128-142，具体计数在 :141），整体仍是 degraded + HTTP 200
+# （app/api/ops.py:94-95）。Prometheus 不能直读 JSON 端点，blackbox 只看状态码也
+# 测不出 200 里的降级——两条路都不能拿现有件直接写规则。
+# 推荐接法：用外部 json_exporter 抓 /health/ready，把 JSON 路径
+# provider_keys.providers_undecryptable 映射成一个 gauge（示例名
+# bennett_provider_keys_undecryptable——由 exporter 产出，不是本应用产出），
+# 配置语法随 json_exporter 版本而异，上线前按其官方文档校准后再启用下面这条
+# （注释态，本文件不生效）：
+#   - alert: BennettProviderKeysUndecryptable
+#     expr: bennett_provider_keys_undecryptable > 0
+#     for: 1m
+#     labels: {severity: critical}
+#     annotations:
+#       summary: "有提供商的 API Key 解不开（AUTH_SECRET 可能已更换）"
+#       description: "到管理后台逐个重新填写受影响提供商的密钥；不要指望重启恢复，AUTH_SECRET 换过之后旧密文永远解不开。启动日志里有逐个点名（见 docs/ops/observability.md「应用侧的 Key 解密自检」）。"
+# 临时手段：定期 curl /health/ready 人工核对，或对该 JSON 做日志/文本转换后再谈告警。
+
+# 缺口二：沙箱销毁失败 / 回收积压。
+# 现状指标：没有。仓库里没有沙箱回收方面的计数器或 gauge（通读
+# app/services/metrics.py 的指标清单与全仓 metrics.increment 调用点均无此类名），
+# 回收失败目前只有日志可查：app/services/sandbox/reaper.py 的
+# 「回收：销毁失败」（reaper.py:282）、「回收：租约卡在 provisioning」（:140）
+# 与每轮回收汇总日志（:142-151，含失败与残留计数）。
+# 过渡手段：用日志采集（如 Loki/文件采集）匹配「回收：销毁失败」与「租约卡在
+# provisioning」做告警；或推进后端先登记指标、再启用规则。建议的指标名（仅建议，
+# 后端实现前写进 expr 只会恒为空、永远不触发）：
+#   sandbox_destroy_failures_total{reason}  # counter：回收中销毁失败次数，
+#                                           # reason 取 destroy_error / timeout /
+#                                           # provisioning_stale 等有限值
+#   sandbox_destroy_failed_leases           # gauge：当前处于 destroy_failed 的
+#                                           # 租约数（一直占容量位的积压量）
+# 落地顺序：先在 app/services/metrics.py 登记名字并在 reaper.py 打点（与现有指标
+# 同处一地），再把规则加进上面的 groups 并在本注释注明出处行。

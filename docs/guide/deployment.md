@@ -259,21 +259,40 @@ docker compose logs -f app
 | 业务数据 | Postgres 卷 `bennett-postgres-data` | `pg_dump` |
 | 沙箱产物（workspace 归档与 `manifest.txt`） | 对象存储卷 `bennett-rustfs-data` / 外部 S3 桶 | 存储侧快照或 `aws s3 sync` 类工具 |
 
-Postgres 备份示例（服务名 `postgres`，库名与用户默认都是 `bennett`）：
+Postgres 备份用仓库脚本 `scripts/backup.sh`（在仓库根目录执行）：
 
 ```bash
-docker compose exec -T postgres pg_dump -U bennett -d bennett -Fc > bennett-$(date +%F).dump
+bash scripts/backup.sh              # 真备份：导出 + 生成校验 + 保留最近 BACKUP_KEEP 份（默认 14）
+bash scripts/backup.sh --dry-run    # 只打印将执行的命令与保留计划，不导出不删除
 ```
 
-恢复：
+脚本做的事：经 `docker compose exec -T postgres` 在 postgres 容器内以 `-U ${POSTGRES_USER:-bennett} -d ${POSTGRES_DB:-bennett}` 执行 `pg_dump -Fc`（脚本里不写任何密码，容器内身份与下面手动命令同一口径），写到 `backup/`（已在 `.gitignore` 中忽略）下带 UTC 时间戳的文件，如 `bennett-20261213T030000Z.dump`，并生成同名 `.sha256` 校验文件；只保留最近 `BACKUP_KEEP` 份 dump 连同各自的校验文件，更早的删除前逐条把路径打到日志。pg_dump 失败时非零退出且不做保留清理，旧备份原样不动。脚本只备份、不自动恢复，恢复是人手确认动作。定时跑法示例（crontab 一行，路径按部署机改）：
+
+```cron
+0 3 * * * cd /path/to/bennett-agent && bash scripts/backup.sh >> /var/log/bennett-backup.log 2>&1
+```
+
+等价手动写法（脚本内部那条命令的展开，服务名 `postgres`，库名与用户默认都是 `bennett`）：
+
+```bash
+docker compose exec -T postgres pg_dump -U bennett -d bennett -Fc > backup/bennett-$(date -u +%Y%m%dT%H%M%SZ).dump
+(cd backup && sha256sum -c bennett-<时间戳>.dump.sha256)   # macOS 用 shasum -a 256 -c
+```
+
+恢复步骤：
+
+1. **先在隔离库实测恢复**：建一个临时库（或临时 compose 项目），把 dump 恢复进去，确认能登录、能查历史会话、`/health/ready` 返回 200——这一步就是下方上线清单里「备份已验证过恢复」那一条的落地；没实测过的备份不能直接压到生产库上赌。
+2. **校验完整性**：`(cd backup && sha256sum -c bennett-<时间戳>.dump.sha256)`（macOS：`shasum -a 256 -c`），对不上就换另一份，不要继续恢复。
+3. 停应用、恢复、拉起：
 
 ```bash
 docker compose stop app
-docker compose exec -T postgres pg_restore -U bennett -d bennett --clean < bennett-2026-01-01.dump
+docker compose exec -T postgres pg_restore -U bennett -d bennett --clean --if-exists < backup/bennett-<时间戳>.dump
 docker compose --profile app up -d
+curl -s http://127.0.0.1:8000/health/ready
 ```
 
-`--clean` 会先 DROP 再重建对象，所以在跑的应用会看到表消失——先停 `app` 再恢复。恢复后确认 `/health/ready` 返回 200。
+`--clean` 会先 DROP 再重建对象，所以在跑的应用会看到表消失——正式恢复时先停 `app` 再恢复（第 1 步在隔离库里实测没有这条约束）。恢复后确认 `/health/ready` 返回 200。
 
 Redis 不需要备份：它存的是限流计数、缓存与会话热缓存，丢失只触发降级（限流退回进程内计数、缓存 miss、会话回源数据库）。
 
@@ -312,7 +331,7 @@ Redis 不需要备份：它存的是限流计数、缓存与会话热缓存，�
 - [ ] RustFS 的 `S3_ACCESS_KEY` / `S3_SECRET_KEY` 已换成随机值（默认值是公开的）
 - [ ] (`DATABASE_POOL_SIZE` + `DATABASE_MAX_OVERFLOW`) × 进程数 < Postgres `max_connections`
 - [ ] `REDIS_KEY_PREFIX` 与其它部署不冲突
-- [ ] Postgres 备份已配置并**验证过恢复**
+- [ ] Postgres 备份已配置（`scripts/backup.sh`）并**在隔离库实测过恢复**（见「备份」）
 - [ ] 前端静态产物已构建，`index.html` 不缓存，未知路径回落 `index.html`
 - [ ] `/health/ready` 返回 200，前端能登录并完成一轮对话
 
