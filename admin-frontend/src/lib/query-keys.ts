@@ -12,4 +12,12 @@ export const queryKeys = {
   providerPresets: ['admin', 'provider-presets'] as const,
   users: (params: { query: string; status: string; limit: number; offset: number }) =>
     ['admin', 'users', params] as const,
+  /**
+   * 系统配置目录（整份，六组一起）。
+   *
+   * 不做 `['admin', 'system-config', groupKey]` 那样的分片：保存/恢复默认改的是一项，而
+   * 索引是「一次请求拿全部分组」——分片之后一次写操作要失效几个前缀，还得保证它们同步，
+   * 反而更容易出现「切到另一组看到旧值」。
+   */
+  systemConfig: ['admin', 'system-config'] as const,
 };

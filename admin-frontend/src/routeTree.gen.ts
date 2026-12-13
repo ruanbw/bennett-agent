@@ -15,6 +15,8 @@ import { Route as authSignInRouteImport } from './routes/(auth)/sign-in'
 import { Route as AuthenticatedIndexRouteImport } from './routes/_authenticated/index'
 import { Route as AuthenticatedOverviewRouteImport } from './routes/_authenticated/overview'
 import { Route as AuthenticatedProvidersRouteImport } from './routes/_authenticated/providers'
+import { Route as AuthenticatedSystemConfigIndexRouteImport } from './routes/_authenticated/system-config/index'
+import { Route as AuthenticatedSystemConfigGroupRouteImport } from './routes/_authenticated/system-config/$group'
 import { Route as AuthenticatedUsersIndexRouteImport } from './routes/_authenticated/users/index'
 
 const AuthenticatedRouteRoute = AuthenticatedRouteRouteImport.update({
@@ -46,6 +48,18 @@ const AuthenticatedProvidersRoute = AuthenticatedProvidersRouteImport.update({
   path: '/providers',
   getParentRoute: () => AuthenticatedRouteRoute,
 } as any)
+const AuthenticatedSystemConfigIndexRoute =
+  AuthenticatedSystemConfigIndexRouteImport.update({
+    id: '/system-config/',
+    path: '/system-config/',
+    getParentRoute: () => AuthenticatedRouteRoute,
+  } as any)
+const AuthenticatedSystemConfigGroupRoute =
+  AuthenticatedSystemConfigGroupRouteImport.update({
+    id: '/system-config/$group',
+    path: '/system-config/$group',
+    getParentRoute: () => AuthenticatedRouteRoute,
+  } as any)
 const AuthenticatedUsersIndexRoute = AuthenticatedUsersIndexRouteImport.update({
   id: '/users/',
   path: '/users/',
@@ -58,6 +72,8 @@ export interface FileRoutesByFullPath {
   '/sign-in': typeof authSignInRoute
   '/overview': typeof AuthenticatedOverviewRoute
   '/providers': typeof AuthenticatedProvidersRoute
+  '/system-config/$group': typeof AuthenticatedSystemConfigGroupRoute
+  '/system-config/': typeof AuthenticatedSystemConfigIndexRoute
   '/users/': typeof AuthenticatedUsersIndexRoute
 }
 export interface FileRoutesByTo {
@@ -66,6 +82,8 @@ export interface FileRoutesByTo {
   '/overview': typeof AuthenticatedOverviewRoute
   '/providers': typeof AuthenticatedProvidersRoute
   '/': typeof AuthenticatedIndexRoute
+  '/system-config/$group': typeof AuthenticatedSystemConfigGroupRoute
+  '/system-config': typeof AuthenticatedSystemConfigIndexRoute
   '/users': typeof AuthenticatedUsersIndexRoute
 }
 export interface FileRoutesById {
@@ -76,14 +94,31 @@ export interface FileRoutesById {
   '/_authenticated/overview': typeof AuthenticatedOverviewRoute
   '/_authenticated/providers': typeof AuthenticatedProvidersRoute
   '/_authenticated/': typeof AuthenticatedIndexRoute
+  '/_authenticated/system-config/$group': typeof AuthenticatedSystemConfigGroupRoute
+  '/_authenticated/system-config/': typeof AuthenticatedSystemConfigIndexRoute
   '/_authenticated/users/': typeof AuthenticatedUsersIndexRoute
 }
 export interface FileRouteTypes {
   fileRoutesByFullPath: FileRoutesByFullPath
   fullPaths:
-    '/' | '/forbidden' | '/sign-in' | '/overview' | '/providers' | '/users/'
+    | '/'
+    | '/forbidden'
+    | '/sign-in'
+    | '/overview'
+    | '/providers'
+    | '/system-config/$group'
+    | '/system-config/'
+    | '/users/'
   fileRoutesByTo: FileRoutesByTo
-  to: '/forbidden' | '/sign-in' | '/overview' | '/providers' | '/' | '/users'
+  to:
+    | '/forbidden'
+    | '/sign-in'
+    | '/overview'
+    | '/providers'
+    | '/'
+    | '/system-config/$group'
+    | '/system-config'
+    | '/users'
   id:
     | '__root__'
     | '/_authenticated'
@@ -92,6 +127,8 @@ export interface FileRouteTypes {
     | '/_authenticated/overview'
     | '/_authenticated/providers'
     | '/_authenticated/'
+    | '/_authenticated/system-config/$group'
+    | '/_authenticated/system-config/'
     | '/_authenticated/users/'
   fileRoutesById: FileRoutesById
 }
@@ -145,6 +182,20 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AuthenticatedProvidersRouteImport
       parentRoute: typeof AuthenticatedRouteRoute
     }
+    '/_authenticated/system-config/': {
+      id: '/_authenticated/system-config/'
+      path: '/system-config'
+      fullPath: '/system-config/'
+      preLoaderRoute: typeof AuthenticatedSystemConfigIndexRouteImport
+      parentRoute: typeof AuthenticatedRouteRoute
+    }
+    '/_authenticated/system-config/$group': {
+      id: '/_authenticated/system-config/$group'
+      path: '/system-config/$group'
+      fullPath: '/system-config/$group'
+      preLoaderRoute: typeof AuthenticatedSystemConfigGroupRouteImport
+      parentRoute: typeof AuthenticatedRouteRoute
+    }
     '/_authenticated/users/': {
       id: '/_authenticated/users/'
       path: '/users'
@@ -159,6 +210,8 @@ interface AuthenticatedRouteRouteChildren {
   AuthenticatedOverviewRoute: typeof AuthenticatedOverviewRoute
   AuthenticatedProvidersRoute: typeof AuthenticatedProvidersRoute
   AuthenticatedIndexRoute: typeof AuthenticatedIndexRoute
+  AuthenticatedSystemConfigGroupRoute: typeof AuthenticatedSystemConfigGroupRoute
+  AuthenticatedSystemConfigIndexRoute: typeof AuthenticatedSystemConfigIndexRoute
   AuthenticatedUsersIndexRoute: typeof AuthenticatedUsersIndexRoute
 }
 
@@ -166,6 +219,8 @@ const AuthenticatedRouteRouteChildren: AuthenticatedRouteRouteChildren = {
   AuthenticatedOverviewRoute: AuthenticatedOverviewRoute,
   AuthenticatedProvidersRoute: AuthenticatedProvidersRoute,
   AuthenticatedIndexRoute: AuthenticatedIndexRoute,
+  AuthenticatedSystemConfigGroupRoute: AuthenticatedSystemConfigGroupRoute,
+  AuthenticatedSystemConfigIndexRoute: AuthenticatedSystemConfigIndexRoute,
   AuthenticatedUsersIndexRoute: AuthenticatedUsersIndexRoute,
 }
 

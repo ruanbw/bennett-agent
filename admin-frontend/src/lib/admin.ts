@@ -108,6 +108,66 @@ export interface ProviderTestResult {
   error: string | null;
 }
 
+/**
+ * 配置项的控件类型。
+ *
+ * `secret` 与 `str` 分成两种而不是靠 `is_secret` 一个标记：机密的 `value` 恒为 `null`、
+ * 只回掩码（`value_hint`），编辑必须走「弹窗输入新值」的独立流程。当成普通字符串渲染时
+ * 输入框是空的，管理员会以为密钥丢了，然后在「保存」里把密钥清空。
+ */
+export type SystemConfigKind = 'int' | 'float' | 'bool' | 'enum' | 'str' | 'secret' | 'csv';
+
+/** `caution` 的项保存前必须二次确认；风险说明按项在前端给（见 `configRiskNote`）。 */
+export type SystemConfigRisk = 'normal' | 'caution';
+
+/**
+ * 单个配置项。字段与后端 snake_case 一致，不在这里改名——归一化成驼峰只会多一层
+ * 需要与后端同步维护的映射，而这条链路上没有第二个消费者。
+ */
+export interface AdminSystemConfigItem {
+  /** 环境变量名，同时是 PUT/DELETE 的路径参数（如 `CONTEXT_GUARD_MODE`）。 */
+  key: string;
+  /** 后端 Settings 上的字段名（如 `context_guard_mode`），排查时用来对照代码。 */
+  field: string;
+  label: string;
+  help: string;
+  kind: SystemConfigKind;
+  /** 只有 `enum` 有：可选取值。其余为 null。 */
+  choices: string[] | null;
+  /**
+   * 当前**生效**值。机密的恒为 null（只回 `value_hint`）；bool/int/float 是原生类型，
+   * 其余是字符串。
+   */
+  value: string | number | boolean | null;
+  /** 是否在库里被改过（false = 只有 `.env` 或代码默认值）。 */
+  is_overridden: boolean;
+  /** 默认值的展示文案；数字/枚举直接显示，机密显示掩码。 */
+  default_text: string;
+  is_secret: boolean;
+  /** 机密项的掩码串（只露头尾几位）；未配置为 null。 */
+  value_hint: string | null;
+  minimum: number | null;
+  maximum: number | null;
+  risk: SystemConfigRisk;
+  /** 改动要重启进程才生效（例如只在启动时读一次的日志与开关）。 */
+  restart_required: boolean;
+  /** 从未改过时为 null。 */
+  updated_at: string | null;
+  updated_by: string | null;
+}
+
+export interface AdminSystemConfigGroup {
+  key: string;
+  label: string;
+  description: string;
+  items: AdminSystemConfigItem[];
+}
+
+/** `GET /api/admin/system-config`：整份目录。分组与项都是后端决定的固定集合。 */
+export interface AdminSystemConfigCatalog {
+  groups: AdminSystemConfigGroup[];
+}
+
 // ---------------------------------------------------------------------
 // 请求
 // ---------------------------------------------------------------------
@@ -402,6 +462,51 @@ export function setUserRole(userId: string, role: SettableRole): Promise<AdminUs
   return request<AdminUser>(`/api/admin/users/${userId}/role`, {
     method: 'PATCH',
     body: JSON.stringify({ role }),
+  });
+}
+
+/**
+ * 取系统配置目录。
+ *
+ * 一次返回全部分组（而不是 `?group=` 分页取）：六组加起来的项数是几十，页面切换分组时
+ * 有整份目录就能立刻渲染，也才能给「分组不存在」一个带可用分组清单的空状态。
+ */
+export function fetchSystemConfig(): Promise<AdminSystemConfigCatalog> {
+  return request<AdminSystemConfigCatalog>('/api/admin/system-config');
+}
+
+/**
+ * PUT 请求体里的 `value` 统一是字符串。
+ *
+ * 契约只给了 `{"value":"reject"}` 这一种形状，而 `kind` 有七种。发字符串对两种后端写法
+ * 都成立：`value: str` 直接接受，`str | int | float | bool` 的宽松联合类型也会把
+ * `"true"` / `"30"` 强制成对应类型。反过来发原生布尔或数字，一旦后端是 `value: str`
+ * 就是 422，而那个 422 的 detail 是一串字段路径校验错误，看不出问题出在控件上。
+ */
+function systemConfigWireValue(value: string | number | boolean | null): string {
+  if (value === null) return '';
+  return String(value);
+}
+
+/** 改一项配置，返回改完后的 item（用于原地替换目录缓存，不再整页重取）。 */
+export function updateSystemConfig(
+  key: string,
+  value: string | number | boolean | null
+): Promise<AdminSystemConfigItem> {
+  return request<AdminSystemConfigItem>(`/api/admin/system-config/${encodeURIComponent(key)}`, {
+    method: 'PUT',
+    body: JSON.stringify({ value: systemConfigWireValue(value) }),
+  });
+}
+
+/**
+ * 恢复默认：删掉库里的覆盖记录，回到 `.env` / 代码里的默认值。
+ *
+ * 后端返回 204、不返回新的 item，所以调用方拿不到「改完是什么样」，只能重取目录。
+ */
+export function resetSystemConfig(key: string): Promise<void> {
+  return request<void>(`/api/admin/system-config/${encodeURIComponent(key)}`, {
+    method: 'DELETE',
   });
 }
 
