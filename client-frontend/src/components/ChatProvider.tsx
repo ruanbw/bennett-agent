@@ -14,7 +14,6 @@ import {
   MessageNotSentError,
   useExternalStoreRuntime,
 } from '@assistant-ui/react';
-import type { MessageQueueController } from '@assistant-ui/react';
 import { XIcon } from 'lucide-react';
 import { db, deleteMessages } from '../db';
 import {
@@ -47,7 +46,8 @@ import {
 } from '../lib/attachments';
 import { buildApprovalResumeParams, resumeApprovalWithPermissions } from '../lib/approval-resume';
 import { createPendingExchange, loadSessionMessages } from '../lib/chat-persistence';
-import { resolveNewMessageBlock } from '../lib/composer-send';
+import { createComposerQueueAdapter } from '../lib/composer-queue';
+import { resolveComposerSendDisabled, resolveNewMessageBlock } from '../lib/composer-send';
 import { FALLBACK_TITLE_CHARS, newMessageId } from '../lib/constants';
 import { notify } from '../lib/toast';
 import {
@@ -91,19 +91,6 @@ export interface ChatProviderProps {
 interface AppendMessageInput {
   content: ReadonlyArray<{ type: string; text?: string }>;
   /** assistant-ui 已完成上传的附件；`send` 之后的附件才带服务端 id。 */
-  attachments?: ReadonlyArray<{ id: string; name?: string; contentType?: string; type?: string }>;
-}
-
-/**
- * 队列派发进 `onNew` 的消息形状。
- *
- * `useExternalStoreRuntime` 的 `onNew` 实参是 assistant-ui 的 `AppendMessage`（比我们
- * 这里声明的字段多得多：parentId / runConfig / metadata…），但发送路径上真正被
- * `onNew` 读的只有 `content`——`ChatProvider.onNew` 只取 text 部件拼正文。按实际
- * 消费的契约声明，调用处结构与实现解耦。
- */
-interface QueueDispatchMessage {
-  content: ReadonlyArray<{ type: string; text?: string }>;
   attachments?: ReadonlyArray<{ id: string; name?: string; contentType?: string; type?: string }>;
 }
 
@@ -230,37 +217,10 @@ export function ChatProvider({
 
   // adapter 的引用必须稳定：useExternalStoreRuntime 对 adapter 做字段级比较，
   // 每次渲染新建对象会让 runtime 以为队列被换掉（重新挂 dispatch transform）。
-  // enqueue/steer 包一层补齐 AppendMessage 的必填字段：composer.send 的直连路径
-  // 由 assistant-ui 的 composerQueue 包装补齐过，这里兜住其余调用入口。
+  // 装配细节（补齐 AppendMessage 必填字段、把 composer 的隐式 steer 重定向回普通
+  // 队列）见 `lib/composer-queue.ts`。
   const queueAdapter = useMemo(
-    () =>
-      queueController
-        ? {
-            ...queueController.adapter,
-            enqueue: (message: QueueDispatchMessage) =>
-              queueController.adapter.enqueue({
-                ...message,
-                parentId: null,
-                sourceId: null,
-                role: 'user',
-                attachments: message.attachments ?? [],
-                createdAt: new Date(),
-                metadata: { custom: {} },
-                runConfig: {},
-              } as Parameters<MessageQueueController['adapter']['enqueue']>[0]),
-            steer: (message: QueueDispatchMessage) =>
-              queueController.adapter.steer({
-                ...message,
-                parentId: null,
-                sourceId: null,
-                role: 'user',
-                attachments: message.attachments ?? [],
-                createdAt: new Date(),
-                metadata: { custom: {} },
-                runConfig: {},
-              } as Parameters<MessageQueueController['adapter']['steer']>[0]),
-          }
-        : null,
+    () => (queueController ? createComposerQueueAdapter(queueController) : null),
     [queueController]
   );
 
@@ -814,10 +774,17 @@ export function ChatProvider({
   const runtime = useExternalStoreRuntime({
     messages,
     isRunning,
-    // 上下文已满时连发送按钮一起禁掉：同一模型下重发必然同样失败，历史只会更长。
-    // 待审批同理（硬闸门，见 `lib/composer-send.ts`）：放行等于让那批被拦下的调用
-    // 永久失去审批入口。runtime 层再挡一道，队列派发（`driver.run`）也走不到发送。
-    isSendDisabled: isRunning || contextLocked || hasPendingApproval,
+    // 发送闸门：上下文已满与待审批是硬闸门（见 `lib/composer-send.ts`）——前者同一模型
+    // 下重发必然同样失败，后者放行等于让那批被拦下的调用永久失去审批入口。
+    // 生成中按「生成中发送」偏好决定：插入排队时队列适配器已挂上，这里必须放行，
+    // 否则 assistant-ui 在 composer.send 开头就返回，按钮与 Enter 都到不了 queue；
+    // 其余档位照旧锁住。判定本身抽在 `resolveComposerSendDisabled` 里。
+    isSendDisabled: resolveComposerSendDisabled({
+      isRunning,
+      queueInsert: queueEnabled,
+      contextLocked,
+      pendingApproval: hasPendingApproval,
+    }),
     // 附件适配器：声明后 composer 的附件入口/拖拽/粘贴能力随之打开（capabilities.attachments）。
     // 上传发生在点发送时（`send`），失败会把附件退回输入框并显示原因。
     adapters: ATTACHMENT_ADAPTERS,

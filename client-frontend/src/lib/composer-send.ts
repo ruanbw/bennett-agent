@@ -13,8 +13,10 @@
  * ## 插队模式
  *
  * `queueInsert`（「生成中发送」= 插入排队）改变**生成期间**的发送语义：不再禁用，
- * 消息进队列等本轮结束。这只影响提示文案——能否真的入队由 runtime 的 queue 能力
- * 判定；空闲时的发送（以及上下文锁、附件失败、空输入三个硬闸门）与普通模式完全一致。
+ * 消息进队列等本轮结束。在 `resolveSendGate` 里它只影响提示文案；runtime 层的
+ * `isSendDisabled` 由 `resolveComposerSendDisabled` 一并放行——不放行的话 composer
+ * 的 `send` 在开头就返回，根本走不到 queue。空闲时的发送（以及上下文锁、附件失败、
+ * 空输入三个硬闸门）与普通模式完全一致。
  *
  * ## 待审批为什么也是硬闸门
  *
@@ -98,6 +100,37 @@ export interface NewMessageBlock {
   message: string;
   /** 顶部内联提示（说明先做什么）；null 表示沿用既有反馈。 */
   notice: string | null;
+}
+
+/**
+ * runtime 层 `isSendDisabled` 的判定——`ChatProvider` 装配 `useExternalStoreRuntime` 用。
+ *
+ * 这个开关比上面的按钮判定更靠前：assistant-ui 在 composer 的 `send` 开头直接
+ * `return`，连 queue 都走不到。所以「生成中发送 = 插入排队」时**必须**在这里放行，
+ * 否则按钮与 Enter 都会被 runtime 拦下，队列适配器挂得再对也没人调用。队列没挂
+ *（block 档）时仍按旧行为锁住生成中的发送。
+ *
+ * 上下文锁与待审批不放行：前者服务端必然拒绝，后者一被新消息顶走，那批调用就永久
+ * 失去审批入口（见 `resolveSendGate`）。它们与是否排队无关，插队模式也不该绕过。
+ */
+export interface ComposerSendDisabledInput {
+  /** 本轮正在生成。 */
+  isRunning: boolean;
+  /** 插队模式：队列适配器已挂上，生成中的发送会进队列。 */
+  queueInsert: boolean;
+  /** 本会话上下文已满：硬闸门。 */
+  contextLocked: boolean;
+  /** 仍有未处理的工具审批：硬闸门。 */
+  pendingApproval: boolean;
+}
+
+export function resolveComposerSendDisabled({
+  isRunning,
+  queueInsert,
+  contextLocked,
+  pendingApproval,
+}: ComposerSendDisabledInput): boolean {
+  return contextLocked || pendingApproval || (isRunning && !queueInsert);
 }
 
 export function resolveNewMessageBlock({

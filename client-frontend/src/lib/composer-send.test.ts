@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 
 import {
   PENDING_APPROVAL_TOOLTIP,
+  resolveComposerSendDisabled,
   resolveNewMessageBlock,
   resolveSendGate,
 } from './composer-send';
@@ -104,6 +105,44 @@ describe('resolveSendGate', () => {
       disabled: true,
       tooltip: PENDING_APPROVAL_TOOLTIP,
     });
+  });
+});
+
+/**
+ * runtime 层发送闸门：assistant-ui 在 composer.send 开头就按它返回，队列适配器
+ * 挂得再对也救不回来。用例钉住「什么情况下放行 / 锁住」。
+ */
+describe('resolveComposerSendDisabled', () => {
+  const disabled = (overrides: Partial<Parameters<typeof resolveComposerSendDisabled>[0]> = {}) =>
+    resolveComposerSendDisabled({
+      isRunning: false,
+      queueInsert: false,
+      contextLocked: false,
+      pendingApproval: false,
+      ...overrides,
+    });
+
+  it('空闲时放行', () => {
+    expect(disabled()).toBe(false);
+  });
+
+  it('生成中按偏好分流：插入排队放行（消息进队列），阻塞档锁住', () => {
+    expect(disabled({ isRunning: true, queueInsert: true })).toBe(false);
+    expect(disabled({ isRunning: true, queueInsert: false })).toBe(true);
+  });
+
+  it('插队模式只在生成中起作用：空闲时与普通模式一致', () => {
+    expect(disabled({ queueInsert: true })).toBe(false);
+  });
+
+  it('上下文锁是硬闸门，插队模式也不放行', () => {
+    expect(disabled({ contextLocked: true })).toBe(true);
+    expect(disabled({ contextLocked: true, isRunning: true, queueInsert: true })).toBe(true);
+  });
+
+  it('待审批是硬闸门，插队模式也不放行', () => {
+    expect(disabled({ pendingApproval: true })).toBe(true);
+    expect(disabled({ pendingApproval: true, isRunning: true, queueInsert: true })).toBe(true);
   });
 });
 
