@@ -1,131 +1,55 @@
-# Shadcn Admin Dashboard
+# Bennett 管理后台
 
-Admin Dashboard UI crafted with Shadcn and Vite. Built with responsiveness and accessibility in mind.
+Bennett Agent 的独立管理后台：提供商与模型 CRUD、同步与测试连接、用户搜索分页、
+封禁解封与改角色。
 
-![alt text](public/images/shadcn-admin.png)
+界面基于 [shadcn-admin](https://github.com/satnaing/shadcn-admin) 整包 fork（git subtree），
+业务代码以增量目录叠加。上游同步方式见 [UPSTREAM.md](./UPSTREAM.md)。
 
-I've been creating dashboard UIs at work and for my personal projects. I always wanted to make a reusable collection of dashboard UI for future projects; and here it is now. While I've created a few custom components, some of the code is directly adapted from ShadcnUI examples.
+## 技术栈
 
-> This is not a starter project (template) though. I'll probably make one in the future.
+React 19 · Vite · TypeScript · TanStack Router（文件路由）· TanStack Query · TanStack Table ·
+Tailwind CSS 4 · shadcn/ui（Radix）· zod · sonner
 
-## Features
-
-- Light/dark mode
-- Responsive
-- Accessible
-- With built-in Sidebar component
-- Global search command
-- 10+ pages
-- Extra custom components
-- RTL support
-
-<details>
-<summary>Customized Components (click to expand)</summary>
-
-This project uses Shadcn UI components, but some have been slightly modified for better RTL (Right-to-Left) support and other improvements. These customized components differ from the original Shadcn UI versions.
-
-If you want to update components using the Shadcn CLI (e.g., `npx shadcn@latest add <component>`), it's generally safe for non-customized components. For the listed customized ones, you may need to manually merge changes to preserve the project's modifications and avoid overwriting RTL support or other updates.
-
-> If you don't require RTL support, you can safely update the 'RTL Updated Components' via the Shadcn CLI, as these changes are primarily for RTL compatibility. The 'Modified Components' may have other customizations to consider.
-
-### Modified Components
-
-- scroll-area
-- sonner
-- separator
-
-### RTL Updated Components
-
-- alert-dialog
-- calendar
-- command
-- dialog
-- dropdown-menu
-- select
-- table
-- sheet
-- sidebar
-- switch
-
-**Notes:**
-
-- **Modified Components**: These have general updates, potentially including RTL adjustments.
-- **RTL Updated Components**: These have specific changes for RTL language support (e.g., layout, positioning).
-- For implementation details, check the source files in `src/components/ui/`.
-- All other Shadcn UI components in the project are standard and can be safely updated via the CLI.
-
-</details>
-
-## Tech Stack
-
-**UI:** [ShadcnUI](https://ui.shadcn.com) (TailwindCSS + RadixUI)
-
-**Build Tool:** [Vite](https://vitejs.dev/)
-
-**Routing:** [TanStack Router](https://tanstack.com/router/latest)
-
-**Type Checking:** [TypeScript](https://www.typescriptlang.org/)
-
-**Linting/Formatting:** [ESLint](https://eslint.org/) & [Prettier](https://prettier.io/)
-
-**Icons:** [Lucide Icons](https://lucide.dev/icons/), [Tabler Icons](https://tabler.io/icons) (Brand icons only)
-
-## Run Locally
-
-Clone the project
+## 本地开发
 
 ```bash
-  git clone https://github.com/satnaing/shadcn-admin.git
+npm install
+npm run dev     # http://localhost:5174，/api 代理到 127.0.0.1:8000
 ```
 
-Go to the project directory
+认证走 HttpOnly cookie，与用户端共用同一个后端会话：在用户端登录过且角色是
+`admin` / `superadmin`，打开后台就是已登录状态。
+
+## 脚本
 
 ```bash
-  cd shadcn-admin
+npm run dev         # 开发服务器（5174）
+npm run build       # tsc -b && vite build
+npm run typecheck   # tsc -b
+npm run lint        # eslint
+npm test            # vitest（node 环境，纯逻辑测试）
+npm run check:deps  # 与 frontend/ 的共享依赖版本一致性守卫
 ```
 
-Install dependencies (pnpm 10 or newer)
+## 目录
 
-```bash
-  pnpm install
+```
+src/
+  routes/          TanStack Router 文件路由（_authenticated 下有登录守卫）
+  features/
+    overview/      概览：统计卡、需要处理的问题、提供商一览
+    providers/     提供商与模型管理
+    accounts/      用户管理
+    auth/          登录页与「没有权限」页
+    errors/        404 / 500 等错误页
+  components/      shadcn-admin 的布局与 UI 组件（上游）
+  lib/             业务接口层：api/admin/auth/schemas/query-keys/query-client
+  styles/          主题 token 与基础样式
 ```
 
-Start the server
+## 权限
 
-```bash
-  pnpm run dev
-```
-
-## Sponsoring this project ❤️
-
-If you find this project helpful or use this in your own work, consider [sponsoring me](https://github.com/sponsors/satnaing) to support development and maintenance. You can [buy me a coffee](https://buymeacoffee.com/satnaing) as well. Don’t worry, every penny helps. Thank you! 🙏
-
-For questions or sponsorship inquiries, feel free to reach out at [satnaingdev@gmail.com](mailto:satnaingdev@gmail.com).
-
-### Current Sponsors
-
-<table>
-  <tr>
-    <td align="center" width="140">
-      <a href="https://www.shadcnblocks.com/admin-dashboard">
-        <picture>
-          <source media="(prefers-color-scheme: dark)" srcset=".github/assets/sponsors/shadcnblocks-white.svg">
-          <img src=".github/assets/sponsors/shadcnblocks.svg" alt="" height="64">
-        </picture>
-        <br>
-        <b>Shadcnblocks</b>
-      </a>
-    </td>
-    <td align="center" width="140">
-      <a href="mailto:satnaingdev@gmail.com?subject=shadcn-admin%20sponsorship">Your logo here</a>
-    </td>
-  </tr>
-</table>
-
-## Author
-
-Crafted with 🤍 by [@satnaing](https://github.com/satnaing)
-
-## License
-
-Licensed under the [MIT License](https://choosealicense.com/licenses/mit/)
+`admin` 与 `superadmin` 可以进入后台；改角色是 `superadmin` 专属。前端的按钮禁用只是
+体验，后端 `/api/admin` 的 403 才是边界。会话失效（401）会清空缓存并重新探测登录态，
+确认失效才回登录页。

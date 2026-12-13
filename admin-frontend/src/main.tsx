@@ -1,76 +1,22 @@
 import { StrictMode } from 'react'
 import ReactDOM from 'react-dom/client'
-import { AxiosError } from 'axios'
-import {
-  QueryCache,
-  QueryClient,
-  QueryClientProvider,
-} from '@tanstack/react-query'
+import { QueryClientProvider } from '@tanstack/react-query'
 import { RouterProvider, createRouter } from '@tanstack/react-router'
 import { toast } from 'sonner'
-import { useAuthStore } from '@/stores/auth-store'
-import { handleServerError } from '@/lib/handle-server-error'
+
 import { DirectionProvider } from './context/direction-provider'
 import { FontProvider } from './context/font-provider'
 import { ThemeProvider } from './context/theme-provider'
+import { describeFailure } from './lib/admin'
+import {
+  createUnauthorizedHandler,
+  queryClient,
+  setUnauthorizedHandler,
+} from './lib/query-client'
 // Generated Routes
 import { routeTree } from './routeTree.gen'
 // Styles
 import './styles/index.css'
-
-const queryClient = new QueryClient({
-  defaultOptions: {
-    queries: {
-      retry: (failureCount, error) => {
-        // eslint-disable-next-line no-console
-        if (import.meta.env.DEV) console.log({ failureCount, error })
-
-        if (failureCount >= 0 && import.meta.env.DEV) return false
-        if (failureCount > 3 && import.meta.env.PROD) return false
-
-        return !(
-          error instanceof AxiosError &&
-          [401, 403].includes(error.response?.status ?? 0)
-        )
-      },
-      refetchOnWindowFocus: import.meta.env.PROD,
-      staleTime: 10 * 1000, // 10s
-    },
-    mutations: {
-      onError: (error) => {
-        handleServerError(error)
-
-        if (error instanceof AxiosError) {
-          if (error.response?.status === 304) {
-            toast.error('Content not modified!')
-          }
-        }
-      },
-    },
-  },
-  queryCache: new QueryCache({
-    onError: (error) => {
-      if (error instanceof AxiosError) {
-        if (error.response?.status === 401) {
-          toast.error('Session expired!')
-          useAuthStore.getState().auth.reset()
-          const redirect = `${router.history.location.href}`
-          router.navigate({ to: '/sign-in', search: { redirect } })
-        }
-        if (error.response?.status === 500) {
-          toast.error('Internal Server Error!')
-          // Only navigate to error page in production to avoid disrupting HMR in development
-          if (import.meta.env.PROD) {
-            router.navigate({ to: '/500' })
-          }
-        }
-        if (error.response?.status === 403) {
-          // router.navigate("/forbidden", { replace: true });
-        }
-      }
-    },
-  }),
-})
 
 // Create a new router instance
 const router = createRouter({
@@ -78,6 +24,29 @@ const router = createRouter({
   context: { queryClient },
   defaultPreload: 'intent',
   defaultPreloadStaleTime: 0,
+})
+
+/**
+ * 401 的处理：清缓存 + 重新执行路由守卫。
+ *
+ * `router.invalidate()` 会重跑 `_authenticated` 的 beforeLoad，也就是重新探测
+ * `/api/auth/me`：代理偶发回一个 401 时探测成功就原地恢复；确认凭据失效才由守卫
+ * 带原路径回登录页。**不做**「见到 401 就直接登出」——那会把一次网络抖动变成
+ * 一次重新输密码。
+ */
+setUnauthorizedHandler(
+  createUnauthorizedHandler(queryClient, () => {
+    void router.invalidate()
+  }),
+)
+
+// 写操作的失败统一走 toast。后端已经写了中文业务说明（`AdminApiError.message`），
+// 没有状态码也没有 detail 的网络故障才走兜底文案。
+queryClient.setDefaultOptions({
+  mutations: {
+    retry: false,
+    onError: (error) => toast.error(describeFailure(error)),
+  },
 })
 
 // Register the router instance for type safety

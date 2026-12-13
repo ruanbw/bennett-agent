@@ -18,7 +18,8 @@ description: 说明两个 React 应用的分工、开发期代理、构建产物
 
 | 维度 | `frontend/` | `admin-frontend/` |
 | --- | --- | --- |
-| 路由 | 单页应用，内部状态切换 | `react-router`（`BrowserRouter`），路径为 `/login`、`/overview`、`/providers`、`/users` |
+| 路由 | 单页应用，内部状态切换 | TanStack Router 文件路由（`src/routes/`），路径为 `/sign-in`、`/overview`、`/providers`、`/users` |
+| UI 基线 | 自研组件 + Base UI | [shadcn-admin](https://github.com/satnaing/shadcn-admin) 整包 fork（Radix / shadcn 组件、侧边栏布局、命令面板、主题切换） |
 | 服务端状态 | 自研 store + hooks | TanStack Query（`QueryClientProvider`），queries 只读、写入走 mutations |
 | 本地存储 | Dexie / IndexedDB | 不存业务数据 |
 | 表格 | 自研列表 | TanStack Table |
@@ -26,11 +27,13 @@ description: 说明两个 React 应用的分工、开发期代理、构建产物
 
 管理后台的路由是真实的 URL 路径，刷新任意子页面都需要服务器把未知路径回落到 `index.html`（SPA fallback）。静态托管时这一条必须配。
 
-两边的构建配置同构，所以下文的大部分规则对两个应用都成立：Vite + `@vitejs/plugin-react` + `@tailwindcss/vite`，别名 `@` 指向各自的 `src`。样式是 Tailwind CSS 4，**没有 `tailwind.config.js` 也没有 `postcss.config.js`**：设计令牌与应用样式写在各自的 `src/index.css` 里（`@import "tailwindcss"` 加 `@theme inline` 块），两份主题是复制关系而非共享文件——两个前端独立发版，样式各自演进。Node 版本要求写在各自的 `package.json`（`engines.node >= 20.11`）。
+两边的构建配置同构，所以下文的大部分规则对两个应用都成立：Vite + `@vitejs/plugin-react` + `@tailwindcss/vite`，别名 `@` 指向各自的 `src`。样式是 Tailwind CSS 4，**没有 `tailwind.config.js` 也没有 `postcss.config.js`**：设计令牌与应用样式写在各自的样式入口里（用户端 `src/index.css`；管理后台 `src/styles/index.css` + `theme.css`），两份主题是复制关系而非共享文件——两个前端独立发版，样式各自演进。Node 版本要求写在各自的 `package.json`（`engines.node >= 20.11`）。
+
+管理后台以 shadcn-admin 整包 fork 为基线（git subtree），业务代码是叠加在 `features/{overview,providers,accounts}` 里的增量层。上游同步方式与本地改动清单见 `admin-frontend/UPSTREAM.md`，更新脚本是 `scripts/update-admin-frontend.sh`。
 
 ## 开发期：/api 代理与同源
 
-两个 Vite 配置的 `server` 段只有端口不同，代理规则一字不差（`frontend/vite.config.js`、`admin-frontend/vite.config.js`）：
+两个 Vite 配置的 `server` 段只有端口不同，代理规则一字不差（`frontend/vite.config.js`、`admin-frontend/vite.config.ts`）：
 
 ```js
 server: {
@@ -72,14 +75,14 @@ VITE_API_BASE_URL=https://api.example.com
 
 ## npm scripts
 
-两个应用的脚本集完全一致：
+两个应用的核心脚本一致，管理后台因为沿用上游基线有两处实现差异：
 
 | 命令 | 作用 |
 | --- | --- |
 | `npm run dev` | 启动 Vite dev server（含 HMR 与上面的 `/api` 代理） |
-| `npm run build` | `tsc --noEmit` 类型检查 + `vite build` 产出静态文件 |
+| `npm run build` | 类型检查 + `vite build` 产出静态文件（用户端 `tsc --noEmit`，管理后台 `tsc -b`） |
 | `npm run typecheck` | 只做类型检查 |
-| `npm run lint` | `oxlint` 静态检查 |
+| `npm run lint` | 静态检查（用户端 `oxlint`，管理后台 `eslint`） |
 | `npm run test` | `vitest run` 跑单元测试 |
 | `npm run test:watch` | vitest watch 模式 |
 | `npm run preview` | 本地预览 `build` 的产物 |
@@ -93,7 +96,7 @@ cd frontend && npm run build
 cd admin-frontend && npm run build
 ```
 
-`npm run build` 先跑 `tsc --noEmit`（类型错误直接中断构建），再由 Vite 产出静态文件。产物落在各应用的 `dist/`（各目录的 `.gitignore` 已忽略 `dist/`）：
+`npm run build` 先跑类型检查（用户端 `tsc --noEmit`、管理后台 `tsc -b`，类型错误直接中断构建），再由 Vite 产出静态文件。产物落在各应用的 `dist/`（各目录的 `.gitignore` 已忽略 `dist/`）：
 
 - `dist/index.html` 与带 hash 的 JS/CSS 资源；
 - `public/` 下的静态资源（图标等）被原样拷入。
@@ -138,7 +141,7 @@ TanStack Query 承担服务端状态：缓存、去重、失效、后台重取�
 
 静态托管必须满足两点：
 
-1. SPA fallback：未知路径回落到 `index.html`（管理后台的 `react-router` 需要）；
+1. SPA fallback：未知路径回落到 `index.html`（管理后台的 TanStack Router 需要）；
 2. `dist/` 里的资源是不可变文件，可以配长缓存；`index.html` 必须不缓存，否则发版后用户拿到旧的资源引用。
 
 两个应用可以分别用两个子域，也可以放同一个静态服务器的两个路径下——后一种要在构建时给 Vite 传 `--base`：两份配置都没有预设 `base`，而资源引用默认是根路径 `/assets/...`。
@@ -151,9 +154,11 @@ TanStack Query 承担服务端状态：缓存、去重、失效、后台重取�
 - `frontend/src/lib/app-info.ts`
 - `frontend/src/db/index.ts`
 - `frontend/src/lib/sync/engine.ts`
-- `admin-frontend/vite.config.js`
+- `admin-frontend/vite.config.ts`
+- `admin-frontend/src/main.tsx`
+- `admin-frontend/src/routes/_authenticated/route.tsx`
 - `admin-frontend/src/lib/api.ts`
-- `admin-frontend/src/lib/nav.ts`
-- `admin-frontend/src/lib/query.tsx`
 - `admin-frontend/src/lib/query-client.ts`
-- `admin-frontend/src/App.tsx`
+- `admin-frontend/src/lib/auth.ts`
+- `admin-frontend/UPSTREAM.md`
+- `scripts/update-admin-frontend.sh`

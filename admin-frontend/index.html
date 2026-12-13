@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en">
+<html lang="zh-CN">
   <head>
     <meta charset="UTF-8" />
     <link
@@ -14,63 +14,45 @@
       href="/images/favicon_light.svg"
       media="(prefers-color-scheme: dark)"
     />
-    <link
-      rel="icon"
-      type="image/png"
-      href="/images/favicon.png"
-      media="(prefers-color-scheme: light)"
-    />
-    <link
-      rel="icon"
-      type="image/png"
-      href="/images/favicon_light.png"
-      media="(prefers-color-scheme: dark)"
-    />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 
-    <!-- Primary Meta Tags -->
-    <title>Shadcn Admin</title>
-    <meta name="title" content="Shadcn Admin" />
-    <meta
-      name="description"
-      content="Admin Dashboard UI built with Shadcn and Vite."
-    />
+    <title>Bennett 管理后台</title>
+    <meta name="description" content="Bennett Agent 管理后台：模型提供商、模型与用户管理。" />
 
-    <!-- Open Graph / Facebook -->
-    <meta property="og:type" content="website" />
-    <meta property="og:url" content="https://shadcn-admin.netlify.app" />
-    <meta property="og:title" content="Shadcn Admin" />
-    <meta
-      property="og:description"
-      content="Admin Dashboard UI built with Shadcn and Vite."
-    />
-    <meta
-      property="og:image"
-      content="https://shadcn-admin.netlify.app/images/shadcn-admin.png"
-    />
+    <!--
+      首屏主题引导：在 React 挂载前决定 dark class，避免首帧闪白。
+      存储键与 `src/context/theme-provider.tsx` 的 THEME_COOKIE_NAME 必须一致；
+      脏值按 system 处理，与 provider 的兜底一致。
+    -->
+    <script>
+      ;(function () {
+        var preference = 'system'
+        try {
+          var match = document.cookie.match(/(?:^|; )vite-ui-theme=([^;]*)/)
+          if (match) {
+            var stored = decodeURIComponent(match[1])
+            if (stored === 'light' || stored === 'dark' || stored === 'system') {
+              preference = stored
+            }
+          }
+        } catch (error) {
+          // cookie 不可用：按 system 处理
+        }
 
-    <!-- Twitter -->
-    <meta property="twitter:card" content="summary_large_image" />
-    <meta property="twitter:url" content="https://shadcn-admin.netlify.app" />
-    <meta property="twitter:title" content="Shadcn Admin" />
-    <meta
-      property="twitter:description"
-      content="Admin Dashboard UI built with Shadcn and Vite."
-    />
-    <meta
-      property="twitter:image"
-      content="https://shadcn-admin.netlify.app/images/shadcn-admin.png"
-    />
+        var isDark = false
+        try {
+          isDark =
+            preference === 'dark' ||
+            (preference === 'system' &&
+              window.matchMedia('(prefers-color-scheme: dark)').matches)
+        } catch (error) {
+          isDark = preference === 'dark'
+        }
 
-    <!-- font family -->
-    <link rel="preconnect" href="https://fonts.googleapis.com" />
-    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-    <link
-      href="https://fonts.googleapis.com/css2?family=Inter:ital,opsz,wght@0,14..32,100..900;1,14..32,100..900&family=Manrope:wght@200..800&display=swap"
-      rel="stylesheet"
-    />
-
-    <meta name="theme-color" content="#fff" />
+        if (isDark) document.documentElement.classList.add('dark')
+        document.documentElement.style.colorScheme = isDark ? 'dark' : 'light'
+      })()
+    </script>
   </head>
 
   <body>

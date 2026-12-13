@@ -5,21 +5,24 @@ description: 独立管理后台：提供商与模型 CRUD、同步与设默认�
 
 # 管理后台
 
-管理后台是独立的 React 应用（`admin-frontend/`，dev 端口 5174），与用户端共用同一套后端和同一个会话 cookie：在用户端登录过且角色够，打开后台就是已登录状态。它有自己的请求层（不做 401 全局广播），登录态只在启动探测与登录动作两个时机确定。
+管理后台是独立的 React 应用（`admin-frontend/`，dev 端口 5174），与用户端共用同一套后端和同一个会话 cookie：在用户端登录过且角色够，打开后台就是已登录状态。界面以 [shadcn-admin](https://github.com/satnaing/shadcn-admin) 整包 fork 为基线（git subtree），路由是 TanStack Router 文件路由，组件是 shadcn/ui（Radix），表格是 TanStack Table。
+
+它有自己的请求层（`src/lib/api.ts`）。401 不做「见到就登出」：查询层捕获 401 后先清空 query cache，再让路由重新执行守卫（`router.invalidate()` 会重新探测 `/api/auth/me`），确认凭据失效才带原路径回登录页——代理偶发一个 401 时探测成功就原地恢复。
 
 ## 页面与路由
 
 | 路由 | 页面 | 内容 |
 | --- | --- | --- |
-| `/login` | 登录页 | 邮箱 + 密码；探测到已登录时带原路径回跳 |
+| `/sign-in` | 登录页 | 邮箱 + 密码；探测到已登录时带原路径回跳 |
 | `/overview` | 概览 | 统计卡、需要处理的问题清单、提供商一览 |
 | `/providers` | 模型提供商 | 提供商主表 + 展开行里的模型子表 |
 | `/users` | 用户管理 | 搜索、筛选、分页、封禁解封、改角色 |
+| `/forbidden` | 没有权限 | 已登录但角色不够；说明原因并给登出入口 |
 | `*` | 找不到 | 显式的「找不到」页，而不是静默跳回首页 |
 
-`/login` 之外的整棵树包在角色守卫里。守卫有**四态**而不是三态：加载中 / 未登录 / 已登录 / **没有权限**。最后这态必须显式呈现——会话 cookie 与用户端共享，完全可能出现「已登录但角色不够」，把普通用户当成未登录会让他以为密码输错了，重输多少次都进不来。
+`/sign-in`、`/forbidden` 之外的整棵树包在 `_authenticated` 守卫里。守卫有**四态**而不是三态：加载中（`pendingComponent`）/ 未登录（带原路径跳 `/sign-in`）/ 已登录且角色够 / **已登录但角色不够**（跳 `/forbidden`）。最后这态必须显式呈现——会话 cookie 与用户端共享，完全可能出现「已登录但角色不够」，把普通用户当成未登录会让他以为密码输错了，重输多少次都进不来。
 
-侧边栏菜单与面包屑共用一张导航表（`lib/nav.ts`），不按角色过滤菜单：能进来就是 admin 以上，每个页面内部各自按角色收窄能力（例如只有 superadmin 能改角色）。菜单随角色变化会让后台导航跳来跳去更让人困惑。
+侧边栏导航表在 `src/components/layout/data/sidebar-data.ts`，命令面板（⌘K）复用同一份数据。不按角色过滤菜单：能进来就是 admin 以上，每个页面内部各自按角色收窄能力（例如只有 superadmin 能改角色）。菜单随角色变化会让后台导航跳来跳去更让人困惑。
 
 ## 权限边界
 
@@ -128,7 +131,10 @@ API Key 不回显。列表里只给掩码 `api_key_hint`（`sk-…xxxx`；长度
 - `app/services/model_service/provider_sync.py` — 提供商 / 模型的写用例与上游同步
 - `app/services/model_service/provider_repo.py` — 行级读写
 - `app/services/auth.py` — `current_admin` / `current_superadmin` 守卫
-- `admin-frontend/src/App.tsx` — 路由表与四态登录守卫
-- `admin-frontend/src/components/admin/ProvidersPanel.tsx` — 提供商与模型面板
-- `admin-frontend/src/components/admin/UsersPanel.tsx` — 用户搜索、封禁与改角色
+- `admin-frontend/src/routes/_authenticated/route.tsx` — 四态登录守卫
+- `admin-frontend/src/features/providers/` — 提供商与模型管理
+- `admin-frontend/src/features/accounts/` — 用户搜索、封禁与改角色
+- `admin-frontend/src/features/overview/` — 概览统计与待处理项
 - `admin-frontend/src/lib/admin.ts` — 接口客户端与错误翻译
+- `admin-frontend/src/lib/query-client.ts` — 缓存策略与 401 处理
+- `admin-frontend/UPSTREAM.md` — shadcn-admin 基线与上游同步方式
