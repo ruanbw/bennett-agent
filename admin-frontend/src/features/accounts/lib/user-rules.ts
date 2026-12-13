@@ -72,3 +72,37 @@ export function roleChangeBlockReason(
 export function settledRole(role: string): SettableRole {
   return role === 'admin' ? 'admin' : 'user'
 }
+
+/**
+ * 建号时当前操作者能选的角色档位。
+ *
+ * 与后端守卫同级（只有 superadmin 能建号、且只能建低于自身等级的档）：superadmin 给
+ * `['user', 'admin']`，其余登录角色给空列表（「新建用户」按钮不渲染）。这里只管易用性，
+ * 后端拒绝才是最终防线；`superadmin` 永远不在可选集合（只能经运维通道授予）。
+ */
+export function creatableRoles(currentUserRole: string | null | undefined): SettableRole[] {
+  return currentUserRole === 'superadmin' ? ['user', 'admin'] : []
+}
+
+/** 行内「删除」按钮不可用的原因（本人优先说明），其余与封禁共用同一套等级规则。 */
+export function deleteBlockedReason(
+  user: AdminUser,
+  currentUserEmail: string | null,
+  canManageRoles: boolean,
+): string | null {
+  if (isSelf(user, currentUserEmail)) return '不能删除当前登录的账号'
+  // 界面层对超管行一律不可删（增减走运维通道）；后端另有供 API 调用的
+  // 「超管删同级、但不是最后一个」守卫，前端禁用不改变那条防线。
+  return blockedReason(user, canManageRoles)
+}
+
+/** 行内「重置链接」按钮不可用的原因：本人与已封禁优先，其余与封禁同级。 */
+export function resetLinkBlockedReason(
+  user: AdminUser,
+  currentUserEmail: string | null,
+  canManageRoles: boolean,
+): string | null {
+  if (isSelf(user, currentUserEmail)) return '不能为当前登录账号签发重置链接'
+  if (!user.is_active) return '该账号已被封禁，请先解封再签发重置链接'
+  return blockedReason(user, canManageRoles)
+}

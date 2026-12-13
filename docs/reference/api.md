@@ -408,7 +408,7 @@ X-RateLimit-Reset: 12
 
 ## admin（`app/api/admin.py`，prefix `/api/admin`）
 
-整个 router 挂在 `current_admin` 上：未登录 401，`role < admin` 403。只有改角色要求 `superadmin`。
+整个 router 挂在 `current_admin` 上：未登录 401，`role < admin` 403。只有建号与改角色要求 `superadmin`。
 
 ### 提供商
 
@@ -437,6 +437,9 @@ X-RateLimit-Reset: 12
 | 方法 | 路径 | 鉴权 | 请求 → 响应 | 说明 |
 | --- | --- | --- | --- | --- |
 | GET | `/api/admin/users` | admin | query → `UserPage` | 搜索 / 筛选 / 分页，见下方参数表 |
+| POST | `/api/admin/users` | superadmin | `AdminUserCreate` → 201 `UserAdminRead` | 只能建低于自身等级的 `user`/`admin`（`superadmin` 不可经 HTTP 授予）；邮箱冲突 409；密码不合规 400 |
+| DELETE | `/api/admin/users/{user_id}` | admin | — → 204 | 等级守卫与封禁对称（超管删同级、但非最后一个超管为例外，有原子守卫）；级联删全部关联数据、先回收沙箱、尽力删附件对象（沙箱产物留待桶生命周期）；不存在 404 |
+| POST | `/api/admin/users/{user_id}/reset-link` | admin | — → `PasswordResetLinkRead` | 签发一次性重置令牌（框架 JWT，默认 3600 秒）；已封禁账号 400，请先解封；令牌无消费页，管理员线下手动转交 |
 | POST | `/api/admin/users/{user_id}/ban` | admin | — → `UserAdminRead` | 封自己、同级或超管都 400；连带删会话行并回收该用户沙箱机器 |
 | POST | `/api/admin/users/{user_id}/unban` | admin | — → `UserAdminRead` | 等级校验与封禁完全对称 |
 | PATCH | `/api/admin/users/{user_id}/role` | superadmin | `RoleUpdate` → `UserAdminRead` | 不能改自己、不能改已封禁账号、不能降级最后一个超管；成功后该用户全部会话失效 |
@@ -470,7 +473,7 @@ X-RateLimit-Reset: 12
 
 | 方法 | 路径 | 鉴权 | 请求 → 响应 | 说明 |
 | --- | --- | --- | --- | --- |
-| GET | `/api/admin/audit` | admin | query → `AdminAuditPage` | 分页查询 `admin_audit` 表（最新在前）：provider/model 写、封禁/解封/改角色、系统配置 PUT 成功时各落一行；`changed_fields` 只含字段名、不含值 |
+| GET | `/api/admin/audit` | admin | query → `AdminAuditPage` | 分页查询 `admin_audit` 表（最新在前）：provider/model 写、封禁/解封/改角色、建号/删号/重置链接签发、系统配置 PUT 成功时各落一行；`changed_fields` 只含字段名、不含值 |
 
 `GET /api/admin/audit` 的查询参数（`total` 是筛选后总数）：
 
@@ -597,6 +600,21 @@ X-RateLimit-Reset: 12
 | 字段 | 类型 | 必填 | 含义 |
 | --- | --- | --- | --- |
 | `role` | `"user"` \| `"admin"` | 是 | 目标角色。`superadmin` 不在允许值里：最高一档只能经 `scripts/seed_admin.py` 授予 |
+
+### `AdminUserCreate`
+
+| 字段 | 类型 | 必填 | 含义 |
+| --- | --- | --- | --- |
+| `email` | EmailStr | 是 | 登录邮箱；已被注册回 409 |
+| `password` | str（1..128） | 是 | 初始密码；强度走与注册同一校验（至少 12 位，不合规 400 带原因） |
+| `role` | `"user"` \| `"admin"`（默认 `"user"`） | 否 | 新账号角色；必须低于操作者等级，`superadmin` 不可经 HTTP 授予 |
+
+### `PasswordResetLinkRead`
+
+| 字段 | 类型 | 含义 |
+| --- | --- | --- |
+| `reset_token` | str | 一次性重置令牌（框架 JWT）；只出现在这一次响应，管理员手动转交用户，审计与日志不记录其值 |
+| `expires_in` | int | 有效期秒数（框架默认 3600） |
 
 ## ops（`app/api/ops.py`，无前缀）
 

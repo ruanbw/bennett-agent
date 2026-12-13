@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from 'react'
 import { getRouteApi } from '@tanstack/react-router'
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { type RowSelectionState } from '@tanstack/react-table'
-import { AlertTriangle, Loader2 } from 'lucide-react'
+import { AlertTriangle, Copy, Loader2, Plus } from 'lucide-react'
 import { toast } from 'sonner'
 
 import { ConfirmDialog } from '@/components/confirm-dialog'
@@ -14,10 +14,22 @@ import { ThemeSwitch } from '@/components/theme-switch'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
 import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from '@/components/ui/dialog'
+import { Input } from '@/components/ui/input'
+import { Label } from '@/components/ui/label'
+import {
   ROLE_LABELS,
   banUser,
   clampUsersOffset,
+  deleteUser,
   describeFailure,
+  issuePasswordResetLink,
   listUsers,
   setUserRole,
   unbanUser,
@@ -27,10 +39,12 @@ import {
 } from '@/lib/admin'
 import { isSuperadmin } from '@/lib/auth'
 import { queryKeys } from '@/lib/query-keys'
+import { CreateUserDialog } from './components/create-user-dialog'
 import { UsersPagination } from './components/users-pagination'
 import { UsersTable } from './components/users-table'
 import { UsersToolbar } from './components/users-toolbar'
 import { DEFAULT_PAGE_SIZE, pageCountOf } from './lib/pagination'
+import { creatableRoles } from './lib/user-rules'
 
 const authenticatedRoute = getRouteApi('/_authenticated')
 const usersRoute = getRouteApi('/_authenticated/users/')
@@ -89,6 +103,16 @@ export function Accounts() {
   const [pendingBulk, setPendingBulk] = useState<{
     action: 'ban' | 'unban'
     users: AdminUser[]
+  } | null>(null)
+  const [createOpen, setCreateOpen] = useState(false)
+  const [pendingDelete, setPendingDelete] = useState<AdminUser | null>(null)
+  const [deleting, setDeleting] = useState(false)
+  const [issuingReset, setIssuingReset] = useState(false)
+  // 一次性令牌只活在这个 state 里（对话框关掉即丢，页面不持久化）：它等价于改密凭据，进任何存储都是多一份泄露面。
+  const [resetLinkResult, setResetLinkResult] = useState<{
+    email: string
+    token: string
+    expiresIn: number
   } | null>(null)
 
   const requestedOffset = (page - 1) * pageSize
@@ -181,6 +205,53 @@ export function Accounts() {
     [runMutation],
   )
 
+  const handleDelete = useCallback(
+    async (target: AdminUser) => {
+      setPendingDelete(null)
+      setDeleting(true)
+      try {
+        await deleteUser(target.id)
+        toast.success(`已删除 ${target.email}，其全部数据已级联清除`)
+        void queryClient.invalidateQueries({ queryKey: USERS_QUERY_PREFIX })
+      } catch (error) {
+        toast.error(describeFailure(error))
+      } finally {
+        setDeleting(false)
+      }
+    },
+    [queryClient],
+  )
+
+  const handleResetLink = useCallback(async (target: AdminUser) => {
+    setIssuingReset(true)
+    try {
+      const link = await issuePasswordResetLink(target.id)
+      setResetLinkResult({ email: target.email, token: link.reset_token, expiresIn: link.expires_in })
+    } catch (error) {
+      toast.error(describeFailure(error))
+    } finally {
+      setIssuingReset(false)
+    }
+  }, [])
+
+  const handleCreated = useCallback(
+    (created: AdminUser) => {
+      void queryClient.invalidateQueries({ queryKey: USERS_QUERY_PREFIX })
+      toast.success(`已创建 ${created.email}（${ROLE_LABELS[created.role] ?? created.role}）`)
+    },
+    [queryClient],
+  )
+
+  const copyResetToken = useCallback(async () => {
+    if (!resetLinkResult) return
+    try {
+      await navigator.clipboard.writeText(resetLinkResult.token)
+      toast.success('重置令牌已复制，请通过安全渠道交给用户')
+    } catch {
+      toast.error('复制失败，请手动选中文本复制')
+    }
+  }, [resetLinkResult])
+
   /**
    * 批量封禁 / 解封：串行逐个提交，失败不中断。
    *
@@ -258,6 +329,13 @@ export function Accounts() {
     })
   }, [navigate])
 
+  const requestResetLink = useCallback(
+    (target: AdminUser) => {
+      void handleResetLink(target)
+    },
+    [handleResetLink],
+  )
+  const createRoles = creatableRoles(user?.role)
   const requestUnban = useCallback((target: AdminUser) => setPendingUnban(target), [])
   const requestRole = useCallback(
     (target: AdminUser, role: SettableRole) => setPendingRole({ user: target, role }),
@@ -300,6 +378,12 @@ export function Accounts() {
               {canManageRoles ? '修改角色同样立即生效，对方需重新登录。' : '角色设置仅超级管理员可用。'}
             </p>
           </div>
+          {canManageRoles ? (
+            <Button onClick={() => setCreateOpen(true)} className='gap-1.5'>
+              <Plus className='size-4' aria-hidden='true' />
+              新建用户
+            </Button>
+          ) : null}
         </div>
 
         <UsersToolbar
@@ -336,9 +420,11 @@ export function Accounts() {
           onRowSelectionChange={setRowSelection}
           currentUserEmail={currentUserEmail}
           canManageRoles={canManageRoles}
-          busy={isMutating}
+          busy={isMutating || deleting || issuingReset}
           onBan={setPendingBan}
           onUnban={requestUnban}
+          onDelete={setPendingDelete}
+          onResetLink={requestResetLink}
           onRoleChange={requestRole}
           onBulkBan={requestBulkBan}
           onBulkUnban={requestBulkUnban}
@@ -437,8 +523,88 @@ export function Accounts() {
           }}
         />
 
+        <ConfirmDialog
+          open={pendingDelete !== null}
+          onOpenChange={(open) => {
+            if (!open) setPendingDelete(null)
+          }}
+          title='删除用户'
+          desc={
+            pendingDelete
+              ? `将永久删除 ${pendingDelete.email} 及其全部数据：会话、同步记录、对话与消息、附件、用量记录、工具审计与执行环境租约都会级联清除；附件对象将尽力删除，沙箱产物留待存储桶生命周期清理。此操作不可恢复。`
+              : ''
+          }
+          confirmText='确认删除'
+          cancelBtnText='取消'
+          destructive
+          isLoading={deleting}
+          handleConfirm={() => {
+            if (pendingDelete) void handleDelete(pendingDelete)
+          }}
+        />
+
+        <Dialog
+          open={resetLinkResult !== null}
+          onOpenChange={(open) => {
+            if (!open) setResetLinkResult(null)
+          }}
+        >
+          <DialogContent className='sm:max-w-md'>
+            <DialogHeader>
+              <DialogTitle>密码重置链接</DialogTitle>
+              <DialogDescription>
+                已为 {resetLinkResult?.email ?? ''} 签发一次性重置令牌。请复制后通过安全渠道交给用户本人——令牌只显示这一次，关掉对话框后无法再查看，过期后需重新签发。
+              </DialogDescription>
+            </DialogHeader>
+            {resetLinkResult ? (
+              <>
+                <div className='flex flex-col gap-1.5'>
+                  <Label htmlFor='reset-link-token'>重置令牌</Label>
+                  <div className='flex gap-2'>
+                    <Input
+                      id='reset-link-token'
+                      readOnly
+                      value={resetLinkResult.token}
+                      onFocus={(event) => event.target.select()}
+                      aria-label='重置令牌'
+                      className='font-mono text-xs'
+                    />
+                    <Button
+                      type='button'
+                      variant='outline'
+                      onClick={() => void copyResetToken()}
+                      className='shrink-0 gap-1.5'
+                    >
+                      <Copy className='size-3.5' aria-hidden='true' />
+                      复制
+                    </Button>
+                  </div>
+                  <p className='text-xs text-muted-foreground'>
+                    有效期约 {Math.max(1, Math.round(resetLinkResult.expiresIn / 60))} 分钟，请尽快转交；
+                    用户端改密入口接入后，用户可在那里使用该令牌。
+                  </p>
+                </div>
+                <DialogFooter>
+                  <Button type='button' onClick={() => setResetLinkResult(null)}>
+                    完成
+                  </Button>
+                </DialogFooter>
+              </>
+            ) : null}
+          </DialogContent>
+        </Dialog>
+
+        {canManageRoles ? (
+          <CreateUserDialog
+            open={createOpen}
+            onOpenChange={setCreateOpen}
+            roles={createRoles}
+            onCreated={handleCreated}
+          />
+        ) : null}
+
         {/* 长任务的进度提示：批量串行时按钮已禁用，这里再把「正在做什么」说清楚 */}
-        {isMutating ? (
+        {isMutating || deleting || issuingReset ? (
           <p role='status' className='flex items-center gap-1.5 text-xs text-muted-foreground'>
             <Loader2 className='size-3 animate-spin' aria-hidden='true' />
             正在提交变更…

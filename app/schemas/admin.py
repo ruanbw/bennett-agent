@@ -9,7 +9,7 @@ import uuid
 from datetime import datetime
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator, model_validator
 
 from app.roles import ALL_ROLES, ROLE_USER
 from app.services.model_service.limits import (
@@ -444,6 +444,33 @@ class UserPage(BaseModel):
     total: int
     limit: int
     offset: int
+
+
+class AdminUserCreate(BaseModel):
+    """管理员建号请求。
+
+    与 `RoleUpdate` 同一条红线：`superadmin` 不在允许值里，最高一档只能经运维通道
+    （`scripts/seed_admin.py`）授予，不能通过 HTTP 互相提权。端点侧再以「新角色等级
+    必须低于操作者」兜底（见 `admin.py:create_user`），这里的 `Literal` 只是入口形状。
+    密码长度下限不在这里挡：`UserManager.validate_password` 是注册/改密共用的同一判据，
+    在这里再写一遍上限就会分叉；只挡空串与超长（与改密入参同一理由）。
+    """
+
+    email: EmailStr
+    password: str = Field(..., min_length=1, max_length=128)
+    role: Literal["user", "admin"] = ROLE_USER  # type: ignore[assignment]
+
+
+class PasswordResetLinkRead(BaseModel):
+    """管理员签发重置链接的响应：只回一次性令牌与有效期秒数。
+
+    令牌值只出现在这一次响应里（管理员手动转交），审计与日志只记动作、绝不记令牌值。
+    本产品目前没有消费该令牌的页面/路由（见 docs/features/accounts.md 的前提缺口），
+    管理员拿到令牌后需通过安全渠道交给用户，由后续改密入口消费。
+    """
+
+    reset_token: str
+    expires_in: int
 
 
 class AdminAuditRead(BaseModel):

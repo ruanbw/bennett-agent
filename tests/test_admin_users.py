@@ -31,16 +31,33 @@ class _Result:
         self.rowcount = rowcount
 
 
+class _KeyScalars:
+    def __init__(self, keys: list[str]) -> None:
+        self._keys = keys
+
+    def all(self) -> list[str]:
+        return list(self._keys)
+
+
 class _FakeSession:
     """只实现这三个端点用到的方法；`executed` 里能拿到原子守卫那条 UPDATE。"""
 
-    def __init__(self, target: User | None, *, rowcount: int = 1) -> None:
+    def __init__(
+        self,
+        target: User | None,
+        *,
+        rowcount: int = 1,
+        attachment_keys: list[str] | None = None,
+    ) -> None:
         self.target = target
         self.rowcount = rowcount
         self.commits = 0
         self.rollbacks = 0
         self.executed: list[Any] = []
         self.refreshed: list[Any] = []
+        self.deleted: list[Any] = []
+        self.scalar_statements: list[Any] = []
+        self._attachment_keys = attachment_keys or []
 
     async def get(self, _model: Any, _user_id: uuid.UUID) -> User | None:
         return self.target
@@ -57,6 +74,13 @@ class _FakeSession:
 
     async def refresh(self, obj: Any) -> None:
         self.refreshed.append(obj)
+
+    async def delete(self, obj: Any) -> None:
+        self.deleted.append(obj)
+
+    async def scalars(self, statement: Any) -> _KeyScalars:
+        self.scalar_statements.append(statement)
+        return _KeyScalars(self._attachment_keys)
 
 
 def make_user(role: str = "user", *, active: bool = True, user_id: uuid.UUID | None = None) -> User:
@@ -338,3 +362,427 @@ async def test_security_group_config_requires_superadmin(monkeypatch):
         "PERMISSION_CEILING", payload, cast(Any, None), admin=superadmin, session=cast(Any, _FakeSession(None))
     )
     assert calls == ["CHAT_RATE_LIMIT_PER_MINUTE", "PERMISSION_CEILING"]
+
+
+# ---------------------------------------------------------------------
+# 用户生命周期：建号 / 删号 / 重置链接签发
+# ---------------------------------------------------------------------
+
+
+class _FakeUserDb:
+    """真实 `UserManager` 的替身后端：只实现建号用到的 get_by_email / create。
+
+    用真实 manager 是刻意的：密码哈希断言（存的是 PasswordHelper 哈希不是明文）
+    只有走真实 `UserManager.create` 才有意义，假 manager 自己 hash 一次等于自证。
+    """
+
+    def __init__(self, existing: User | None = None) -> None:
+        self.existing = existing
+        self.created_dicts: list[dict[str, Any]] = []
+
+    async def get_by_email(self, _email: str) -> User | None:
+        return self.existing
+
+    async def create(self, user_dict: dict[str, Any]) -> User:
+        self.created_dicts.append(dict(user_dict))
+        user = User(email=user_dict["email"], hashed_password=user_dict["hashed_password"])
+        user.id = uuid.uuid4()
+        user.role = user_dict.get("role", "user")
+        user.is_active = user_dict.get("is_active", True)
+        user.is_superuser = user_dict.get("is_superuser", False)
+        user.is_verified = user_dict.get("is_verified", False)
+        return user
+
+
+def _real_manager(db: _FakeUserDb) -> Any:
+    from app.services.auth import UserManager
+
+    return UserManager(cast(Any, db))
+
+
+_STRONG_PASSWORD = "correct horse battery staple"
+
+
+async def test_create_user_as_user_and_admin_with_hashed_password(_stubs):
+    """超管可建 user（默认）与 admin；密码经真实 PasswordHelper 落库（哈希不是明文），
+    safe=True 的字典里没有 password 明文键，审计只记字段名不含密码值。"""
+    from app.schemas.admin import AdminUserCreate
+
+    operator = make_user("superadmin")
+
+    db = _FakeUserDb()
+    session = _FakeSession(None)
+    created = await admin_api.create_user(
+        AdminUserCreate(email="new-user@example.com", password=_STRONG_PASSWORD),
+        cast(Any, None),
+        admin=operator,
+        session=cast(Any, session),
+        user_manager=_real_manager(db),
+    )
+    assert created.email == "new-user@example.com"
+    assert created.role == "user"
+    assert created.is_superuser is False
+    assert created.is_verified is False  # 普通用户与注册同一语义：未验证
+    assert session.commits == 1 and [user.id for user in session.refreshed] == [created.id]
+    (created_dict,) = db.created_dicts
+    assert "password" not in created_dict
+    assert created_dict["hashed_password"] != _STRONG_PASSWORD
+    assert created_dict["hashed_password"].startswith("$argon2id$")
+
+    db2 = _FakeUserDb()
+    created_admin = await admin_api.create_user(
+        AdminUserCreate(email="new-admin@example.com", password=_STRONG_PASSWORD, role="admin"),
+        cast(Any, None),
+        admin=operator,
+        session=cast(Any, _FakeSession(None)),
+        user_manager=_real_manager(db2),
+    )
+    assert created_admin.role == "admin"
+    assert created_admin.is_superuser is True  # >= admin 的镜像
+    assert created_admin.is_verified is True  # 管理员一并记为已验证（role_assignment）
+
+    # 两次建号各落一行审计，字段名只有 email/password/role，明文密码不在任何审计字段里
+    assert [call[0][2] for call in _stubs["audit"]] == ["user.create", "user.create"]
+    assert _stubs["audit"][0][0][5] == ["email", "password", "role"]
+    assert _STRONG_PASSWORD not in repr(_stubs["audit"])
+
+
+async def test_create_user_rejects_non_superadmin_operator():
+    """建号与改角色同级：普通 admin 直调也拒绝（函数内纵深防御让直调可断言，
+    HTTP 层还有 Depends(current_superadmin) 第一道）。"""
+    from app.schemas.admin import AdminUserCreate
+
+    with pytest.raises(HTTPException) as exc:
+        await admin_api.create_user(
+            AdminUserCreate(email="x@example.com", password=_STRONG_PASSWORD),
+            cast(Any, None),
+            admin=make_user("admin"),
+            session=cast(Any, _FakeSession(None)),
+            user_manager=_real_manager(_FakeUserDb()),
+        )
+    assert exc.value.status_code == 403
+
+
+async def test_create_user_rejects_same_or_higher_role():
+    """新角色等级必须低于操作者：HTTP 层 `superadmin` 已被 Literal 挡成 422，
+    这里用绕过 schema 的入参验证函数内的等级兜底同样拒绝（400）。"""
+    from pydantic import ValidationError
+
+    from app.schemas.admin import AdminUserCreate
+
+    with pytest.raises(ValidationError):
+        AdminUserCreate(email="root2@example.com", password=_STRONG_PASSWORD, role="superadmin")  # type: ignore[arg-type]
+
+    sneaky = cast(
+        Any,
+        type("P", (), {"email": "root2@example.com", "password": _STRONG_PASSWORD, "role": "superadmin"})(),
+    )
+    with pytest.raises(HTTPException) as exc:
+        await admin_api.create_user(
+            sneaky,
+            cast(Any, None),
+            admin=make_user("superadmin"),
+            session=cast(Any, _FakeSession(None)),
+            user_manager=_real_manager(_FakeUserDb()),
+        )
+    assert exc.value.status_code == 400
+    assert "自身" in exc.value.detail
+
+
+async def test_create_user_email_conflict_is_409(_stubs):
+    """邮箱已存在 → 409（与模型创建重复同口径），且不落审计行。"""
+    from app.schemas.admin import AdminUserCreate
+
+    db = _FakeUserDb(existing=make_user("user"))
+    with pytest.raises(HTTPException) as exc:
+        await admin_api.create_user(
+            AdminUserCreate(email="dup@example.com", password=_STRONG_PASSWORD),
+            cast(Any, None),
+            admin=make_user("superadmin"),
+            session=cast(Any, _FakeSession(None)),
+            user_manager=_real_manager(db),
+        )
+    assert exc.value.status_code == 409
+    assert db.created_dicts == []
+    assert _stubs["audit"] == []
+
+
+async def test_create_user_weak_password_is_400(_stubs):
+    """密码不达标（<12 位）→ 400 并带 validate_password 的原因，通过真实 manager 校验。"""
+    from app.schemas.admin import AdminUserCreate
+
+    with pytest.raises(HTTPException) as exc:
+        await admin_api.create_user(
+            AdminUserCreate(email="weak@example.com", password="short"),
+            cast(Any, None),
+            admin=make_user("superadmin"),
+            session=cast(Any, _FakeSession(None)),
+            user_manager=_real_manager(_FakeUserDb()),
+        )
+    assert exc.value.status_code == 400
+    assert "12" in exc.value.detail
+    assert _stubs["audit"] == []
+
+
+class _FakeObjectStore:
+    def __init__(self, fail_keys: Any = ()) -> None:
+        self.deleted: list[str] = []
+        self.fail_keys = set(fail_keys)
+
+    async def delete(self, key: str) -> None:
+        self.deleted.append(key)
+        if key in self.fail_keys:
+            raise RuntimeError("s3 down")
+
+
+def _stub_object_store(monkeypatch, store: _FakeObjectStore) -> None:
+    monkeypatch.setattr("app.services.storage.get_object_store", lambda: store)
+
+
+async def test_delete_user_success_recycles_sandbox_then_deletes_objects(_stubs, monkeypatch):
+    """admin 删 user：先回收沙箱（此时行还没删）→ 删行提交 → 删附件对象 → 撤会话 → 审计。"""
+    admin, target = make_user("admin"), make_user("user")
+    session = _FakeSession(target, attachment_keys=["attachments/a/1.png", "attachments/a/2.txt"])
+    store = _FakeObjectStore()
+    _stub_object_store(monkeypatch, store)
+
+    sandbox_seen_deleted: list[Any] = []
+
+    async def recording_destroy(user_id: uuid.UUID) -> int:
+        sandbox_seen_deleted.append(list(session.deleted))
+        return 1
+
+    monkeypatch.setattr("app.services.sandbox.reaper.destroy_leases_for_user", recording_destroy)
+
+    response = await admin_api.delete_user(target.id, admin=admin, session=cast(Any, session))
+
+    assert response.status_code == 204
+    assert sandbox_seen_deleted == [[]]  # 沙箱回收发生在删行之前
+    assert session.deleted == [target]
+    assert session.commits == 1
+    assert store.deleted == ["attachments/a/1.png", "attachments/a/2.txt"]
+    assert _stubs["tokens"] == [target.id]
+    assert _stubs["audit"] == [((admin.id, admin.email, "user.delete", "user", target.id, []), {})]
+
+
+async def test_delete_user_is_best_effort_for_attachment_objects(_stubs, monkeypatch):
+    """某个附件对象删失败只记日志：删行已成功，其余对象照删，端点仍回 204。"""
+    admin, target = make_user("admin"), make_user("user")
+    session = _FakeSession(target, attachment_keys=["attachments/a/bad.png", "attachments/a/ok.png"])
+    store = _FakeObjectStore(fail_keys={"attachments/a/bad.png"})
+    _stub_object_store(monkeypatch, store)
+
+    response = await admin_api.delete_user(target.id, admin=admin, session=cast(Any, session))
+
+    assert response.status_code == 204
+    assert session.deleted == [target]
+    assert store.deleted == ["attachments/a/bad.png", "attachments/a/ok.png"]
+
+
+async def test_delete_user_guards_self_peer_and_missing():
+    """删自己 / 同级 / 更高级被对称规则拒绝（admin 删 admin、admin 删超管），不存在 404。"""
+    admin = make_user("admin")
+
+    session = _FakeSession(make_user("user"))
+    with pytest.raises(HTTPException) as exc:
+        await admin_api.delete_user(admin.id, admin=admin, session=cast(Any, session))
+    assert exc.value.status_code == 400
+    assert session.deleted == [] and session.commits == 0
+
+    for target_role, expected in (("admin", "同级"), ("superadmin", "超级管理员")):
+        session = _FakeSession(make_user(target_role))
+        with pytest.raises(HTTPException) as exc:
+            await admin_api.delete_user(uuid.uuid4(), admin=admin, session=cast(Any, session))
+        assert exc.value.status_code == 400
+        assert expected in exc.value.detail
+        assert session.deleted == [] and session.commits == 0
+
+    with pytest.raises(HTTPException) as exc:
+        await admin_api.delete_user(uuid.uuid4(), admin=admin, session=cast(Any, _FakeSession(None)))
+    assert exc.value.status_code == 404
+
+
+def _delete_statement(session: _FakeSession) -> Any:
+    deletes = [s for s in session.executed if str(s).lstrip().upper().startswith("DELETE")]
+    assert len(deletes) == 1, f"预期恰好一条 DELETE，实际 {len(deletes)} 条：{session.executed}"
+    return deletes[0]
+
+
+async def test_delete_peer_superadmin_uses_atomic_last_admin_guard(_stubs, monkeypatch):
+    """超管删另一个超管走原子守卫：同一把 advisory lock（与降级共用）+ 单条 DELETE
+    带 count 子查询，`> 1` 谓词锁死后不留最后一个超管。"""
+    _stub_object_store(monkeypatch, _FakeObjectStore())
+    operator, target = make_user("superadmin"), make_user("superadmin")
+    session = _FakeSession(target, rowcount=1)
+
+    response = await admin_api.delete_user(target.id, admin=operator, session=cast(Any, session))
+
+    assert response.status_code == 204
+    assert session.deleted == []  # 超管路径不走 ORM delete，走原子 DELETE
+    assert len(session.executed) == 2
+    assert "pg_advisory_xact_lock" in str(session.executed[0])
+    statement = _delete_statement(session)
+    sql = str(statement.compile(compile_kwargs={"literal_binds": True}))
+    assert "DELETE" in sql.upper()
+    assert "count(" in sql.lower(), sql
+    where = str(statement.whereclause.compile(compile_kwargs={"literal_binds": True}))
+    assert "role = 'superadmin'" in where, where
+    assert where.rstrip().endswith("> 1"), where
+    assert session.commits == 1
+    assert _stubs["leases"] == [target.id]
+    assert _stubs["tokens"] == [target.id]
+
+
+async def test_delete_last_superadmin_is_refused_and_rolls_back(_stubs, monkeypatch):
+    """原子守卫 rowcount==0（只剩最后一个超管）：回滚 + 400，不删行、不删对象、不落审计。"""
+    store = _FakeObjectStore()
+    _stub_object_store(monkeypatch, store)
+    operator, target = make_user("superadmin"), make_user("superadmin")
+    session = _FakeSession(target, rowcount=0, attachment_keys=["attachments/a/1.png"])
+
+    with pytest.raises(HTTPException) as exc:
+        await admin_api.delete_user(target.id, admin=operator, session=cast(Any, session))
+
+    assert exc.value.status_code == 400
+    assert "最后一个" in exc.value.detail
+    assert session.rollbacks == 1
+    assert session.commits == 0
+    assert session.deleted == []
+    assert store.deleted == []
+    assert _stubs["tokens"] == []
+    assert _stubs["audit"] == []
+
+
+async def test_reset_link_success_returns_framework_token_without_auditing_it(_stubs):
+    """真实 manager 的 forgot_password 签发 JWT（框架路径）：响应带令牌与有效期，
+    审计行只有动作名，令牌值不进审计。"""
+    admin, target = make_user("admin"), make_user("user")
+    session = _FakeSession(target)
+
+    result = await admin_api.issue_password_reset_link(
+        target.id,
+        cast(Any, None),
+        admin=admin,
+        session=cast(Any, session),
+        user_manager=_real_manager(_FakeUserDb()),
+    )
+
+    assert result.reset_token and result.reset_token.count(".") == 2  # JWT 三段式
+    assert result.expires_in == 3600  # 框架默认 reset_password_token_lifetime_seconds
+    assert len(_stubs["audit"]) == 1
+    args, kwargs = _stubs["audit"][0]
+    assert args == (admin.id, admin.email, "user.password_reset_link", "user", target.id, [])
+    assert kwargs == {}
+    assert result.reset_token not in repr((args, kwargs))
+
+
+async def test_reset_link_refuses_banned_user_before_issuing(_stubs):
+    """封禁账号拒绝签发（也登录不了，签发无意义）；与框架 UserInactive 同语义，
+    但在签发前拦截，文案与改角色的「先解封」口径一致。"""
+    admin = make_user("admin")
+    banned = make_user("user", active=False)
+
+    with pytest.raises(HTTPException) as exc:
+        await admin_api.issue_password_reset_link(
+            banned.id,
+            cast(Any, None),
+            admin=admin,
+            session=cast(Any, _FakeSession(banned)),
+            user_manager=_real_manager(_FakeUserDb()),
+        )
+
+    assert exc.value.status_code == 400
+    assert "解封" in exc.value.detail
+    assert _stubs["audit"] == []
+
+
+async def test_reset_link_guards_self_peer_superadmin_and_missing():
+    """封禁同级对称守卫：不能给自己、同级 admin、超管签发；不存在 404。
+    超管 operator 给 admin 签发则放行（等级严格低于操作者）。"""
+    admin = make_user("admin")
+
+    session = _FakeSession(make_user("user"))
+    with pytest.raises(HTTPException) as exc:
+        await admin_api.issue_password_reset_link(
+            admin.id,
+            cast(Any, None),
+            admin=admin,
+            session=cast(Any, session),
+            user_manager=_real_manager(_FakeUserDb()),
+        )
+    assert exc.value.status_code == 400
+
+    for role in ("admin", "superadmin"):
+        with pytest.raises(HTTPException) as exc:
+            await admin_api.issue_password_reset_link(
+                uuid.uuid4(),
+                cast(Any, None),
+                admin=admin,
+                session=cast(Any, _FakeSession(make_user(role))),
+                user_manager=_real_manager(_FakeUserDb()),
+            )
+        assert exc.value.status_code == 400
+
+    with pytest.raises(HTTPException) as exc:
+        await admin_api.issue_password_reset_link(
+            uuid.uuid4(),
+            cast(Any, None),
+            admin=admin,
+            session=cast(Any, _FakeSession(None)),
+            user_manager=_real_manager(_FakeUserDb()),
+        )
+    assert exc.value.status_code == 404
+
+    result = await admin_api.issue_password_reset_link(
+        uuid.uuid4(),
+        cast(Any, None),
+        admin=make_user("superadmin"),
+        session=cast(Any, _FakeSession(make_user("admin"))),
+        user_manager=_real_manager(_FakeUserDb()),
+    )
+    assert result.reset_token
+
+
+def _route_dependant_calls(dependant: Any) -> list[Any]:
+    calls = [dep.call for dep in dependant.dependencies]
+    for dep in dependant.dependencies:
+        calls.extend(_route_dependant_calls(dep))
+    return calls
+
+
+def test_lifecycle_routes_carry_decided_guard_levels():
+    """守卫级别锁死在路由依赖上：建号 = superadmin（与改角色同级），
+    重置链接 = admin（与封禁同级、不升 superadmin）。直调函数绕过依赖，
+    这一层由路由检查断言（与审计列表端点的既有惯例一致）。"""
+    from app import server
+    from app.services.auth import current_admin, current_superadmin
+    from tests.test_server import _iter_effective_routes
+
+    def find(path: str, method: str) -> Any:
+        (route,) = [
+            r
+            for r in _iter_effective_routes(server.app.routes)
+            if getattr(r, "path", None) == path and method in (getattr(r, "methods", None) or set())
+        ]
+        return route
+
+    create_calls = _route_dependant_calls(find("/api/admin/users", "POST").dependant)
+    assert current_superadmin in create_calls
+
+    reset_calls = _route_dependant_calls(find("/api/admin/users/{user_id}/reset-link", "POST").dependant)
+    assert current_admin in reset_calls
+    assert current_superadmin not in reset_calls
+
+    delete_calls = _route_dependant_calls(find("/api/admin/users/{user_id}", "DELETE").dependant)
+    assert current_admin in delete_calls
+    assert current_superadmin not in delete_calls
+
+
+async def test_plain_user_is_forbidden_from_admin_guard():
+    """普通用户在 HTTP 层由 router/current_admin 给 403（重置链接与删号同级）：
+    直调 current_admin 断言该拒绝形状，与审计端点测试同一惯例。"""
+    from app.services.auth import current_admin
+
+    with pytest.raises(HTTPException) as exc:
+        await current_admin(user=make_user("user"))
+    assert exc.value.status_code == 403

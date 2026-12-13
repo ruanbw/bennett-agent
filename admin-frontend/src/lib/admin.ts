@@ -659,6 +659,49 @@ export function setUserRole(userId: string, role: SettableRole): Promise<AdminUs
   });
 }
 
+export interface CreateUserPayload {
+  email: string;
+  password: string;
+  /** 只能选 `user` / `admin`：超管不可经 HTTP 授予，与后端 `AdminUserCreate` 的 Literal 对齐。 */
+  role: SettableRole;
+}
+
+/**
+ * 管理员建号（仅 superadmin，与改角色同级）。
+ *
+ * 邮箱已被注册时后端回 409「该邮箱已被注册」，由 `describeFailure` 原样显示；
+ * 密码不合规回 400 带具体原因（至少 12 位）。成功返回新建的 `AdminUser`。
+ */
+export function createUser(payload: CreateUserPayload): Promise<AdminUser> {
+  return request<AdminUser>('/api/admin/users', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+/**
+ * 删除用户：级联清除该用户全部数据（会话/同步/对话与消息/附件/用量账本/工具审计/环境租约），不可恢复。
+ *
+ * 后端守卫与封禁同级对称，界面先按同一规则禁用按钮；最后一个超管在后端还有原子守卫拒绝。
+ */
+export function deleteUser(userId: string): Promise<void> {
+  return request<void>(`/api/admin/users/${userId}`, { method: 'DELETE' });
+}
+
+/** 签发重置链接的响应：一次性令牌 + 有效期秒数（框架默认 3600）。令牌只显示这一次，页面不持久化。 */
+export interface PasswordResetLink {
+  reset_token: string;
+  expires_in: number;
+}
+
+/**
+ * 为用户签发密码重置令牌（与封禁同级）。已封禁账号后端拒绝（改密也登录不了）。
+ * 目前用户端没有消费该令牌的页面：管理员把令牌通过安全渠道手动转交用户。
+ */
+export function issuePasswordResetLink(userId: string): Promise<PasswordResetLink> {
+  return request<PasswordResetLink>(`/api/admin/users/${userId}/reset-link`, { method: 'POST' });
+}
+
 /**
  * 取系统配置目录。
  *

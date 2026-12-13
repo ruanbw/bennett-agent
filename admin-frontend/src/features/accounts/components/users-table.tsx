@@ -7,7 +7,7 @@ import {
   type OnChangeFn,
   type RowSelectionState,
 } from '@tanstack/react-table'
-import { ShieldCheck, ShieldMinus, UserX, X } from 'lucide-react'
+import { KeyRound, ShieldCheck, ShieldMinus, Trash2, UserX, X } from 'lucide-react'
 
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -32,7 +32,9 @@ import { ROLE_LABELS, type AdminUser, type SettableRole } from '@/lib/admin'
 import {
   banBlockedReason,
   canSelectUser,
+  deleteBlockedReason,
   isSelf,
+  resetLinkBlockedReason,
   roleChangeBlockReason,
   settledRole,
 } from '../lib/user-rules'
@@ -56,6 +58,8 @@ type UsersTableProps = {
   busy: boolean
   onBan: (user: AdminUser) => void
   onUnban: (user: AdminUser) => void
+  onDelete: (user: AdminUser) => void
+  onResetLink: (user: AdminUser) => void
   onRoleChange: (user: AdminUser, role: SettableRole) => void
   onBulkBan: (users: AdminUser[]) => void
   onBulkUnban: (users: AdminUser[]) => void
@@ -83,6 +87,8 @@ export function UsersTable({
   busy,
   onBan,
   onUnban,
+  onDelete,
+  onResetLink,
   onRoleChange,
   onBulkBan,
   onBulkUnban,
@@ -204,11 +210,13 @@ export function UsersTable({
         cell: ({ row }) => {
           const user = row.original
           const banReason = banBlockedReason(user, currentUserEmail, canManageRoles)
+          const deleteReason = deleteBlockedReason(user, currentUserEmail, canManageRoles)
+          const resetReason = resetLinkBlockedReason(user, currentUserEmail, canManageRoles)
           const roleReason = roleChangeBlockReason(user, currentUserEmail, canManageRoles)
           const currentRole = settledRole(user.role)
 
           return (
-            <div className='flex items-center justify-end gap-1.5'>
+            <div className='flex flex-wrap items-center justify-end gap-1.5'>
               {canManageRoles && user.role !== 'superadmin' ? (
                 <span title={roleReason ?? undefined} className='inline-flex'>
                   <Select
@@ -262,15 +270,45 @@ export function UsersTable({
                 )}
               </span>
 
+              <span title={resetReason ?? undefined} className='inline-flex'>
+                <Button
+                  variant='ghost'
+                  size='sm'
+                  disabled={busy || resetReason !== null}
+                  onClick={() => onResetLink(user)}
+                  aria-label={`签发重置链接 ${user.email}`}
+                  className='gap-1'
+                >
+                  <KeyRound className='size-3.5' aria-hidden='true' />
+                  重置链接
+                </Button>
+              </span>
+
+              <span title={deleteReason ?? undefined} className='inline-flex'>
+                <Button
+                  variant='ghost'
+                  size='sm'
+                  disabled={busy || deleteReason !== null}
+                  onClick={() => onDelete(user)}
+                  aria-label={`删除 ${user.email}`}
+                  className='gap-1 text-destructive hover:bg-destructive/10 hover:text-destructive'
+                >
+                  <Trash2 className='size-3.5' aria-hidden='true' />
+                  删除
+                </Button>
+              </span>
+
               {/* 禁用理由对读屏用户也要可见：抵在按钮上的 title 在触摸设备上摸不到 */}
               {banReason ? <span className='sr-only'>（{banReason}）</span> : null}
+              {resetReason ? <span className='sr-only'>（{resetReason}）</span> : null}
+              {deleteReason ? <span className='sr-only'>（{deleteReason}）</span> : null}
             </div>
           )
         },
-        meta: { className: 'w-56' },
+        meta: { className: 'w-80' },
       },
     ],
-    [busy, canManageRoles, currentUserEmail, onBan, onRoleChange, onUnban],
+    [busy, canManageRoles, currentUserEmail, onBan, onDelete, onResetLink, onRoleChange, onUnban],
   )
 
   const table = useReactTable({
@@ -389,7 +427,7 @@ export function UsersTable({
 
       <p className='flex items-center gap-1.5 border-t px-3 py-2 text-xs text-muted-foreground'>
         <ShieldMinus className='size-3.5' aria-hidden='true' />
-        封禁/解封不允许跨越等级：管理员只能管理普通用户，超级管理员只能经运维通道调整。
+        封禁/解封/删除/重置链接不允许跨越等级：管理员只能管理普通用户，超级管理员只能经运维通道调整。删除会级联清除该用户全部数据，不可恢复。
       </p>
     </Card>
   )

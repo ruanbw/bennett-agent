@@ -19,7 +19,7 @@ description: fastapi-users 的 HttpOnly Cookie 会话、三档 RBAC 边界、限
 
 注册返回 202 而不是 201 是刻意的：框架自带的注册路由在邮箱已存在时返回 400，等于给了邮箱枚举接口。新建成功与已存在都返回同样的 202 + 空 body，前端随后用同一组凭据登录。改密的错误码统一用 400 而不是 401：401 会被前端的全局处理当成「会话过期」直接登出，而填错当前密码不该有这种后果。
 
-没有忘记密码与邮箱验证路由：项目未配 SMTP，挂上却不发信比没有更糟。超管密码丢失的恢复通道是 `scripts/seed_admin.py --force-reset`。
+没有公开的自助忘记密码与邮箱验证路由：项目未配 SMTP，挂上却不发信比没有更糟。管理员可以在后台为普通用户签发一次性重置令牌（见下方「重置链接签发」），但用户端尚没有消费该令牌的页面。超管密码丢失的恢复通道是 `scripts/seed_admin.py --force-reset`。
 
 ## 会话与 Cookie
 
@@ -43,8 +43,8 @@ description: fastapi-users 的 HttpOnly Cookie 会话、三档 RBAC 边界、限
 | 角色 | `role` 值 | 能力 | 边界 |
 | --- | --- | --- | --- |
 | 普通用户 | `user` | 只能对话 | 不能进管理后台 |
-| 管理员 | `admin` | 管提供商与模型、封禁/解封普通用户、搜索用户列表 | **不能改任何人的角色**；不能封禁或解封同级与更高级账号 |
-| 超级管理员 | `superadmin` | 管理员的全部能力，加上改别人的角色 | 不能改自己的角色；不能降级最后一个 superadmin |
+| 管理员 | `admin` | 管提供商与模型、封禁/解封/删除普通用户、签发重置链接、搜索用户列表 | **不能改任何人的角色、不能建号**；不能封禁/解封/删除同级与更高级账号 |
+| 超级管理员 | `superadmin` | 管理员的全部能力，加上改别人的角色、管理员建号 | 不能改自己的角色；不能降级或删除最后一个 superadmin |
 
 鉴权只读 `user.role`，不读 `is_superuser`——后者只是 `role >= admin` 的派生镜像，由 `apply_role()` 单点写入。两个判据并存必然漂移。
 
@@ -89,6 +89,31 @@ IP 取值只采信受信代理标头：直连对端必须落在 `TRUSTED_PROXY_I
 角色变更成功后删除该用户的全部会话：旧 token 还能用等于「权限变更要等下次登录才生效」。
 
 请求体只接受 `user` / `admin` 两个值（`Literal`，非法值在入口就 422）。`superadmin` 刻意不在其中：最高一档只能经运维通道授予，不能通过 HTTP 互相提权。
+
+## 管理员建号
+
+`POST /api/admin/users` 只允许 superadmin 调用，与改角色同级——定级依据是「建号时选定角色」与「改角色」同属授信动作（一次性完成注册 + 授角色），停在 `current_admin` 会让任意管理员批量开号。请求含 `email`、`password`、`role`（默认 `user`，只接受 `user`/`admin`）：
+
+- 新角色等级必须严格低于操作者。最高一档不设「超管建超管」的 HTTP 例外（与改角色同一红线）；要新增超管仍走 `scripts/seed_admin.py`。
+- 落库复用 `UserManager.create(safe=True)`，密码哈希与注册走同一套 `PasswordHelper`（Argon2）；角色经 `apply_role()` 单点写入，管理员账号一并置已验证，普通用户与自助注册同语义（未验证）。
+- 邮箱已被注册回 **409**（与模型创建重复同口径；注册的 202 是为防匿名邮箱枚举，管理员端本就能看全量列表）；密码不合规回 400 并带长度校验的具体原因。
+- 成功落 `user.create` 审计，只记字段名（`email`/`password`/`role`），不记密码值。
+
+## 删除用户
+
+`DELETE /api/admin/users/{id}` 守卫与封禁对称：不能删自己，不能删同级或更高级；唯一例外是超管删另一个超管，但库里必须不止一个超管——用与降级守卫同一把事务级 advisory lock 和同一条带计数子查询的原子 `DELETE`（`remaining > 1`），共用锁是因为守的是同一个「至少留一个超管」不变量。删除是物理删行、本批不加软删除列，靠建库的外键级联：`accesstoken`、`sync_counter`、`conversation`、`message`（经会话复合外键）、`attachment`、`usage_ledger`、`tool_audit`、`sandbox_lease`（连带 `sandbox_command`）全部 `ON DELETE CASCADE`；`admin_audit.actor_user_id` 是 `SET NULL`，被删者的历史审计行保留 `actor_email` 快照。
+
+执行顺序：先 `destroy_leases_for_user` 回收沙箱机器（失败只告警，坏机器最迟被空闲回收）→ 删行前捕获附件对象键（行删后键即失联）→ 删 user 行并提交 → 逐条尽力删附件对象（失败只记日志，留孤儿对象待桶清理，与孤儿附件回收同一取舍）→ 撤该用户会话（级联其实已删光，这次是显式兜底）→ 落 `user.delete` 审计。沙箱产物对象（`{prefix}/{user_id}/{lease_id}/…`）**不随行删除**：对象存储接口没有列举/前缀删除，逐键删除又删不干净（归档与清单是两个键），端点记一条 warning 后留待存储桶生命周期规则清理，不在本端点发明前缀删除。目标不存在回 404。
+
+## 重置链接签发
+
+`POST /api/admin/users/{id}/reset-link` 守卫与**封禁**同级（不对称拒绝自己、同级与更高级）：签发重置是日常的账号恢复协助，不改变对方权限等级、不授予任何能力，与封禁同属「管人」而非「授人以权」；超管行沿既有口径不可经 HTTP 操作，其密码恢复仍走 `scripts/seed_admin.py --force-reset`。已封禁账号**拒绝签发**（回 400，请先解封）——封禁账号改了密码也登录不了，签发只多一个可传播的凭据；框架 `forgot_password` 对停用账号抛 `UserInactive`，语义与此处一致，端点再兜底一次。
+
+令牌由框架方法签发，不自研签名格式：`BaseUserManager.forgot_password(user)` 用 `AUTH_SECRET` 生成 JWT（指纹绑定当前密码哈希），在 `on_after_forgot_password` 钩子里把令牌交给端点；端点在请求级 manager 实例上临时接住该钩子，有效期取框架的 `reset_password_token_lifetime_seconds`（默认 3600 秒），响应体回 `{reset_token, expires_in}`。审计只记 `user.password_reset_link` 动作，令牌值绝不进审计行或日志。
+
+::: warning 消费前提缺口
+框架的消费端 `UserManager.reset_password` 在 manager 上存在，但产品没有挂任何公开路由、用户端也没有重置密码页面组件，管理后台拿到令牌后只能由管理员通过安全渠道手动交给用户。令牌真正可自助消费的前提是后续接入一个改密入口（校验令牌后调用框架消费端），不在本批范围。
+:::
 
 ## 播种初始超级管理员
 
