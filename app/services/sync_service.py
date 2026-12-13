@@ -863,6 +863,16 @@ async def pull(user_id: uuid.UUID, since: int, limit: int | None = None) -> Pull
             messages_more = True
         message_rows = kept
 
+        # 计数器与行查询不在同一快照（READ COMMITTED 每条语句一个新快照）：墓碑回收若刚好
+        # 插在两次读之间，本次看到旧的 `purged_before`（不触发 410）、却看不到已被删掉的
+        # 墓碑行，随后把游标推进到 head，下一次 410 再也不会触发。查完行再读一次水位，
+        # 用较大值判定；最坏只是多一次保守的 410。
+        _, purged_after = await _counter_state(session, user_id)
+        if purged_after > purged_before:
+            purged_before = purged_after
+            if 0 < since < purged_before:
+                raise StaleCursor(f"游标 {since} 早于已回收的墓碑版本 {purged_before}，需要全量重拉")
+
         # 游标只能前进到「两路都拉完」的位置：只截断一路就取那一路的最后一行，两路都
         # 截断取较小值。被多返回的行客户端会重复收到一次，无害。
         stops = []

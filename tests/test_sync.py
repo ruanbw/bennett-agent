@@ -792,3 +792,33 @@ async def test_sync_endpoints_require_login():
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
         assert (await client.get("/api/sync/pull")).status_code == 401
         assert (await client.post("/api/sync/push", json={"conversations": [], "messages": []})).status_code == 401
+
+
+class _RaceCounterSession(_CounterStateSession):
+    """计数器每次读返回不同水位，模拟回收插在「读计数器」与「查行」之间。"""
+
+    def __init__(self, head: int, purged_values: list[int]) -> None:
+        super().__init__(head, purged_values[0])
+        self._values = iter(purged_values)
+
+    async def execute(self, statement):  # noqa: ANN001, ANN201
+        if "sync_counter" in str(statement):
+            value = next(self._values)
+            return SimpleNamespace(one_or_none=lambda: (self.head, value))
+        return SimpleNamespace(scalars=lambda: SimpleNamespace(all=lambda: []))
+
+
+async def test_purge_racing_the_row_query_still_reports_stale(monkeypatch):
+    """读计数器时 watermark=5，查完行后已推进到 9：必须以较新的水位判定 410。
+
+    否则本次看不到已回收的墓碑、却把游标推进到 head，下一次 since>purged_before，
+    410 再也不会触发，那台设备永久留着服务端已删的会话。
+    """
+    monkeypatch.setattr(
+        sync_service,
+        "async_session_maker",
+        lambda: _RaceCounterSession(100, [5, 9]),
+    )
+
+    with pytest.raises(sync_service.StaleCursor):
+        await sync_service.pull(uuid.uuid4(), since=6)
