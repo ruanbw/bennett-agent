@@ -1,10 +1,22 @@
--- Bennett Agent schema，唯一事实来源。整段幂等，在一个事务里执行。
--- 改表直接改这里，然后重建开发库：docker compose down -v && docker compose up -d postgres
+-- Bennett Agent schema，目标形状的唯一事实来源。整段幂等，在一个事务里执行。
+-- 开发库改表：改这里后重建即可：docker compose down -v && docker compose up -d postgres
 --
 -- 枚举列一律带 CHECK：取值必须与 Python 常量逐字一致（state 见 services/sandbox/lease.py，
 -- role 见 app/roles.py，auth_style 见 services/model_service/presets.py）。
 -- 线上补加约束必须分两步：先 ADD CONSTRAINT ... NOT VALID（只拿短暂的锁，不扫表），
 -- 再 VALIDATE CONSTRAINT（SHARE UPDATE EXCLUSIVE，不阻塞读写）；直接 ADD 会 ACCESS EXCLUSIVE 扫全表。
+--
+-- 结构版本与增量迁移（bump 流程，细节见 sql/migrations/README.md）：
+--   * app_setting 里的 schema_version 记录当前结构版本。既有表的加列/改约束在
+--     sql/migrations/ 里新增一份 NNN_<slug>.sql（一个文件一个变更、事务内幂等语句），
+--     启动时由 app/db/schema.py 按版本自动应用到存量库。
+--   * 改既有表结构时两处同步：存量库靠新迁移文件补，本脚本同步改到目标形状
+--     （新库首建即是最终结构），并把文件末尾写入的 schema_version 改成迁移目录的最高序号
+--     （不一致时启动直接报错点名，不留一行默默错版）。
+--   * 新库：本脚本建表即是目标形状，末尾标记直接置为当前最高版，运行器跳过全部历史迁移、
+--     不重放。存量库：末尾的 ON CONFLICT DO NOTHING 不回退已升到的更高版本，运行器再按
+--     schema_version 只补执行更高序号的文件。
+--   * 大表索引不要塞进迁移：需要 CONCURRENTLY 的索引不能进事务块，单独手工执行。
 
 CREATE TABLE IF NOT EXISTS app_setting (
     key        VARCHAR(80) NOT NULL PRIMARY KEY,
@@ -301,3 +313,13 @@ FROM (VALUES
      ) AS v (email, hashed_password, is_superuser, role)
 WHERE coalesce(current_setting('bennett.app_env', true), 'development') NOT IN ('production', 'staging')
 ON CONFLICT (email) DO NOTHING;
+
+-- 结构版本标记：当前最高序号必须与 sql/migrations/ 目录的最高序号一致（启动时校验对齐）。
+-- ON CONFLICT DO NOTHING 是刻意的：本脚本每次启动都跑，存量生产库可能已被运行器升到更高
+-- 版本，直接覆盖会把版本写回、让已应用的迁移在下次启动被重放。新库靠这一行拿到基线版本，
+-- 运行器据此跳过历史迁移（目标形状本脚本已建完）。例外：表已存在却从未有过标记行的老库，
+-- 应用启动时会跳过这一行（留作缺失），让运行器按版本 0 起补齐全部迁移后自行置位。
+-- bump 流程见文件头注释。
+INSERT INTO app_setting (key, value, updated_at)
+VALUES ('schema_version', '1', now())
+ON CONFLICT (key) DO NOTHING;

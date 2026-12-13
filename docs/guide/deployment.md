@@ -215,21 +215,31 @@ SANDBOX_SERVER_API_KEY=<强随机>
 
 OpenSandbox server 的存储在生产要用 PostgreSQL（多实例必须共享同一个库），本地 `docker/opensandbox.toml` 里的 SQLite 只服务单机。
 
-## 数据库结构：幂等，无增量迁移
+## 数据库结构：init.sql 定形状，增量迁移补存量
 
-`sql/init.sql` 是数据库结构的**唯一事实来源**，整段幂等、在单个事务里逐句执行，应用启动时执行一次（`DATABASE_APPLY_SCHEMA=true`，默认）。多实例并发启动也安全：并发 DDL 由 Postgres 自己的锁串行化。
+`sql/init.sql` 是数据库**目标形状**的唯一事实来源，整段幂等、在单个事务里逐句执行，应用启动时执行一次（`DATABASE_APPLY_SCHEMA=true`，默认）。但它对既有表是 no-op：`CREATE TABLE IF NOT EXISTS` **不会给既有表加列**。既有表的加列/改约束走版本化增量迁移，启动时自动补齐：
 
-但它**不是迁移工具**：`CREATE TABLE IF NOT EXISTS` 对既有表是 no-op，**新增的列不会加到既有表上**。所以启动时还会逐列比对模型与库（`app/db/schema.py:verify_schema_at_head`），缺列直接拒绝启动，并把每个缺的列渲染成一条可复制的语句：
+- 当前结构版本记在 `app_setting.schema_version`（基线版为 `1`）；
+- init.sql 末尾以 `ON CONFLICT DO NOTHING` 写入当前最高版本：**新库**建完目标形状后一步到位，运行器跳过全部历史迁移、不重放；**存量库**已升到的更高版本不被写回；机制上线前建的、尚无版本标记的老库会被留作缺失（版本视为 `0`），运行器从基线起把迁移补齐后自行置位；
+- 启动时运行器（`app/db/schema.py:verify_schema_at_head` 里）读取该版本，把 `sql/migrations/` 里序号更高的文件逐份执行——每份一个事务，语句执行后在同一事务里把版本标记推进到该文件序号。init.sql 段与每份迁移都先取**同一把**事务级 advisory lock（`pg_advisory_xact_lock(hashtext('bennett:schema-migrations'))`），多实例并发启动由此串行化，不必靠人工错峰发版；
+- 迁移跑完仍保留原来的结构守卫：逐列/逐主键外键/逐索引比对模型与库，缺列直接拒绝启动，并把每个缺的列渲染成一条可复制的语句：
 
-```text
-数据库结构已漂移：模型里有这些列，库里没有——…
-  ALTER TABLE <表> ADD COLUMN IF NOT EXISTS <列>;
-```
+  ```text
+  数据库结构已漂移：模型里有这些列，库里没有——…
+    ALTER TABLE <表> ADD COLUMN IF NOT EXISTS <列>;
+  ```
 
-本项目不维护增量迁移。改表的流程是：
+`DATABASE_APPLY_SCHEMA=false` 时整段跳过：不跑 init.sql、不跑迁移、不写版本标记，也不做漂移比对——与此前行为一致，改用外部机制维护结构时才这样设置。
 
-- **开发库**：改 `sql/init.sql` 后直接重建——`docker compose down -v && docker compose up -d postgres`；
-- **生产库**：改脚本，手工执行启动错误里给出的那几条 `ALTER TABLE`（或等价 DDL），再重启应用。只重跑 `sql/init.sql` 不会补列。
+### 改既有表结构时加一份迁移
+
+1. **编号**：在 `sql/migrations/` 取现有最大序号 +1，命名 `NNN_<slug>.sql`（三位递增整数 + 小写 snake slug，如 `002_add_user_role.sql`）。以 `.sql` 结尾却不合此命名、或序号重复，启动报错并点名文件，不静默跳过（非 `.sql` 文件如该目录的 `README.md` 会被跳过）。
+2. **写幂等语句**：一个文件只做一个变更，整份在单个事务里执行。用 `ADD COLUMN IF NOT EXISTS`、`CREATE TABLE/INDEX IF NOT EXISTS`、`INSERT ... ON CONFLICT DO NOTHING` 这类可重入写法；`ADD CONSTRAINT` 这类没有幂等写法的语句用 `DO ... EXCEPTION WHEN duplicate_object` 包裹。
+3. **同步 init.sql**：把目标形状改进 `sql/init.sql`（新列进 `CREATE TABLE`、新索引加一行），并把末尾版本标记行的值改成新文件的序号——两处不一致时启动直接报错点名。已发布的迁移文件不要改名或改内容（版本号已越过它），写错就再加一份新迁移修正。
+4. **大表索引单独跑**：`CREATE INDEX CONCURRENTLY` 不能进事务块，不要写进迁移文件；在部署时手工单独执行，并在迁移文件里留注释说明。
+5. **本地验证**：先跑零基础设施测试 `pytest tests/test_schema_guard.py tests/test_schema_migrations.py -q -o addopts=''`（模型与 init.sql 的一致性、清单解析、应用逻辑）；再在开发库上验证真库路径——存量库启动应用看日志出现「已应用迁移 <文件名>」且 `schema_version` 递增，新库容器重建后确认版本标记直接为最高版。
+
+开发库改目标形状仍可直接重建（见下方警告）；**生产库的既有表变更走上面的迁移流程，启动自动应用**，不再需要逐条手工 `ALTER TABLE`。手工 `ALTER TABLE` 仍是兜底：故障时手工补过的列，日后发布的迁移用幂等写法重跑一遍即是 no-op，版本标记随之正常推进。
 
 ::: warning
 `docker compose down -v` 会删除全部数据：Postgres 数据、Redis 数据、对象存储里的沙箱产物。不可恢复。生产环境不要执行这条命令。
@@ -245,9 +255,9 @@ docker compose logs -f app
 
 步骤说明：
 
-1. `git pull` 取到新代码与新的 `sql/init.sql`；
+1. `git pull` 取到新代码与新的 `sql/init.sql`、`sql/migrations/`；
 2. `--build` 重建后端镜像（依赖层有缓存，通常只有业务代码层失效）；
-3. 新容器启动时自动执行 `sql/init.sql`：补齐缺失的表，**不会**给既有表加列。这次升级若有新增列，启动会以「数据库结构已漂移」失败并打印 `ALTER TABLE` 语句——先执行它们，再 `docker compose --profile app up -d`；
+3. 新容器启动时自动执行 `sql/init.sql`（补齐缺失的表），再按 `schema_version` 自动应用未跑过的增量迁移给既有表补列/改约束，最后过一遍结构守卫。某份迁移执行失败或结构仍漂移时启动中止并点名文件/缺失项：修复该迁移（或按报错手工执行对应 `ALTER TABLE` 兜底）后重新 `docker compose --profile app up -d`；
 4. 前端另行 `npm run build` 并替换静态产物。
 
 ## 备份

@@ -1,7 +1,13 @@
-"""运行时 schema 守卫：执行 sql/init.sql，并逐列/逐索引/逐主键外键比对模型与库，漂移即拒绝启动。"""
+"""运行时 schema 守卫：执行 sql/init.sql、应用 sql/migrations/ 增量迁移，
+并逐列/逐索引/逐主键外键比对模型与库，漂移即拒绝启动。"""
 
 import logging
-from collections.abc import Sequence
+import re
+from collections.abc import Callable, Iterable, Sequence
+from contextlib import AbstractAsyncContextManager
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
 
 from sqlalchemy import CheckConstraint, ForeignKeyConstraint, UniqueConstraint, inspect, text
 from sqlalchemy.dialects import postgresql
@@ -11,28 +17,288 @@ from app.db.base import PROJECT_ROOT, Base, engine
 
 logger = logging.getLogger(__name__)
 
-#: schema 唯一事实来源：整段幂等，可直接重复执行。
+#: schema 目标形状的唯一事实来源：整段幂等，可直接重复执行。新库首建靠它；
+#: 既有表的新增列/约束靠 sql/migrations/ 的版本化增量补（CREATE TABLE IF NOT EXISTS
+#: 对既有表是 no-op，不会补列）。
 INIT_SQL_PATH = PROJECT_ROOT / "sql" / "init.sql"
+
+#: 增量迁移目录。一个文件一个变更，命名见 `_MIGRATION_NAME_RE`；约定见目录内 README.md。
+MIGRATIONS_DIR_PATH = PROJECT_ROOT / "sql" / "migrations"
+
+#: 当前结构版本在 app_setting 里的键。与 model_registry_initialized 同一张表、同一套
+#: 「标记存在即权威」先例（见 services/model_service/provider_repo.py）。
+SCHEMA_VERSION_KEY = "schema_version"
+
+#: init.sql 末尾写入的基线版本，须与迁移目录的最高序号一致（启动时校验，见
+#: `_ensure_init_version_matches_manifest`）。当前只有基线版 1：001_baseline.sql 无语句，
+#: 存量库在 init.sql 目标形状下已是该形状，001 只为给版本序列定起点。
+BASELINE_SCHEMA_VERSION = 1
+
+#: 建库（init.sql）与每份迁移共用的启动锁钥匙。仓库既有的跨进程串行化模式是
+#: `pg_advisory_xact_lock(hashtext(...))`（admin 降级超管、sync 按用户发号同款），
+#: 事务结束（含回滚）自动释放；init 与迁移必须用同一把，否则两个并发启动的实例
+#: 可能一个在跑 init.sql 的版本标记、另一个在按旧版本补迁移。注意连接层统一带
+#: lock_timeout（见 db/base.py），等锁超时即启动失败——重启即可，胜过无限等待。
+_SCHEMA_LOCK_SQL = "SELECT pg_advisory_xact_lock(hashtext('bennett:schema-migrations'))"
+
+#: 迁移文件名：三位递增序号 + 小写 snake slug，如 `002_add_user_role.sql`。
+_MIGRATION_NAME_RE = re.compile(r"^(\d{3})_([a-z0-9][a-z0-9_]*)\.sql$")
+
+#: version 标记的写入：一行 upsert，与迁移语句同事务——语句回滚时版本也回滚，
+#: 下次启动重试同一文件，不会出现「结构没补、版本已升」的中间态。
+_SET_SCHEMA_VERSION_SQL = (
+    "INSERT INTO app_setting (key, value, updated_at) VALUES (:key, :value, now()) "
+    "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()"
+)
+_READ_SCHEMA_VERSION_SQL = "SELECT value FROM app_setting WHERE key = :key"
+
+
+@dataclass(frozen=True)
+class MigrationFile:
+    """一份迁移文件：序号、文件名与路径。文件正文到应用时才读（失败点名靠 name）。"""
+
+    version: int
+    name: str
+    path: Path
 
 
 def init_sql_text() -> str:
     return INIT_SQL_PATH.read_text(encoding="utf-8")
 
 
+def _sql_statements(sql_text: str) -> list[str]:
+    """把整段 SQL 按 `;` 切成逐句执行的语句，并丢掉纯注释的片段。
+
+    与原来的内联切法（`split(";")` 后丢空片）等价，只是多丢一类：整片只有 `--` 注释时
+    没有可执行代码。基线迁移文件（001_baseline.sql）整份只有注释，若当成一条语句发给
+    Postgres，等于发一条无语句的查询——不同驱动对此的处理不一致，故在切分层丢掉。
+    含代码的片段保留原文（行首注释随语句一起发，PG 侧合法，与既有 init.sql 执行方式一致）。
+    """
+    statements: list[str] = []
+    for chunk in sql_text.split(";"):
+        chunk = chunk.strip()
+        if not chunk:
+            continue
+        code_lines = [line for line in chunk.splitlines() if not line.strip().startswith("--")]
+        if any(line.strip() for line in code_lines):
+            statements.append(chunk)
+    return statements
+
+
+def _parse_migration_names(names: Iterable[str]) -> list[tuple[int, str]]:
+    """迁移文件名清单 → 按序号排序的 `(版本, 文件名)`。纯函数，不碰文件系统。
+
+    取舍定在两处：
+    - 非 `.sql` 文件（README.md 等说明文件）直接跳过——迁移目录里合法地放着给人看的文档，
+      不该因为一份 README 起不来。
+    - 名字以 `.sql` 结尾却不合 `NNN_<slug>.sql` 的，一律报错并点名文件：这类文件几乎必然是
+      手滑写错（漏下划线、序号位数不对、slug 带大写），静默跳过等于这份变更永远不执行，
+      而症状要等缺列守卫才现形。序号重复同理报错并点名两个文件。
+    """
+    by_version: dict[int, str] = {}
+    parsed: list[tuple[int, str]] = []
+    for name in names:
+        if not name.lower().endswith(".sql"):
+            continue
+        match = _MIGRATION_NAME_RE.match(name)
+        if match is None:
+            raise RuntimeError(
+                f"迁移文件名不合规：{name}，应为 `NNN_<slug>.sql`"
+                "（NNN 三位递增整数，slug 小写字母/数字/下划线，如 `002_add_user_role.sql`）"
+            )
+        version = int(match.group(1))
+        if version in by_version:
+            raise RuntimeError(
+                f"迁移文件序号重复：{version:03d} 同时对应 {by_version[version]} 与 {name}，"
+                "请把后加入的改为下一个未用序号（已发布的迁移文件禁止改名，见 sql/migrations/README.md）"
+            )
+        by_version[version] = name
+        parsed.append((version, name))
+    return sorted(parsed)
+
+
+def _migration_manifest(migrations_dir: Path = MIGRATIONS_DIR_PATH) -> list[MigrationFile]:
+    """读迁移目录清单（按序号排序）。目录不存在按空清单——行为与没有迁移机制时一致，
+    只靠 init.sql 末尾的基线版本标记（`ON CONFLICT DO NOTHING`）工作。"""
+    if not migrations_dir.is_dir():
+        return []
+    names = [entry.name for entry in sorted(migrations_dir.iterdir()) if entry.is_file()]
+    return [
+        MigrationFile(version=version, name=name, path=migrations_dir / name)
+        for version, name in _parse_migration_names(names)
+    ]
+
+
+def _declared_init_schema_version(sql_text: str) -> int | None:
+    """init.sql 末尾写入的 schema_version 值（取 `('schema_version', '<n>'` 的字面量）。
+
+    init.sql 尾部的标记行是「新库拿到哪个版本」的唯一来源，它必须等于迁移目录最高序号：
+    写小了，新库建完目标形状后运行器还会把缺口的迁移重放一遍（幂等写法下是多余执行，
+    非幂等一点就炸）；写大了，新库会被标到一个文件里不存在的版本、增量永远跳过。
+    正文里出现的任何注释都按同一字面格式回避，以免被这里误读成标记行。
+    """
+    match = re.search(r"'schema_version'\s*,\s*'(\d+)'", sql_text)
+    return int(match.group(1)) if match else None
+
+
+def _ensure_init_version_matches_manifest(migrations: Sequence[MigrationFile], sql_text: str) -> None:
+    """迁移目录非空时，init.sql 写入的版本必须等于目录最高序号，否则启动报错点名。
+
+    目录为空（基线情形刚落地时也可能被整体删掉）不校验——那种库靠 init.sql 的基线标记
+    工作，与现状一致（见 `_migration_manifest`）。
+    """
+    if not migrations:
+        return
+    declared = _declared_init_schema_version(sql_text)
+    highest = migrations[-1].version
+    if declared != highest:
+        raise RuntimeError(
+            f"结构版本不一致：sql/init.sql 末尾写入的 schema_version 是 {declared!r}，"
+            f"sql/migrations/ 的最高序号是 {highest:03d}。请同步 bump："
+            "改既有表在 sql/migrations/ 新增文件给存量库补，sql/init.sql 同步改到目标形状，"
+            "并把标记行改成目录最高序号（流程见 sql/migrations/README.md）"
+        )
+
+
+def _parse_schema_version(value: str | None) -> int:
+    """app_setting 里 `schema_version` 的文本值 → 整数版本。
+
+    缺失（None）视为 0：基线还未写入的历史库、或标记行被手工删掉的库，都当作
+    「还没应用过任何一份迁移」，运行器从 001 起依次补。正常启动路径有两种读数：
+    新库与已有标记的存量库在 init.sql 段已把标记置位（`ON CONFLICT DO NOTHING`
+    不回退更高版本），读到的不会是缺失；机制上线前的无标记老库则由启动路径刻意
+    留下缺失（见 `_should_write_init_version`），正按此语义从 0 补齐。
+    非整数/负数是标记损坏，拒绝启动，不猜。
+    """
+    if value is None:
+        return 0
+    try:
+        version = int(value)
+    except ValueError as exc:
+        raise RuntimeError(f"app_setting.schema_version 不是整数：{value!r}，请手工修复该标记行后重启") from exc
+    if version < 0:
+        raise RuntimeError(f"app_setting.schema_version 是负数：{value!r}，请手工修复该标记行后重启")
+    return version
+
+
+async def _read_schema_version(connection: Any) -> int:  # noqa: ANN001
+    """在调用方的连接/事务里读当前版本。调用方决定是否已持启动锁（见 `_run_migrations`）。"""
+    result = await connection.execute(text(_READ_SCHEMA_VERSION_SQL), {"key": SCHEMA_VERSION_KEY})
+    return _parse_schema_version(result.scalar_one_or_none())
+
+
+def _partition_schema_version_insert(statements: Sequence[str]) -> tuple[list[str], list[str]]:
+    """把 init.sql 的语句分成普通语句与末尾版本标记 INSERT，后者由调用方决定是否执行。
+
+    为什么要单独分出来：init.sql 的标记行是 `ON CONFLICT DO NOTHING`——对新库它置基线版本，
+    对已有更高版本的存量库它不回退。但对「表已存在却从未有过版本标记」的老库（本机制上线前
+    建的库），无条件执行会直接把版本标到当前最高位，运行器于是把全部增量当作已应用跳过，
+    而既有表的形状并没有因此被补齐。所以启动时先在同一事务里探明标记行是否存在（见
+    `_should_write_init_version`），老库场景下跳过这条 INSERT，让运行器按缺失=0 从基线起补。
+    """
+    regular: list[str] = []
+    deferred: list[str] = []
+    for statement in statements:
+        if "INSERT INTO app_setting" in statement and "'schema_version'" in statement:
+            deferred.append(statement)
+        else:
+            regular.append(statement)
+    return regular, deferred
+
+
+def _should_write_init_version(table_existed_before_init: bool, existing_value: str | None) -> bool:
+    """init.sql 事务内探明基线标记行后，是否执行末尾那条版本标记 INSERT。
+
+    - 表不存在（新库）：执行——建完目标形状后一步置为最高版，运行器不重放历史迁移。
+    - 表存在且标记行在：执行（`DO NOTHING` 使其不回退已有更高版本）。
+    - 表存在但标记行缺失（机制上线前的老库）：不执行——留缺失给运行器按 0 补齐全部迁移。
+    """
+    return not (table_existed_before_init and existing_value is None)
+
+
+async def _run_migrations(
+    migrations: Sequence[MigrationFile],
+    current_version: int,
+    *,
+    begin_transaction: Callable[[], AbstractAsyncContextManager[Any]],
+) -> int:
+    """对序号大于 `current_version` 的迁移逐个执行（每个文件一个事务），返回最终版本。
+
+    每个文件的事务形状固定：先取与 init.sql 相同的 advisory lock，再在锁内重读版本——
+    另一个并发实例可能已把这份应用完，重读到 `>= 本文件序号` 就跳过实语句，避免同一份
+    迁移被两个实例各执行一遍。语句执行完同事务 upsert 版本号，任一步失败整份回滚、
+    报错点名文件并上抛，不再继续后面的文件（后面的文件可能依赖这份的结构）。
+
+    `begin_transaction` 是唯一与真库的接缝：生产传 `engine.begin`，测试传捕获执行
+    序列的假事务。假事务必须实现「异常时恢复到进入前状态」才测得出回滚语义。
+    序号 `<= current_version` 的文件连事务都不开——那是 init.sql 目标形状已经覆盖、
+    或前几次启动已应用完的历史。
+    """
+    version = current_version
+    for migration in migrations:
+        if migration.version <= version:
+            continue
+        try:
+            sql_text = migration.path.read_text(encoding="utf-8")
+            async with begin_transaction() as connection:
+                await connection.execute(text(_SCHEMA_LOCK_SQL))
+                latest = await _read_schema_version(connection)
+                if latest >= migration.version:
+                    version = latest
+                    continue
+                for statement in _sql_statements(sql_text):
+                    await connection.execute(text(statement))
+                await connection.execute(
+                    text(_SET_SCHEMA_VERSION_SQL),
+                    {"key": SCHEMA_VERSION_KEY, "value": str(migration.version)},
+                )
+                version = migration.version
+        except Exception as exc:
+            raise RuntimeError(
+                f"迁移文件 {migration.name}（schema_version {migration.version}）执行失败，"
+                f"该文件已回滚（此前已应用的文件不受影响），启动中止：{exc}"
+            ) from exc
+        logger.info("已应用迁移 %s（schema_version -> %d）", migration.name, version)
+    return version
+
+
+async def _apply_pending_migrations(migrations: Sequence[MigrationFile]) -> None:
+    """生产入口：先读一次当前版本做跳过过滤（最终裁决在每份文件的锁内重读），再逐份应用。"""
+    if not migrations:
+        return
+    async with engine.begin() as connection:
+        current_version = await _read_schema_version(connection)
+    version = await _run_migrations(migrations, current_version, begin_transaction=engine.begin)
+    logger.info("结构版本：%d（迁移目录最高 %d）", version, migrations[-1].version)
+
+
 async def verify_schema_at_head() -> None:
-    """执行 sql/init.sql 建表，然后逐列 / 逐主键外键 / 逐索引比对模型与库，漂移就拒绝启动。
+    """执行 sql/init.sql 建表、应用 sql/migrations/ 里大于当前版本的增量迁移，
+    然后逐列 / 逐主键外键 / 逐索引比对模型与库，漂移就拒绝启动。
 
     `CREATE TABLE IF NOT EXISTS` 对既有表是 no-op，新列永远建不出来，而启动照样成功，直到某条
-    冷门路径 SELECT 才 500（CI 是空库，测试抓不到）；故比对后给出可复制的 ALTER TABLE，宁可起不来。
-    三类比对的顺序是「缺列 → 缺主键/外键 → 缺索引」：越靠前越可能是根因（整张表缺失时，后两类
-    只会补出一屏噪音）。
+    冷门路径 SELECT 才 500（CI 是空库，测试抓不到）；增量迁移在启动时按 schema_version
+    逐份补齐既有表的变更，补齐后仍走同一套三类比对兜底——迁移漏写或写错时比对给出可复制的
+    ALTER TABLE，宁可起不来。三类比对的顺序是「缺列 → 缺主键/外键 → 缺索引」：越靠前越可能
+    是根因（整张表缺失时，后两类只会补出一屏噪音）。
+
+    开关口径与此前一致：`DATABASE_APPLY_SCHEMA=false` 时整段跳过——不跑 init.sql、
+    不跑迁移、不写版本标记，也不做漂移比对（见 docs/reference/config.md 对该设置的说明）。
     """
     if not settings.database_apply_schema:
         logger.warning("已跳过建库脚本（DATABASE_APPLY_SCHEMA=false）")
         return
+    # 先解析迁移清单并校验它与 init.sql 写入的版本对齐：文件名手滑/序号重复这类错误
+    # 在碰库之前就点名失败，不进到「跑了一半 init.sql」的中间态。
+    migrations = _migration_manifest()
+    _ensure_init_version_matches_manifest(migrations, init_sql_text())
     # SQLAlchemy 的 text() 走预处理语句，一次只能一条命令；这里逐句执行。
-    statements = [s.strip() for s in init_sql_text().split(";") if s.strip()]
+    # 末尾的版本标记 INSERT 单独分出：是否执行要先探明标记行现状（见下方事务内探查）。
+    regular_statements, version_insert_statements = _partition_schema_version_insert(_sql_statements(init_sql_text()))
     async with engine.begin() as connection:
+        # 与迁移共用同一把启动锁：两个实例并发启动时，后启动者等先启动者的 init.sql
+        # 整段跑完（含基线版本标记写入）才继续，不与对方的迁移交错执行。
+        await connection.execute(text(_SCHEMA_LOCK_SQL))
         # 把当前环境名交给 SQL（`current_setting('bennett.app_env')`）。init.sql 末尾的开发
         # 默认账号靠它判断要不要播种：生产级环境下那条 INSERT 命中不了 WHERE。
         # `set_config(..., true)` 的第三个参数是 is_local——随事务结束自动失效，不会顺着
@@ -41,8 +307,27 @@ async def verify_schema_at_head() -> None:
             text("SELECT set_config('bennett.app_env', :app_env, true)"),
             {"app_env": settings.app_env},
         )
-        for statement in statements:
+        # 在执行任何建表语句之前探明 app_setting 与版本标记行是否已存在（to_regclass 对
+        # 不存在的表返回 NULL 而不报错，故新库也不会在这里炸）。探查与建表同事务、同锁域：
+        # 并发实例被锁串行化，探查结果不会被另一个实例的写入中途改变。
+        regclass_result = await connection.execute(text("SELECT to_regclass('app_setting')"))
+        table_existed_before_init = regclass_result.scalar_one_or_none() is not None
+        existing_version_value: str | None = None
+        if table_existed_before_init:
+            existing_result = await connection.execute(text(_READ_SCHEMA_VERSION_SQL), {"key": SCHEMA_VERSION_KEY})
+            existing_version_value = existing_result.scalar_one_or_none()
+        for statement in regular_statements:
             await connection.execute(text(statement))
+        if _should_write_init_version(table_existed_before_init, existing_version_value):
+            for statement in version_insert_statements:
+                await connection.execute(text(statement))
+        else:
+            logger.info("存量库尚无 schema_version 标记：跳过基线标记写入，运行器将按版本 0 补齐迁移")
+
+    # 新库与已有标记的存量库已在 init.sql 尾部把版本置于应有位置（ON CONFLICT DO NOTHING
+    # 不回退更高版本）；机制上线前的无标记老库保持缺失。再按版本把更高序号的迁移逐份补到
+    # 既有表上，迁移跑完才比对——比对是最后的守卫，迁移漏写时它仍然拒绝启动。
+    await _apply_pending_migrations(migrations)
 
     missing = await _missing_columns()
     if missing:
@@ -51,6 +336,7 @@ async def verify_schema_at_head() -> None:
             "数据库结构已漂移：模型里有这些列，库里没有——`sql/init.sql` 的 "
             "CREATE TABLE IF NOT EXISTS 对既有表不会加列。请重建开发库"
             "（docker compose down -v && docker compose up -d postgres），"
+            "或给存量库补一份 `sql/migrations/NNN_<slug>.sql` 增量迁移后重启，"
             "或在生产上手工执行：\n" + detail
         )
 
