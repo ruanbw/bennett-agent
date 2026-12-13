@@ -39,6 +39,7 @@ from app.services.model_service.outbound_guard import (
     reject_private_target,
 )
 from app.services.model_service.presets import AUTH_STYLES, get_preset
+from app.services.model_service.provider_repo import invalidate_model_snapshot_cache
 from app.services.model_service.upstream import (
     UpstreamModel,
     next_page_cursor,
@@ -230,7 +231,14 @@ async def _log_provider_write(
     actor 的 UUID（无邮箱、无客户端 IP），故 `actor_email`/`ip` 为 NULL，不伪造。
     `action` 在表里拼成 `<target>.<action>`（如 `provider.create`、`model.update`、
     `provider.sync`、`provider_models.update`），`changed` 即字段名数组原样落库。
+
+    同一调用点还兼着启用行快照的失效：全部写路径（建/改/删提供商、建/改/删模型、批量启停、
+    同步、环境变量引导）都在 `commit` 成功后才调到这里，所以在这里失效一次即可全覆盖，
+    不必散落到每个 API handler。失效放在审计落库之前：审计的 `CancelledError` 会上抛，
+    但库里的行已经改进去了，缓存必须先丢。注意这只失效**本进程**的缓存；其他进程最迟在
+    快照 TTL（默认 5 秒）到期后看到新集合，见 `provider_repo` 的缓存注释。
     """
+    invalidate_model_snapshot_cache()
     logger.info(
         "provider_write action=%s target=%s id=%s actor=%s changed=%s",
         action,

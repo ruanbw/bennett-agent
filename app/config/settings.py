@@ -185,6 +185,17 @@ class Settings(BaseSettings):
             "做成配置项而不是常量，否则一个自称网关无关的模块会耦合到特定网关的字段名。"
         ),
     )
+    model_snapshot_cache_seconds: float = Field(
+        default=5.0,
+        ge=0,
+        description=(
+            "启用模型行集合的进程内快照缓存 TTL（秒），默认 5 秒；0 表示关闭（每次解析都查库，"
+            "恢复「禁用立刻生效」）。缓存只放在 `provider_repo.enabled_model_rows` 一层：管理端写入"
+            "成功后只失效**本进程**的缓存，其他进程最迟在本 TTL 到期后才看到新集合——多实例部署下"
+            "存在这段最终一致窗口，需要立刻全实例生效时设为 0。零启用行不进缓存（那时要靠 "
+            "`registry_configured` 区分「未配置」与「全部停用」，且新管理员刚建的提供商不该被空缓存挡住）。"
+        ),
+    )
     assistant_name: str = Field(default="Bennett", description="助手名称")
     tavily_api_key: str | None = Field(default=None, description="Tavily 网页搜索 API Key")
     mcp_servers: str = Field(

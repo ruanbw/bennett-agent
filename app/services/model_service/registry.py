@@ -1,7 +1,12 @@
 """模型解析与对外清单：一轮对话的模型目标、可用模型列表、默认模型与窗口上限。
 
-有任一提供商行或 registry 标记后数据库即唯一权威：禁用立即生效，故不做任何缓存。
-写库与上游同步在 `provider_sync`，行级查询在 `provider_repo`，这里只负责读快照。
+有任一提供商行或 registry 标记后数据库即唯一权威。启用行集合在进程内短 TTL 缓存
+（默认 5 秒，`MODEL_SNAPSHOT_CACHE_SECONDS`，0 = 关；实现与多进程窗口见 `provider_repo`）：
+管理写成功后写入进程立即失效，其他进程最迟在 TTL 到期后看到新集合。缓存的只是行字段
+快照；解析出的目标（`ModelTarget`）仍每次重组装、出站地址仍每次重新校验，
+DNS rebinding 的窗口不会被这一层拉长。零启用行不进缓存，歧义仍逐次查 `registry_configured`。
+写库与上游同步在 `provider_sync`，行级查询与快照缓存（及失效入口）在 `provider_repo`，
+这里只负责在快照上做角色过滤与解析。
 """
 
 import logging
@@ -15,7 +20,14 @@ from app.roles import ROLE_USER, Role
 from app.schemas.chat import ModelItem, ModelListResponse
 from app.services.fallback_config import configured_fallback_name, warn_fallback_unavailable
 from app.services.model_service import gateway, outbound_guard
-from app.services.model_service.provider_repo import enabled_model_rows, registry_configured
+from app.services.model_service.provider_repo import (
+    EnabledModelRow,
+    ModelProviderSnapshot,
+    ProviderModelSnapshot,
+    enabled_model_rows,
+    invalidate_model_snapshot_cache,  # noqa: F401 - 失效入口在此转出（定义在 provider_repo）
+    registry_configured,
+)
 from app.services.model_target import ModelTarget
 
 logger = logging.getLogger(__name__)
@@ -40,10 +52,10 @@ def _effective_role(role: str | Role | None = ROLE_USER, user_role: str | Role |
 
 
 def _visible_model_rows(
-    rows: list[tuple[ProviderModel, ModelProvider]],
+    rows: list[EnabledModelRow],
     role: str | Role | None = ROLE_USER,
     user_role: str | Role | None = None,
-) -> list[tuple[ProviderModel, ModelProvider]]:
+) -> list[EnabledModelRow]:
     """从已启用行里挑出当前角色有权使用的：`Role.parse(model.min_role) <= 当前等级`。
 
     过滤放在调用侧而不是 `enabled_model_rows` 的行级查询里：解析对话模型时还要靠全量行
@@ -58,11 +70,15 @@ def _visible_model_rows(
     ]
 
 
-async def _build_target(model: ProviderModel, provider: ModelProvider) -> ModelTarget:
+async def _build_target(
+    model: ProviderModel | ProviderModelSnapshot,
+    provider: ModelProvider | ModelProviderSnapshot,
+) -> ModelTarget:
     """组装一次调用目标并在出站前校验地址；这里是唯一构造带 `base_url` 的 ModelTarget 处。
 
     地址非法抛 `ProviderFetchError`：返回 None 会变成「模型已停用」的误导提示。
-    不缓存解析结果，否则 DNS rebinding 的窗口会从单次请求拉到整个进程生命周期。
+    不缓存解析结果，否则 DNS rebinding 的窗口会从单次请求拉到整个进程生命周期——行快照缓存
+    缓的只是字段值，这里每次解析仍重新校验出站地址，窗口不因此变长。
     """
     await outbound_guard.reject_private_target(provider.base_url)
     return ModelTarget(
@@ -135,7 +151,11 @@ async def resolve_chat_model(
     role: str | Role | None = ROLE_USER,
     user_role: str | Role | None = None,
 ) -> ChatModelSnapshot:
-    """解析本轮对话的模型：白名单 + 目标 + 窗口/输出上限，一次读库。
+    """解析本轮对话的模型：白名单 + 目标 + 窗口/输出上限；在短 TTL 快照上解析。
+
+    启用行走 `provider_repo` 的进程内快照缓存（默认 5 秒）：命中时本次解析不查库，
+    角色过滤仍在该行集合上逐次进行。零行不进缓存，所以零行歧义分支（下面的
+    `registry_configured` 二查）保持逐次查库的原语义，不被缓存覆盖。
 
     `requested_key` 为 None 取后台默认；库路径下未知或已停用的模型返回 `target=None`，调用方必须拒绝而不是退回环境变量。
     备用模型只在同一提供商内找：跨提供商的参数兼容性无法保证（如思考等级词表不同）。
@@ -149,7 +169,7 @@ async def resolve_chat_model(
     async with async_session_maker() as session:
         # 先取可用模型：有行就已经能确定「库接管了」，不必再查 registry 标记与"存在任意提供商"
         # 那两条 SQL。远端库一个 RTT 2ms、还带 `pool_pre_ping`，这两条全落在 TTFT 之前。
-        rows: list[tuple[ProviderModel, ModelProvider]] = await enabled_model_rows(session)
+        rows: list[EnabledModelRow] = await enabled_model_rows(session)
         # 只有"零个可用模型"时才有歧义：「库已接管但全部停用」与「从未配置 → 环境变量兑底」。
         # 行非空不可能属于后者（那时库里根本没有提供商行）。
         registry_managed = bool(rows) or await registry_configured(session)
@@ -269,7 +289,7 @@ async def _resolve_from_gateway(requested_key: str | None) -> ChatModelSnapshot:
     )
 
 
-def _default_key_of(rows: list[tuple[ProviderModel, ModelProvider]]) -> str | None:
+def _default_key_of(rows: list[EnabledModelRow]) -> str | None:
     """启用模型里的默认路由键：优先 `is_default`，否则取展示顺序第一条。"""
     for model, provider in rows:
         if model.is_default:
@@ -334,7 +354,11 @@ async def fetch_available_models(
     role: str | Role | None = ROLE_USER,
     user_role: str | Role | None = None,
 ) -> ModelListResponse:
-    """获取可用模型列表：库已接管时只看后台开关与当前角色（不缓存），否则走环境变量兜底网关。
+    """获取可用模型列表：库已接管时只看后台开关与当前角色，否则走环境变量兜底网关。
+
+    库路径的启用行与对话解析同源，走同一份短 TTL 快照缓存（默认 5 秒，`use_cache` 只影响
+    环境变量兜底路径的网关列表缓存）：对外清单与本轮解析看到的是同一集合、同一失效窗口，
+    不再各查各的。`registry_configured` 的接管判定仍逐次查库，不在缓存覆盖内。
 
     `role`（别名 `user_role`）默认 `user`，即最小权限：内部无上下文调用只能看到全员模型。
     环境变量兜底路径没有库里的角色门槛列，清单仍是网关的全部模型（部署侧用环境变量决定给了什么）。
@@ -437,14 +461,15 @@ async def resolve_model_target(
 ) -> ModelTarget | None:
     """把对外路由键解析成完整调用目标；不存在/已停用/当前角色无权时返回 None。
 
-    不带白名单与窗口上限，且每次都要自己查库：一个请求里同时要目标和预算时应改用 `resolve_chat_model`。
+    不带白名单与窗口上限，目标每次重新组装（启用行走短 TTL 快照缓存，目标本身不缓存）：
+    一个请求里同时要目标和预算时应改用 `resolve_chat_model`。
     `role` 默认最小权限 `user`：内部无上下文调用拿不到受限模型的目标（与需区分「无权」文案的
     对话路径不同，这里只有一个「拿不到」的结果，所以不设 `forbidden`）。
     """
     async with async_session_maker() as session:
         rows = _visible_model_rows(await enabled_model_rows(session), role, user_role)
 
-    match: tuple[ProviderModel, ModelProvider] | None = None
+    match: EnabledModelRow | None = None
     for model, provider in rows:
         if make_model_key(provider.slug, model.model_id) == key:
             match = (model, provider)

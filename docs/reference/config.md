@@ -42,6 +42,7 @@ description: Settings 里 98 个字段的变量名、类型、默认值与作用
 | `FALLBACK_MODEL_NAME` | str（可空） | `None` | 备用模型。主模型 5xx / 429 / 超时 / 连接失败时切换一次；401、403、400、404 不切换。留空 = 不启用。 |
 | `MODEL_DESCRIPTION_FIELD` | str | `magpie_label` | 上游模型条目里用作展示描述的字段名，缺失时回退为 `provider name`（`app/services/model_service/gateway.py:215`）。 |
 | `MODEL_UPSTREAM_TIMEOUT` | float | `120.0` | 上游调用的**空闲**超时（秒，≥0）：多久没收到数据就放弃。0 = 不限制。不是总时长，所以不会提前掐断长流式输出。 |
+| `MODEL_SNAPSHOT_CACHE_SECONDS` | float | `5.0` | 启用模型行集合的进程内快照缓存 TTL（秒，≥0）。0 = 关闭（每次解析都查库，恢复「禁用立刻生效」）。管理写成功只失效写入进程的缓存，其他进程最迟在本 TTL 到期后看到新集合；零启用行不进缓存（`app/services/model_service/provider_repo.py` 的 `enabled_model_rows`）。 |
 | `PERMISSION_CEILING` | str | `read,write,network,external` | 本部署允许授予的权限上限，逗号分隔。客户端在请求体里声明的 `permissions` 与它求交集，超出的部分当作未授予（工具改为逐次询问）。默认不含 `execute` / `manage` / `dangerous`：这三分项会让 `sandbox_exec` / `sandbox_reset` 零审批执行，必须由 operator 逐项写出来。**留空 / 全空白不是「全部允许」**，而是退到最小集合 `read + network`——想放开全部必须显式列出七个键（`app/runtime/permissions.py:configured_ceiling`）。 |
 | `PROVIDER_BLOCK_PRIVATE_TARGETS` | bool | `False` | 提供商出站目标是否必须是公网地址。无论开关如何，链路本地、未指定、组播地址（含云元数据服务）永远拒绝（`app/services/model_service/outbound_guard.py:131`）。 |
 | `BOOTSTRAP_PROVIDER_FROM_ENV` | bool | `True` | 全新库首次启动时是否用上面三项引导一条提供商。初始化标记写入后永不清除，删光提供商重启也不会再次引导（`app/services/model_service/provider_sync.py:509`）。 |

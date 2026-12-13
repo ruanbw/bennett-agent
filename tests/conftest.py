@@ -44,10 +44,13 @@ _redis_client.close_redis = _close_redis_for_tests  # type: ignore[assignment]
 
 @pytest.fixture(autouse=True)
 def _reset_state_between_tests():
-    """复位进程级单例状态（限流告警节流、搜索缓存 LRU）。"""
+    """复位进程级单例状态（限流告警节流、搜索缓存 LRU、启用模型行快照缓存）。"""
+    from app.services.model_service.provider_repo import invalidate_model_snapshot_cache
     from app.services.redis_client import reset_state_for_tests
     from app.tools.tavily_cache import reset_search_cache_memory_only
 
     reset_state_for_tests()
     reset_search_cache_memory_only()
+    invalidate_model_snapshot_cache()
     yield
+    invalidate_model_snapshot_cache()

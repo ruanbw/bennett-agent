@@ -20,6 +20,7 @@ from app.services.model_service.presets import (
     get_preset,
     list_presets,
 )
+from app.services.model_service.provider_repo import invalidate_model_snapshot_cache
 from app.services.model_service.provider_sync import (
     create_provider,
     create_provider_model,
@@ -65,6 +66,7 @@ __all__ = [
     "get_model_limits",
     "get_preset",
     "get_provider",
+    "invalidate_model_snapshot_cache",
     "list_presets",
     "list_provider_models",
     "list_providers",
