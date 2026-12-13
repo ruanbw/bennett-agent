@@ -35,7 +35,13 @@ from app.schemas.admin import (
     UserPage,
     mask_api_key,
 )
-from app.services import model_service, system_config_service
+from app.schemas.usage import (
+    MONTH_PATTERN,
+    AdminUsageSummaryResponse,
+    ModelUsageBreakdown,
+    UserUsageBreakdown,
+)
+from app.services import model_service, system_config_service, usage_ledger
 from app.services.auth import apply_role, current_admin, current_superadmin, role_assignment
 from app.services.model_service import (
     ApiKeyRequiredError,
@@ -531,6 +537,58 @@ async def set_user_role(
         removed,
     )
     return _user_read(target)
+
+
+# ---------------------------------------------------------------------
+# 用量账本汇总（全站，按月；读持久账本而非进程内计数器，口径见 services/usage_ledger.py）
+# ---------------------------------------------------------------------
+@router.get("/usage/summary", response_model=AdminUsageSummaryResponse, summary="全站本月 token 用量汇总")
+async def usage_summary(
+    month: str | None = Query(
+        None,
+        pattern=MONTH_PATTERN,
+        description="统计窗口 YYYY-MM（UTC）；不传用当前月",
+    ),
+    session: AsyncSession = Depends(get_async_session),  # noqa: B008
+):
+    """全站某月合计 + 按模型 / 按用户拆分。权限由 router 级 `current_admin` 守卫。
+
+    `month` 与用户端 `/api/usage/me` 同一口径（`?month=YYYY-MM`，不传当前月 UTC；
+    pattern 在入口挡成 422，服务层校验兜直接调用）。只汇总 token，不做金额换算。
+    """
+    try:
+        start, end, label = usage_ledger.month_range(month)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from None
+    summary = await usage_ledger.summarize_admin_month(session, start, end)
+    totals = summary.totals
+    return AdminUsageSummaryResponse(
+        month=label,
+        prompt_tokens=totals.prompt_tokens,
+        completion_tokens=totals.completion_tokens,
+        cache_read_tokens=totals.cache_read_tokens,
+        turns=totals.turns,
+        by_model=[
+            ModelUsageBreakdown(
+                model=item.model,
+                prompt_tokens=item.prompt_tokens,
+                completion_tokens=item.completion_tokens,
+                cache_read_tokens=item.cache_read_tokens,
+                turns=item.turns,
+            )
+            for item in summary.by_model
+        ],
+        by_user=[
+            UserUsageBreakdown(
+                user_id=item.user_id,
+                prompt_tokens=item.prompt_tokens,
+                completion_tokens=item.completion_tokens,
+                cache_read_tokens=item.cache_read_tokens,
+                turns=item.turns,
+            )
+            for item in summary.by_user
+        ],
+    )
 
 
 # ---------------------------------------------------------------------

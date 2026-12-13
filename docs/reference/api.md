@@ -221,6 +221,26 @@ X-RateLimit-Reset: 12
 
 `McpServerStatus` 两个字段：`name`（server 名，也是工具名前缀）、`tools`（该 server 的工具名，不含前缀）。
 
+## usage（`app/api/usage.py`，prefix `/api/usage`）
+
+账本口径：读持久账本 `usage_ledger`（每轮一行），不是进程内计数器。合计里的 `prompt_tokens` 是计费口径（每轮 `billed_prompt_tokens` 之和）；`cache_read_tokens` 是各轮该字段的累加；没有 `context_tokens` 合计——它是单轮上下文长度的快照，不可累加。只记 token，不做金额换算，也不做预算拦截。
+
+| 方法 | 路径 | 鉴权 | 限流 | 请求 → 响应 | 说明 |
+| --- | --- | --- | --- | --- | --- |
+| GET | `/api/usage/me` | Cookie | 无 | query `month` → `MyUsageResponse` | 本人某月合计 + 按模型拆分；`month` 格式 `YYYY-MM`，非法 422，不传用当前月（UTC）；只含本人行 |
+
+### `MyUsageResponse` / `AdminUsageSummaryResponse`
+
+| 字段 | 类型 | 含义 |
+| --- | --- | --- |
+| `month` | str | 统计窗口 `YYYY-MM`（UTC），回显实际用的窗口 |
+| `prompt_tokens` | int | 计费口径 prompt token 之和 |
+| `completion_tokens` | int | 输出 token 之和 |
+| `cache_read_tokens` | int | 命中提示缓存的 token 之和 |
+| `turns` | int | 窗口内轮次数（账本行数，一行一轮） |
+| `by_model` | `ModelUsageBreakdown[]` | 按模型拆分（`model` 是 answered_by 路由键），字段同上四项 + `model` |
+| `by_user` | `UserUsageBreakdown[]` | 仅管理端汇总：按用户拆分，字段同上四项 + `user_id` |
+
 ## sandbox（`app/api/sandbox.py`，prefix `/api/sandbox`）
 
 | 方法 | 路径 | 鉴权 | 限流 | 请求 → 响应 | 说明 |
@@ -399,6 +419,12 @@ X-RateLimit-Reset: 12
 | `status` | `all` \| `active` \| `banned` | `all` | 按账号状态筛选 |
 | `limit` | int（1..200） | 50 | 每页条数 |
 | `offset` | int（≥0） | 0 | 偏移 |
+
+### 用量
+
+| 方法 | 路径 | 鉴权 | 请求 → 响应 | 说明 |
+| --- | --- | --- | --- | --- |
+| GET | `/api/admin/usage/summary` | admin | query `month` → `AdminUsageSummaryResponse` | 全站某月合计 + 按模型 / 按用户拆分；`month` 与用户端 `/api/usage/me` 同口径（不传为当前月 UTC，非法 422） |
 
 ### `ProviderCreate`
 
@@ -583,6 +609,7 @@ curl -s -b cookie.txt 'http://127.0.0.1:8000/api/sync/pull?cursor=v1:0'
 - `app/api/auth.py` — 认证端点、注册开关、改密限流
 - `app/api/chat.py` — 模型列表、SSE 对话、模型与思考等级校验
 - `app/api/capabilities.py` — 能力探针
+- `app/api/usage.py` — 本人用量（`/api/usage/me`）；全站汇总在 `app/api/admin.py`
 - `app/api/sandbox.py` — 心跳、状态、产物
 - `app/api/sync.py` — push / pull 与游标错误映射
 - `app/api/admin.py` — 提供商、模型、用户、角色

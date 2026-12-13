@@ -21,6 +21,7 @@ from app.api.chat import router as api_router
 from app.api.ops import router as ops_router
 from app.api.sandbox import router as sandbox_router
 from app.api.sync import router as sync_router
+from app.api.usage import router as usage_router
 from app.config import settings
 from app.config.settings import is_production_like
 from app.db import (
@@ -395,6 +396,10 @@ _API_TAGS = [
         "description": "本机数据增量同步：push 逐行接受或拒绝，pull 用不透明游标做长轮询。",
     },
     {
+        "name": "usage",
+        "description": "用量账本：登录用户查本人某月 token 合计与按模型拆分（全站汇总在 admin 下）。",
+    },
+    {
         "name": "admin",
         "description": "提供商 / 模型 / 用户管理。需要 admin 及以上；角色调整仅 superadmin。",
     },
@@ -600,6 +605,7 @@ def create_app() -> FastAPI:
     app.include_router(sandbox_router)
     app.include_router(admin_router)
     app.include_router(sync_router)
+    app.include_router(usage_router)
     # Ops 路由不该出现在业务 API 文档里，但仍要 tag 供分组测试检查。
     app.include_router(ops_router)
 

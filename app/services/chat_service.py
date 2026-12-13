@@ -84,6 +84,7 @@ from app.services.upstream_errors import (
     upstream_error_message,
 )
 from app.services.usage import TurnTimer, TurnUsage, extract_turn_usage
+from app.services.usage_ledger import record_turn_usage
 
 logger = logging.getLogger(__name__)
 
@@ -650,8 +651,16 @@ async def stream_chat_events(
     # 初值就是 stopped：只有「离开本函数而没走到任何赋值」的那条路径（取消）会留下它。
     outcome = "stopped"
 
-    def build_usage_event(answered_by: str, run_result: Any) -> Usage | None:  # noqa: ANN401 - AgentRunResult
+    async def build_usage_event(answered_by: str, run_result: Any) -> Usage | None:  # noqa: ANN401 - AgentRunResult
         """本轮的用量事件（同时把 token 数记账）；量不到时返回 `None`，不补 0。
+
+        记账有两笔、各记各的：`_record_token_usage` 累进进程内计数器（观测用，
+        看板与排障读它），`record_turn_usage` 把同一次提取的用量落进持久账本
+        （权威记录，按人/按模型汇总读它）。后者是 best-effort，失败只记日志、
+        不影响本轮收尾（契约见 `app/services/usage_ledger.py`）；`user_id` 为
+        `None` 的非 HTTP 调用方无身份可归因，账本那边直接跳过。
+        `conversation_id` 落的是本轮 `session_id`（客户端会话标识，与同步的
+        `conversation.id` 同型），单向透传、不回查，缺失时为空照样记账。
 
         审批轮与正常轮共用这一份字段计算：少了 `context_limit_tokens`，前端只能退回拿
         `context_window` 当分母，同一个会话里审批前后两轮的进度条百分比会跳。
@@ -663,6 +672,7 @@ async def stream_chat_events(
         if usage is None:
             return None
         _record_token_usage(usage, answered_by)
+        await record_turn_usage(user_id, session_id, answered_by, usage)
         return Usage(
             context_tokens=usage.context_tokens,
             # 窗口取自已解析的快照：解析与用量必须是同一份配置，中途改配置会让数字矛盾。
@@ -772,7 +782,7 @@ async def stream_chat_events(
                         yield StreamError(message="生成意外中断，请重试", retryable=True)
                         return
                     if pending:
-                        usage_event = build_usage_event(answered_by, run_result)
+                        usage_event = await build_usage_event(answered_by, run_result)
                         emitted = True
                         if usage_event is not None:
                             yield usage_event
@@ -790,7 +800,7 @@ async def stream_chat_events(
                         break
 
                     # 用量在流结束这一刻才齐，放在正文之后、`Done` 之前。
-                    usage_event = build_usage_event(answered_by, run_result)
+                    usage_event = await build_usage_event(answered_by, run_result)
                     if usage_event is not None:
                         emitted = True
                         yield usage_event

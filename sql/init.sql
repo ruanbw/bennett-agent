@@ -189,6 +189,29 @@ CREATE TABLE IF NOT EXISTS sandbox_command (
 );
 CREATE INDEX IF NOT EXISTS ix_sandbox_command_lease ON sandbox_command (lease_id, seq);
 
+-- 每轮对话的 token 账本：持久化的权威用量记录（进程内计数器只作观测、重启归零）。
+-- 只记 token，不参与任何金额计算——价格在提供商侧，账本存钱数只会让两边口径对不上。
+-- prompt_tokens 是计费口径（本轮所有请求的 prompt 之和，每次请求完整计费）；
+-- context_tokens 是最后一次请求的上下文长度，单轮快照、不可累加，只作留档。
+-- cache_read_tokens 是 context_tokens 的子集。列与 app/db/models/usage.py 逐字一致。
+CREATE TABLE IF NOT EXISTS usage_ledger (
+    id                BIGSERIAL   NOT NULL PRIMARY KEY,
+    user_id           UUID        NOT NULL REFERENCES "user" (id) ON DELETE CASCADE,
+    -- 会话标识（sess_<...>，与 conversation.id 同型）；客户端没带时为空，账照样记。
+    conversation_id   VARCHAR(64),
+    -- 真正回答本轮的模型路由键（answered_by）：备用模型接手时记它的名。
+    model             VARCHAR(255) NOT NULL,
+    prompt_tokens     BIGINT      NOT NULL,
+    completion_tokens BIGINT      NOT NULL,
+    cache_read_tokens BIGINT      NOT NULL,
+    context_tokens    BIGINT      NOT NULL,
+    created_at        TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+-- 用户端按月查的形状：WHERE user_id=? AND created_at 在窗口内（见 app/api/usage.py）
+CREATE INDEX IF NOT EXISTS ix_usage_ledger_user_created ON usage_ledger (user_id, created_at);
+-- 管理端按月汇总的形状：created_at 定窗口、model 做分组键（见 app/api/admin.py）
+CREATE INDEX IF NOT EXISTS ix_usage_ledger_created_model ON usage_ledger (created_at, model);
+
 -- ---------------------------------------------------------------------------
 -- 开发默认账号：建表即存在，不用再跑 scripts/seed_admin.py
 -- ---------------------------------------------------------------------------

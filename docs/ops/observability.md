@@ -50,7 +50,7 @@ curl -s http://127.0.0.1:8000/health/ready | python -m json.tool
 
 **默认关闭**（`METRICS_ENABLED=false`），关闭时返回 **404 而不是 403**：免登录端点多开一个就多一分侦察面，404 比「存在但你不能看」泄露得更少。打开后建议同时用反向代理把它挡在内网或白名单后面——它没有认证。
 
-指标是**进程内**的：多 worker 时每个进程各一份，不能当计费依据。采集时要按实例分别抓再汇总，单个实例的数字只代表它自己处理的那部分流量。
+指标是**进程内**的：多 worker 时每个进程各一份，不能当计费依据。采集时要按实例分别抓再汇总，单个实例的数字只代表它自己处理的那部分流量。token 用量的权威记录不在这里，在下文的持久账本（`usage_ledger` 表）里；计数器只是进程内观测。
 
 ```bash
 curl -s http://127.0.0.1:8000/api/metrics | head -20
@@ -82,6 +82,22 @@ curl -s http://127.0.0.1:8000/api/metrics | head -20
 延迟直方图的桶固定在 `DEFAULT_BUCKETS`：0.005s 到 600s，跨度按「大致翻倍」而非等距——延迟是长尾分布。上界取 600 秒（对话流的总预算），取小了长流全落进 `+Inf`，首字延迟的 p95 从此不可读。
 
 标签值必须来自有限集合。单条指标最多保留 `MAX_SERIES_PER_METRIC = 200` 个标签组合，超出后丢弃并计数——它防的是「某个标签值其实是用户输入」这类实现失误。因此 `route` 用路由模板，404 走固定的 `<unmatched>`。
+
+### 用量账本（`usage_ledger`）：权威记录 vs 进程内计数器
+
+每轮对话结束、发出 `usage` 事件的同一位置，服务端把本轮真实用量落一行持久账本（`app/services/usage_ledger.py:record_turn_usage`），与累进 `chat_prompt_tokens_total` / `chat_completion_tokens_total` 计数器**并列调用、互不替代**：
+
+| | 进程内计数器（上述两个指标） | 账本 `usage_ledger` |
+| --- | --- | --- |
+| 存活 | 进程内 dict，重启归零、多 worker 各一份 | 落库，重启不丢、全实例共用 |
+| 维度 | 只有 `model` 标签 | 有 `user_id`、`conversation_id`（会话标识，可空）、`model` |
+| 用途 | 观测与排障（趋势、单实例成本粗算） | **权威记录**：按人 / 按模型汇总、后续配额核算的依据 |
+
+列口径与 `TurnUsage` 逐项对应：`prompt_tokens` 是**计费口径**（本轮所有请求的 prompt 之和，与计数器取同一个 `billed_prompt_tokens`，不是最后一次的 `context_tokens`）；`completion_tokens` 是输出之和；`cache_read_tokens` 是命中缓存的部分（`context_tokens` 的子集）；`context_tokens` 只作单轮快照留档，**不可累加求月合计**。账本只记 token，不参与任何金额计算——价格在提供商侧，账本存钱数只会让两边口径对不上。
+
+落库是 **best-effort**：写失败（库抖动、约束冲突）只记日志（`用量落账本失败`），绝不让已完成的对话轮次失败 interval，`usage` 事件与 `done` 照常下发。上游没回 usage 的轮次与计数器一样整轮跳过、不补 0 行；没有登录身份的非 HTTP 调用没有用户可归因，直接不落账。
+
+读取：用户查自己用 `GET /api/usage/me?month=YYYY-MM`（不传为当前月 UTC，返回合计与按模型拆分），管理员查全站用 `GET /api/admin/usage/summary`（同口径，另带按用户拆分）。注意限流仍不是配额系统：账本目前只记账与汇总，不做预算拦截（见 [安全设计](../design/security.md) 的已知限制）。
 
 ## 请求关联 ID
 
@@ -179,6 +195,7 @@ tail -n 20 quality/runs/core-behavior/<run_id>/audit.jsonl
 - `app/api/ops.py`：三个运维端点
 - `app/observability.py`：请求 ID 与 HTTP 指标中间件
 - `app/services/metrics.py`：指标注册表、桶边界与指标名
+- `app/services/usage_ledger.py`：用量账本落库与按月汇总、两个端点的查询形状
 - `app/config/logging_setup.py`：日志格式与第三方噪音抑制
 - `app/db/maintenance.py`：API Key 解密审计与过期会话清理
 - `quality/audit.py`：append-only 审计

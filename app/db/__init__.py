@@ -35,6 +35,7 @@ from app.db.models.attachment import Attachment
 from app.db.models.provider import AppSetting, ModelProvider, ProviderModel
 from app.db.models.sandbox import SandboxCommand, SandboxLease  # noqa: F401
 from app.db.models.sync import Conversation, Message, SyncCounter
+from app.db.models.usage import UsageLedger
 from app.db.models.user import AccessToken, HashedAccessTokenDatabase, User, hash_access_token
 from app.db.schema import (
     INIT_SQL_PATH,  # noqa: F401
@@ -61,6 +62,7 @@ __all__ = [
     "ModelProvider",
     "ProviderModel",
     "SyncCounter",
+    "UsageLedger",
     "User",
     "async_session_maker",
     "build_engine",

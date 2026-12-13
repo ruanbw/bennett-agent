@@ -115,6 +115,8 @@ data: {"type":"done"}
 - `context_limit_tokens` 才是后端判超限时用的上限，与 `context_window` 不是一回事；预算按主模型算，备用模型接手的轮次它为空，前端退回窗口口径。
 - `cache_read_tokens` 是 `context_tokens` 的子集，不是额外开销。
 
+同一份提取出的用量在服务端分三路：下发 `usage` 事件给浏览器、累进进程内计数器（`chat_prompt_tokens_total` / `chat_completion_tokens_total`，重启归零、只作观测）、以及落一行持久账本 `usage_ledger`（权威记录，带 `user_id` 与会话标识 `session_id`）。账本落库是 best-effort（`app/services/usage_ledger.py`）：写失败只记日志，不影响本轮的 `usage` 事件与 `done` 收尾；上游没回 usage 时三路一起跳过，不补 0。账本按月汇总从 `GET /api/usage/me` 读（口径与分工见 [可观测性](../ops/observability.md)）。
+
 计时（`usage.timing`）七个字段是同一个块：没量到就整块缺席，前端绝不补 0——`0 tok/s` 会被读成模型卡住。`tool_ms` 无工具时是真实的 0；`ttft_ms` 是各步首字延迟的平均值，一步都没量到就为空；`decode_ms` 与 `decode_tokens` 成对出现，只统计至少两个分片的步——单分片等于整段一次到达，拿它当分母会算出无穷 tok/s。
 
 ## 审批：只能分两段
