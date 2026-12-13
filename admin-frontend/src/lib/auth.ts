@@ -10,6 +10,7 @@
  */
 import { ROLE_LABELS } from './admin'
 import { apiFetch, readErrorDetail } from './api'
+import { sanitizeTotpCode } from './mfa'
 
 /** 「当前登录用户」的查询键：路由守卫、登录页和登出共用同一份。 */
 export const authKeys = {
@@ -127,6 +128,11 @@ export async function fetchCurrentUser(): Promise<AuthUser | null> {
 export type LoginAttempt =
   | { ok: true; user: AuthUser }
   /**
+   * 密码已通过、账号启用了两步验证：**还没有**会话 cookie，需凭 `mfaToken` 调
+   * `verifyMfa(mfaToken, code)` 完成第二步。不是错误，调用方应切到验证码步骤。
+   */
+  | { ok: true; mfaRequired: true; mfaToken: string }
+  /**
    * `stage` 区分失败发生在哪一步：
    *   - `credentials`：登录请求本身失败，用户还没建立起任何会话；
    *   - `session`：POST 成功但会话没建立（cookie 没被接受、探测网络失败）。
@@ -139,7 +145,9 @@ export type LoginAttempt =
  * **必须用表单编码**：后端复用 `OAuth2PasswordRequestForm`，字段名是 `username`
  * （填邮箱）而不是 `email`。发 JSON 会得到 422，而不是「密码错误」这种有意义的提示。
  *
- * 登录接口只回 204（凭据是 cookie 本身），不探测就不知道「登录到底有没有生效」。
+ * 未启用两步验证时接口只回 204（凭据是 cookie 本身），不探测就不知道「登录到底有没有
+ * 生效」；已启用时回 200 JSON `{mfa_required: true, mfa_token}`，此时**没有** cookie，
+ * 直接返回半程令牌、切到第二步，不能拿 `/me` 的 401 当登录失败。
  * 两步必须包在同一个 pending 窗口里（见 `App.tsx`），否则连点会发出第二次登录——
  * 后端每次登录都新建一条会话记录。
  */
@@ -175,6 +183,27 @@ export async function login(
     }
   }
 
+  // 204 是常规成功：响应没有 body，不要尝试解析（解析空 body 会抛错），交给 /me 探测
+  if (response.status !== 204) {
+    // 其余 2xx 只有两步验证半程信号一种形状：认得出就切第二步；认不出按既有成功处理
+    // （探测 /me 那一步会验证 cookie 是否真的建立，不会静默假成功）
+    try {
+      const body = (await response.json()) as {
+        mfa_required?: unknown
+        mfa_token?: unknown
+      }
+      if (
+        body?.mfa_required === true &&
+        typeof body.mfa_token === 'string' &&
+        body.mfa_token
+      ) {
+        return { ok: true, mfaRequired: true, mfaToken: body.mfa_token }
+      }
+    } catch {
+      // 非 JSON 的成功响应：落回既有成功口径，交给后面的会话探测兜底
+    }
+  }
+
   try {
     const user = await fetchCurrentUser()
     if (!user) {
@@ -194,6 +223,77 @@ export async function login(
       stage: 'session',
       message: describeConnectionError(err),
     }
+  }
+}
+
+/** 第二步失败兜底文案：服务端故意不区分码错与令牌失效，前端也不能替它猜是哪个。 */
+const MFA_VERIFY_FAILED_MESSAGE = '验证码不正确或登录已过期，请重试或重新登录'
+
+/**
+ * 第二步错误 → 用户可读文案。
+ *
+ * 服务端对一切第二步失败统一回 401 `LOGIN_BAD_CREDENTIALS`（不可区分是设计要求）：
+ * 这里翻成同一句「码或登录过期」，不能复用第一步的「邮箱或密码错误」——密码本来就已经对了。
+ */
+function describeMfaVerifyError(detail: string, status?: number): string {
+  if (detail === 'LOGIN_BAD_CREDENTIALS' || status === 401)
+    return MFA_VERIFY_FAILED_MESSAGE
+  if (detail && /[\u4e00-\u9fff]/.test(detail)) return detail
+  return describeAuthError(detail, status)
+}
+
+export type MfaVerifyResult =
+  { ok: true; user: AuthUser } | { ok: false; message: string }
+
+/**
+ * 登录第二步：半程令牌 + 六位验证码换会话。
+ *
+ * 契约：`POST /api/auth/mfa/verify`，JSON body `{mfa_token, code}`，成功 204 并下发会话
+ * cookie。成功之后与直登一样探测一次 `/me`：cookie 有没有被接受只有探测知道。
+ * 验证码先经 `sanitizeTotpCode` 净化（只留数字六位）再发出；半程令牌只存在于表单状态里，
+ * 不落任何持久化。
+ */
+export async function verifyMfa(
+  mfaToken: string,
+  code: string
+): Promise<MfaVerifyResult> {
+  let response: Response
+  try {
+    response = await apiFetch('/api/auth/mfa/verify', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        mfa_token: mfaToken,
+        code: sanitizeTotpCode(code),
+      }),
+      timeoutMs: AUTH_TIMEOUT_MS,
+    })
+  } catch (err) {
+    return { ok: false, message: describeConnectionError(err) }
+  }
+
+  if (!response.ok) {
+    return {
+      ok: false,
+      message: describeMfaVerifyError(
+        await readErrorDetail(response),
+        response.status
+      ),
+    }
+  }
+
+  // 204 已下发 cookie：与直登共用同一条探测口径，cookie 没被接受仍算失败
+  try {
+    const user = await fetchCurrentUser()
+    if (!user) {
+      return {
+        ok: false,
+        message: '登录未生效，请检查浏览器是否接受 cookie',
+      }
+    }
+    return { ok: true, user }
+  } catch (err) {
+    return { ok: false, message: describeConnectionError(err) }
   }
 }
 
