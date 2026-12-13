@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 from app.services.storage.base import (
+    ObjectNotFound,
     ObjectStore,
     ObjectStoreError,
     StorageNotConfigured,
@@ -19,6 +20,7 @@ from app.services.storage.s3 import S3ObjectStore, get_object_store, reset_objec
 
 __all__ = [
     "ObjectStore",
+    "ObjectNotFound",
     "ObjectStoreError",
     "S3ObjectStore",
     "StorageNotConfigured",

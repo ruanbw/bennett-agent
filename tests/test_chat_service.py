@@ -738,6 +738,49 @@ def _histogram_count(name, **labels):
     return 0
 
 
+async def test_repeated_attachment_refs_count_toward_the_request_byte_budget(monkeypatch):
+    """同一附件被重复引用时，预算必须按**引用次数**算。
+
+    上游会把每个图片 part 单独 base64 内联；6 条消息各引用同一张 10MB 图（共 24 次）
+    只按唯一 id 算 10MB 时，实际请求体可以到 300MB 以上。
+    """
+    import uuid
+    from types import SimpleNamespace
+
+    from app.schemas.chat import AttachmentRef
+
+    attachment_id = uuid.uuid4()
+    row = SimpleNamespace(
+        id=attachment_id,
+        size_bytes=10 * 1024 * 1024,
+        kind="image",
+        filename="big.png",
+        token_estimate=1600,
+    )
+
+    async def fake_resolve(*_args, **_kwargs):
+        return {attachment_id: row}
+
+    async def must_not_load(*_args, **_kwargs):
+        raise AssertionError("预算已经超限，不应继续读取附件内容")
+
+    monkeypatch.setattr(chat_service, "resolve_attachment_rows", fake_resolve)
+    monkeypatch.setattr(chat_service, "load_attachment_contents", must_not_load)
+    monkeypatch.setattr(settings, "attachment_max_request_bytes", 15 * 1024 * 1024)
+
+    message = ChatMessage(
+        role="user",
+        content="看这张图",
+        attachments=[AttachmentRef(id=attachment_id) for _ in range(6)],
+    )
+    events = [
+        event async for event in chat_service.stream_chat_events(_stream_snapshot(), [message], user_id=uuid.uuid4())
+    ]
+
+    assert [event.type for event in events] == ["error"]
+    assert "附件总量过大" in events[0].message
+
+
 async def test_cancelled_stream_is_counted_as_stopped(monkeypatch):
     """客户端断开必须记成 `stopped`，而不是漏计或记成 `error`。
 

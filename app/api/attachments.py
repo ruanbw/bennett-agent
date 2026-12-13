@@ -42,7 +42,7 @@ from app.services.attachments import (
 )
 from app.services.attachments.validators import disposition_filename
 from app.services.auth import current_active_user
-from app.services.storage import ObjectStoreError, StorageNotConfigured, get_object_store
+from app.services.storage import ObjectNotFound, ObjectStoreError, StorageNotConfigured, get_object_store
 
 logger = logging.getLogger(__name__)
 
@@ -111,10 +111,14 @@ async def upload_attachment(
     declared = request.headers.get("content-length")
     if declared is not None:
         try:
-            if int(declared) > settings.attachment_max_bytes:
+            # 预检只能用一个「类型未知时也不会误杀」的上限：图片与文本是两条独立配置，
+            # 只按图片上限判会把合法的更大的文本提前 413。per-kind 的精确判定在服务层
+            # 读完魔数之后做。
+            declared_limit = max(settings.attachment_max_bytes, settings.attachment_max_text_bytes)
+            if int(declared) > declared_limit:
                 raise HTTPException(
                     status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
-                    detail=f"图片超过上限 {settings.attachment_max_bytes / (1024 * 1024):.0f} MB。",
+                    detail=f"附件超过单文件上限 {declared_limit / (1024 * 1024):.0f} MB。",
                 )
         except ValueError:
             pass  # 非法长度交给后续流式读取与框架处理
@@ -177,6 +181,13 @@ async def download_attachment(
     )
     try:
         data = await get_object_store().get_bytes(record.storage_key, max_bytes=max_bytes)
+    except ObjectNotFound as exc:
+        # 对象已经不在桶里（生命周期规则、桶迁移、回收竞态）：重试不会变好。
+        logger.warning("附件对象已丢失: id=%s", attachment_id, exc_info=True)
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="附件不存在或已失效，请重新上传。",
+        ) from exc
     except (StorageNotConfigured, ObjectStoreError) as exc:
         logger.error("附件下载失败: id=%s", attachment_id, exc_info=True)
         raise HTTPException(

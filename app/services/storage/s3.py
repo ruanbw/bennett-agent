@@ -13,6 +13,7 @@ from typing import Any
 
 from app.config import settings
 from app.services.storage.base import (
+    ObjectNotFound,
     ObjectStoreError,
     StorageNotConfigured,
     sanitize_display_name,
@@ -127,6 +128,8 @@ class S3ObjectStore:
         except Exception as exc:  # noqa: BLE001 - 统一归类后再抛出
             code = _error_code(exc)
             logger.warning("对象存储操作失败: %s (code=%s)", operation, code, exc_info=True)
+            if code in {"NoSuchKey", "NotFound"}:
+                raise ObjectNotFound(f"对象不存在（{operation}）") from exc
             if code in {"NoSuchBucket", "404"}:
                 raise ObjectStoreError(
                     f"桶 {self.bucket!r} 不存在：请先创建（或设 S3_CREATE_BUCKET=true 让服务自建）。"

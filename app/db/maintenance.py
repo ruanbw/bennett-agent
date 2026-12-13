@@ -244,10 +244,16 @@ ATTACHMENT_SWEEP_INTERVAL_SECONDS = 6 * 60 * 60
 
 
 async def cleanup_unused_attachments(retention_hours: int) -> int:
-    """删除「上传后从未被聊天引用」的附件，返回真正清掉的对象数。
+    """删除「上传后从未被聊天引用」的附件，返回真正删掉的行数。
 
-    顺序是**先对象、后记录**：反过来的话，对象删除失败就永远失去键名（记录已删），
-    桶里留下一个谁也不知道的 10MB 文件。删除成功的才删行，失败的留到下一轮重试。
+    顺序是**先条件删行、后删对象**，与旧实现相反。旧写法先 SELECT 一批 id、删对象，
+    再按 id 无条件删行：聊天侧在这中间把某条 `used_at` 写上去时，对象已经被删，行还会
+    被一起删掉——用户刚发出的附件变成「读取失败 → 重新上传也不行」的死状态。
+
+    现在用一条 `DELETE ... WHERE used_at IS NULL RETURNING storage_key` 把「判定 + 删除」
+    合并成原子操作（聊天侧的 `SELECT ... FOR UPDATE` 与它串行），提交后再删对象。代价是
+    对象删除失败时行已经没了、键只留在日志里（桶里多一个孤儿对象）；这比删掉用户刚引用的
+    附件要好——前者是存储成本，后者是数据事故。
 
     `used_at` 由聊天请求在解析附件时写入（见 `services/attachments/service.py`），
     所以「创建超过保留期且没有 used_at」等价于「用户传了但从来没发出去」。
@@ -257,34 +263,44 @@ async def cleanup_unused_attachments(retention_hours: int) -> int:
 
     cutoff = datetime.now(timezone.utc) - timedelta(hours=retention_hours)
     async with async_session_maker() as session:
-        rows = (
-            await session.execute(
-                select(Attachment.id, Attachment.storage_key)
-                .where(Attachment.used_at.is_(None), Attachment.created_at < cutoff)
-                .order_by(Attachment.created_at)
-                .limit(ATTACHMENT_GC_BATCH)
+        batch = (
+            select(Attachment.id)
+            .where(Attachment.used_at.is_(None), Attachment.created_at < cutoff)
+            .order_by(Attachment.created_at)
+            .limit(ATTACHMENT_GC_BATCH)
+            .scalar_subquery()
+        )
+        storage_keys = list(
+            (
+                await session.execute(
+                    delete(Attachment).where(Attachment.id.in_(batch)).returning(Attachment.storage_key)
+                )
             )
-        ).all()
+            .scalars()
+            .all()
+        )
+        await session.commit()
 
-    if not rows:
+    if not storage_keys:
         return 0
 
     store = get_object_store()
-    removed_ids: list[uuid.UUID] = []
-    for attachment_id, storage_key in rows:
+    failed = 0
+    for storage_key in storage_keys:
         try:
             await store.delete(storage_key)
         except ObjectStoreError:
-            logger.warning("删除孤儿附件对象失败（下一轮重试）: key=%s", storage_key, exc_info=True)
-            continue
-        removed_ids.append(attachment_id)
+            # 行已经删了，无法重试；把键留在日志里供运维清理桶内孤儿对象。
+            failed += 1
+            logger.warning("删除孤儿附件对象失败（行已删除，对象成为孤儿）: key=%s", storage_key, exc_info=True)
 
-    if removed_ids:
-        async with async_session_maker() as session:
-            await session.execute(delete(Attachment).where(Attachment.id.in_(removed_ids)))
-            await session.commit()
-        logger.info("孤儿附件回收: 删除=%d (保留 %d 小时)", len(removed_ids), retention_hours)
-    return len(removed_ids)
+    logger.info(
+        "孤儿附件回收: 删除行=%d 对象失败=%d (保留 %d 小时)",
+        len(storage_keys),
+        failed,
+        retention_hours,
+    )
+    return len(storage_keys)
 
 
 async def run_attachment_sweeper(

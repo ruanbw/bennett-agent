@@ -392,3 +392,126 @@ async def test_create_attachment_rejects_non_utf8_text(monkeypatch: pytest.Monke
         )
     # 校验失败不能落对象：否则桶里会留下一个用户永远不知道的文件。
     assert store.objects == {}
+
+
+# ---------------------------------------------------------------------
+# 上传预检 / 孤儿回收 / 对象丢失
+# ---------------------------------------------------------------------
+async def test_upload_precheck_uses_the_larger_of_image_and_text_limits(monkeypatch):
+    """预检不能只按图片上限判：文本是独立配置，调小图片上限会误杀合法文本。"""
+    import uuid
+    from types import SimpleNamespace
+
+    from fastapi import HTTPException
+    from starlette.requests import Request
+
+    from app.api import attachments as api_module
+    from app.config import settings as app_settings
+
+    async def fake_create(*_args, **_kwargs):
+        raise RuntimeError("reached-service")
+
+    monkeypatch.setattr(app_settings, "attachment_max_bytes", 1 * 1024 * 1024)
+    monkeypatch.setattr(app_settings, "attachment_max_text_bytes", 4 * 1024 * 1024)
+    monkeypatch.setattr(api_module, "create_attachment", fake_create)
+
+    def request_with(length: int) -> Request:
+        return Request(
+            {
+                "type": "http",
+                "method": "POST",
+                "path": "/api/attachments",
+                "headers": [(b"content-length", str(length).encode())],
+                "query_string": b"",
+            }
+        )
+
+    user = SimpleNamespace(id=uuid.uuid4())
+
+    # 3MB 的文本：超过图片上限（1MB），但在文本上限（4MB）之内 → 必须交给服务层判定
+    with pytest.raises(RuntimeError, match="reached-service"):
+        await api_module.upload_attachment(request_with(3 * 1024 * 1024), "notes.log", user=user, session=None)
+
+    # 5MB 超过两者中较大的上限 → 在读 body 之前 413
+    with pytest.raises(HTTPException) as excinfo:
+        await api_module.upload_attachment(request_with(5 * 1024 * 1024), "big.log", user=user, session=None)
+    assert excinfo.value.status_code == 413
+
+
+async def test_orphan_sweep_deletes_rows_before_objects(monkeypatch):
+    """回收必须先原子删行、再删对象。
+
+    旧顺序是先 SELECT、删对象、再无条件删行；聊天侧在中间写 `used_at` 时，刚发送的
+    附件会被连对象带行一起删掉。这里锁住两点：删除语句带 `used_at IS NULL`，
+    且 commit 发生在对象删除之前。
+    """
+    from app.db import maintenance
+
+    events: list[str] = []
+
+    class _Result:
+        def scalars(self):
+            return self
+
+        def all(self):
+            return ["attachments/u/a.png"]
+
+    class _Session:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_exc_info):
+            return False
+
+        async def execute(self, statement):
+            events.append("delete-rows")
+            sql = str(statement)
+            assert "used_at IS NULL" in sql
+            assert "RETURNING" in sql
+            return _Result()
+
+        async def commit(self):
+            events.append("commit")
+
+    class _Store:
+        async def delete(self, key):
+            events.append(f"delete-object:{key}")
+
+    monkeypatch.setattr(maintenance, "async_session_maker", lambda: _Session())
+    monkeypatch.setattr(maintenance, "get_object_store", lambda: _Store())
+
+    removed = await maintenance.cleanup_unused_attachments(24)
+
+    assert removed == 1
+    assert events == ["delete-rows", "commit", "delete-object:attachments/u/a.png"]
+
+
+async def test_missing_object_is_reported_as_invalid_attachment(monkeypatch):
+    """对象没了不是「存储暂时不可用」：重试不会变好，必须让用户重新上传。"""
+    from types import SimpleNamespace
+
+    from app.services.attachments import service as attachment_service
+    from app.services.storage import ObjectNotFound
+
+    class _MissingStore:
+        async def get_bytes(self, *_args, **_kwargs):
+            raise ObjectNotFound("对象不存在")
+
+    monkeypatch.setattr(attachment_service, "get_object_store", lambda: _MissingStore())
+    row = SimpleNamespace(
+        id=uuid.uuid4(),
+        filename="gone.png",
+        content_type="image/png",
+        kind="image",
+        size_bytes=10,
+        storage_key="attachments/u/gone.png",
+    )
+
+    with pytest.raises(AttachmentValidationError, match="重新上传"):
+        await service_load([row])
+
+
+async def service_load(rows):
+    from app.services.attachments import load_attachment_contents
+
+    return await load_attachment_contents(rows)

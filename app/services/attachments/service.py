@@ -43,7 +43,7 @@ from app.services.attachments.validators import (
     detect_attachment,
     max_bytes_for,
 )
-from app.services.storage import get_object_store
+from app.services.storage import ObjectNotFound, get_object_store
 
 logger = logging.getLogger(__name__)
 
@@ -110,6 +110,11 @@ async def create_attachment(
                 else f"图片超过上限 {limit / (1024 * 1024):.0f} MB。"
             )
         await _enforce_quota(session, user_id, size)
+        # 配额查询会让 SQLAlchemy 签出一条数据库连接，并持有到下一次 commit。后面是
+        # ensure_bucket + put_file 的 S3 I/O，慢存储时一条上传能占住连接几十秒；20 个并发
+        # 上传就能把连接池（10+10）耗光，把存储抖动放大成全站 500。这里先结束只读事务，
+        # 元数据行在对象写成功之后再用第二个事务插入。
+        await session.commit()
         token_estimate = IMAGE_TOKENS_ESTIMATE
         if detected.kind == KIND_TEXT:
             text = await _read_text_file(tmp_path)
@@ -279,7 +284,12 @@ async def resolve_attachment_rows(
     ids = list(dict.fromkeys(attachment_ids))
     if not ids:
         return {}
-    rows = list((await session.scalars(select(Attachment).where(Attachment.id.in_(ids)))).all())
+    # FOR UPDATE 与回收循环的 `DELETE ... WHERE used_at IS NULL` 串行：否则回收可以先按
+    # 「未使用」选中这一行、删掉对象，再让本次 UPDATE 落空，用户刚发送的附件就永久读不到。
+    # 锁只覆盖这次短事务；读对象存储在 commit 之后，不在锁内。
+    rows = list(
+        (await session.scalars(select(Attachment).where(Attachment.id.in_(ids)).with_for_update())).all()
+    )
     owned = {row.id: row for row in rows if row.user_id == user_id}
     if len(owned) != len(ids):
         missing = len(ids) - len(owned)
@@ -329,6 +339,9 @@ async def load_attachment_contents(rows: Iterable[Attachment]) -> dict[uuid.UUID
                 raise AttachmentValidationError(f"附件 {row.filename} 的类型暂不支持。")
         except AttachmentValidationError:
             raise
+        except ObjectNotFound as exc:
+            # 行还在、对象没了：重试同一条消息不会变好，必须让用户重新上传。
+            raise AttachmentValidationError(f"附件 {row.filename} 已失效，请重新上传。") from exc
         # 对象存储的失败（未配置 / 网络 / 桶权限）原样上抛：这是可重试的部署问题，
         # 不能包装成「附件已失效，请重新上传」——用户重传同样会失败，而真正该做的是
         # 等存储恢复或找运维。

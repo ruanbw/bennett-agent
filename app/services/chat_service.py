@@ -534,18 +534,25 @@ async def stream_chat_events(
     # 只读最终要发给模型的那批附件：压缩可能丢掉旧消息，提前把所有附件读出来等于白白占带宽。
     resolved_attachments: dict[uuid.UUID, ResolvedAttachment] = {}
     if attachment_rows:
-        referenced = {
-            ref.id
-            for message in effective_messages
-            for ref in message.attachments
-            if ref.id in attachment_rows
-        }
-        referenced_rows = [attachment_rows[attachment_id] for attachment_id in referenced]
-        # 一次性读进内存的绝对上限：24 张 10MB 图片 = 240MB，足以把进程打爆。
-        # 文本另有一条更小的上限：它没有降采样的余地，256KB 中文就是约 8.5 万 token。
+        referenced_rows: list[Attachment] = []
+        referenced_ids: set[uuid.UUID] = set()
+        # 按**引用次数**累计，而不是按唯一附件 id 累计：模型收到的每个 ref 都是一个独立的
+        # 图片 part，上游会把同一份数据 base64 多遍。只按 id 去重时，6 条消息各引用同一张
+        # 10MB 图（共 24 次）只算 10MB，实际请求体可以是 300MB 以上。
         # 只统计**压缩之后**仍要发给模型的那些行：被折叠掉的旧附件不会进入本轮 prompt。
-        total_bytes = sum(row.size_bytes for row in referenced_rows)
-        text_bytes = sum(row.size_bytes for row in referenced_rows if row.kind == KIND_TEXT)
+        total_bytes = 0
+        text_bytes = 0
+        for message in effective_messages:
+            for ref in message.attachments:
+                row = attachment_rows.get(ref.id)
+                if row is None:
+                    continue
+                total_bytes += row.size_bytes
+                if row.kind == KIND_TEXT:
+                    text_bytes += row.size_bytes
+                if ref.id not in referenced_ids:
+                    referenced_ids.add(ref.id)
+                    referenced_rows.append(row)
         if (
             total_bytes > settings.attachment_max_request_bytes
             or text_bytes > settings.attachment_max_text_total_bytes

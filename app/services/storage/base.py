@@ -21,6 +21,10 @@ class ObjectStoreError(RuntimeError):
     """对象存储操作失败（网络、权限、桶不存在）。"""
 
 
+class ObjectNotFound(ObjectStoreError):
+    """对象键不存在（不是网络/权限故障）：调用方应映射成 404 或「附件已失效」。"""
+
+
 class StorageNotConfigured(ObjectStoreError):
     """对象存储凭据缺失：这是一个部署配置问题，不是用户错误。"""
 
