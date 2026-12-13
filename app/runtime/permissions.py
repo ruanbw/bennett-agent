@@ -203,14 +203,13 @@ def validate_permission_keys(values: Sequence[str]) -> list[str]:
     return normalized
 
 
-#: 权限上限的解析结果缓存：配置在进程内不变（改了要重启），不必每轮对话重解析一遍字符串。
-_CEILING_CACHE: frozenset[str] | None = None
-
-
 def reset_ceiling_cache() -> None:
-    """丢掉上限的解析缓存（改配置后、测试里用）。"""
-    global _CEILING_CACHE
-    _CEILING_CACHE = None
+    """兼容入口：上限已不再缓存。
+
+    曾经把解析结果冻在模块级变量里，理由是「配置在进程内不变」。系统配置支持在线修改后
+    这个前提不成立了：管理员收紧上限、`settings` 已经变了，闸门仍按旧值放行，且界面显示
+    「已保存、无需重启」。一次 7 项的 split 不值得用这种失败方式换。
+    """
 
 
 def configured_ceiling() -> frozenset[str]:
@@ -233,10 +232,6 @@ def configured_ceiling() -> frozenset[str]:
     未知键忽略并告警而不是抛错：写错一个词不该让服务启动不了，但也不能静默当成
     「这一档不用检查」——那正好是失败开口的方向。
     """
-    global _CEILING_CACHE
-    if _CEILING_CACHE is not None:
-        return _CEILING_CACHE
-
     # 函数内 import：这个模块被闸门与路由共享，而 `app.config` 会在导入期做大量校验；
     # 推迟到第一次真正取上限时，导入链就少一环（同 `app/runtime/catalog.py` 的写法）。
     from app.config import settings
@@ -244,8 +239,7 @@ def configured_ceiling() -> frozenset[str]:
     raw = (getattr(settings, "permission_ceiling", "") or "").strip()
     if not raw:
         # 空串 / 全空白：配置缺失或写坏了，按最小权限走（不是「全开」）。
-        _CEILING_CACHE = DEFAULT_PERMISSIONS
-        return _CEILING_CACHE
+        return DEFAULT_PERMISSIONS
 
     ceiling: set[str] = set()
     unknown: list[str] = []
@@ -259,8 +253,7 @@ def configured_ceiling() -> frozenset[str]:
         ceiling.add(key)
     if unknown:
         logger.warning("PERMISSION_CEILING 含未知权限，已忽略: %s", ", ".join(sorted(unknown)))
-    _CEILING_CACHE = frozenset(ceiling)
-    return _CEILING_CACHE
+    return frozenset(ceiling)
 
 
 def default_granted() -> frozenset[str]:

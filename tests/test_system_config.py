@@ -214,6 +214,19 @@ def test_coerce_secret_refuses_to_blank_out_the_key():
     assert "恢复默认" in str(excinfo.value)
 
 
+def test_coerce_rejects_sandbox_idle_below_the_exec_ceiling():
+    """单字段 `ge=60` 不是真实下限：空闲阈值必须盖过最长命令（300s）+ 一轮回收（60s）。
+
+    在线写入绕过了 `Settings` 的跨字段校验器，所以这个下限必须在 `coerce` 里再执行一次，
+    否则后台能把 idle 存成 60：长命令跑到一半机器就被回收。
+    """
+    spec = SPEC_BY_KEY["SANDBOX_IDLE_SECONDS"]
+
+    with pytest.raises(SystemConfigError, match="必须 ≥ 360"):
+        coerce(spec, "60")
+    assert coerce(spec, "360") == 360
+
+
 def test_coerce_rejects_out_of_range_numbers_with_the_bound_in_the_message():
     """边界取自 pydantic 的 `Field` 元数据，开区间（gt/lt）也要守住：
     `SANDBOX_CPU` 是 `gt=0`，放行 0 会让每次沙箱创建都失败在服务端。"""

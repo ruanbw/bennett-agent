@@ -22,10 +22,11 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any, Literal, TypedDict
 
 from sqlalchemy import select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
@@ -178,7 +179,10 @@ async def load_and_apply(session: AsyncSession) -> None:
 
         desired[spec.field] = value
         overrides[key] = row.value
-        values[key] = value
+        # 密钥明文不留在进程级缓存里：模块文档承诺「用完即弃」，而 `_VALUES` 正是那份留存。
+        # `snapshot` 对 secret 恒返回 None，删掉这条不影响任何读取路径。
+        if not spec.is_secret:
+            values[key] = value
         updated_at[key] = row.updated_at
 
     # 库里已经消失的 key 要回落到初始值。不回落的话，「在 A 实例上恢复默认」之后 B 实例会一直
@@ -287,7 +291,9 @@ def snapshot(spec: SettingSpec) -> SettingRecord:
     elif is_overridden:
         current = _VALUES.get(spec.key)
     else:
-        current = spec.default
+        # 未覆盖时生效的是**本次进程启动时的值**（`.env`/环境变量），不是代码里的出厂默认。
+        # 返回 `spec.default` 会让「用 .env 把 SANDBOX_ENABLED 打开」的部署在后台显示关闭。
+        current = _ensure_baseline()[spec.field]
 
     return SettingRecord(
         key=spec.key,
@@ -325,24 +331,32 @@ async def set_value(session: AsyncSession, key: str, raw_text: str, actor_email:
     value = coerce(spec, raw_text)  # 非法值由调用方翻译成 422
     stored = encrypt_secret(value) if spec.is_secret else _stored_text(spec, value)
 
-    row = await session.get(AppSetting, spec.db_key)
-    if row is None:
-        row = AppSetting(key=spec.db_key, value=stored)
-        session.add(row)
-    else:
-        row.value = stored
+    now = datetime.now(timezone.utc)
+    # 读后插不是原子操作：两个标签页/两个人同时保存同一个新 key 时，后提交者会撞主键
+    # 唯一约束，端点只翻译 SystemConfigError，于是 500。用 upsert 让最后写入者获胜，
+    # 与 `sync_service` 的发号写法同源。
+    statement = (
+        pg_insert(AppSetting)
+        .values(key=spec.db_key, value=stored, updated_at=now)
+        .on_conflict_do_update(
+            index_elements=[AppSetting.key],
+            set_={AppSetting.value: stored, AppSetting.updated_at: now},
+        )
+        .returning(AppSetting.updated_at)
+    )
+    updated_at = (await session.execute(statement)).scalar_one()
     await session.commit()
-    await session.refresh(row)
 
     # 缓存立刻同步：管理员点完保存再打开列表必须看到新值，等 15 秒会被当成「没保存上」，
     # 而重复点保存又会走一遍加密与写库。
     _OVERRIDES[spec.key] = stored
-    _VALUES[spec.key] = value
+    if not spec.is_secret:
+        _VALUES[spec.key] = value
     if spec.is_secret:
         _SECRET_HINTS[spec.key] = mask_secret(value) or ""
     else:
         _SECRET_HINTS.pop(spec.key, None)
-    _UPDATED_AT[spec.key] = row.updated_at
+    _UPDATED_AT[spec.key] = updated_at
     _UPDATED_BY[spec.key] = actor_email
     _LOADED_AT = time.monotonic()
     setattr(settings, spec.field, value)
@@ -362,6 +376,8 @@ async def clear_value(session: AsyncSession, key: str) -> None:
     恢复初始值而不是「让字段回到 pydantic 默认」：`.env` 里配过的值就是这个进程的初始值，
     删掉覆盖值的语义是「回到部署配置」，不是「回到出厂值」。
     """
+    global _LOADED_AT
+
     spec = _require_spec(key)
     baseline = _ensure_baseline()
 
@@ -372,8 +388,10 @@ async def clear_value(session: AsyncSession, key: str) -> None:
 
     for cache in (_OVERRIDES, _VALUES, _SECRET_HINTS, _UPDATED_AT, _UPDATED_BY):
         cache.pop(spec.key, None)
-    # 不推后 `_LOADED_AT`：删除是「减配」，让下一次机会式刷新尽快把多实例对齐；
-    # 多留一个 TTL 只会让别的实例多显示一会儿「已覆盖」。
+    # 必须推后 `_LOADED_AT`：在途的 `load_and_apply` 可能已经读到了删除前的行，它用
+    # `started < _LOADED_AT` 判断自己是否过期；不更新会让它把刚删掉的覆盖值写回来。
+    # 代价是别的实例晚一个 TTL 才收敛，远小于「界面说默认、实际跑旧值」。
+    _LOADED_AT = time.monotonic()
     setattr(settings, spec.field, baseline[spec.field])
 
     logger.info("系统配置恢复默认: key=%s", spec.key)

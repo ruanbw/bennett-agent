@@ -373,3 +373,18 @@ def test_ceiling_includes_manage_when_it_is_granted(monkeypatch):
         required_permissions=["manage"],
         granted_permissions=granted,
     )
+
+
+def test_ceiling_follows_settings_without_a_restart(monkeypatch):
+    """上限不能缓存在模块级变量里。
+
+    系统配置支持在线修改；缓存会让管理员收紧 `PERMISSION_CEILING` 后，闸门仍按旧值放行，
+    而界面显示「已保存、无需重启」。这里连续改两次配置，第二次必须立刻生效。
+    """
+    from app.config import settings as app_settings
+
+    monkeypatch.setattr(app_settings, "permission_ceiling", "read")
+    assert configured_ceiling() == frozenset({"read"})
+
+    monkeypatch.setattr(app_settings, "permission_ceiling", "read,write")
+    assert configured_ceiling() == frozenset({"read", "write"})

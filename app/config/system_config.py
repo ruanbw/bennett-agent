@@ -21,7 +21,11 @@ import types
 from dataclasses import dataclass
 from typing import Any, Literal, Union, get_args, get_origin
 
-from app.config.settings import Settings
+from app.config.settings import (
+    SANDBOX_EXEC_TIMEOUT_CEILING_SECONDS,
+    SANDBOX_IDLE_OVER_EXEC_TIMEOUT_SECONDS,
+    Settings,
+)
 
 #: 配置项的形态。`secret` 只影响落库方式（加密、响应只给掩码）与展示（`value` 恒为 null），
 #: `csv` 表示「逗号/分号分隔的清单」——这类字段下游本来就按字符串解析，所以保持 str 原样传递。
@@ -414,6 +418,17 @@ def coerce(spec: SettingSpec, raw_text: str) -> Any:
         except ValueError as exc:
             raise SystemConfigError(f"{spec.key} 必须是整数，收到 {raw_text!r}") from exc
         _enforce_numeric_bounds(spec, number)
+        if spec.key == "SANDBOX_IDLE_SECONDS":
+            # 单字段 `Field(ge=60)` 拦不住这个值：回收循环与心跳 TTL 会在长命令跑到一半时
+            # 把机器拆掉。`Settings` 的跨字段校验器只在启动构造时跑，在线写入必须在这里
+            # 复用同一个下限，否则「后台能保存的值」不一定是「能启动的值」。
+            floor = SANDBOX_EXEC_TIMEOUT_CEILING_SECONDS + SANDBOX_IDLE_OVER_EXEC_TIMEOUT_SECONDS
+            if number < floor:
+                raise SystemConfigError(
+                    f"SANDBOX_IDLE_SECONDS 必须 ≥ {floor}：单条命令最长 "
+                    f"{SANDBOX_EXEC_TIMEOUT_CEILING_SECONDS} 秒，活动时间只在命令结束时刷新，"
+                    "更小的阈值会在长命令执行期间回收机器。"
+                )
         return number
 
     if spec.kind == "float":
