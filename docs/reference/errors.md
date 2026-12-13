@@ -56,7 +56,7 @@ description: 按来源分组的错误目录：触发条件、状态码、错误�
 | 请求体超过 `MAX_REQUEST_BODY_BYTES` | 413 | `请求体过大，已拒绝` | 分批发送；附件单个上传，不要塞进聊天请求体 | `app/middleware.py:35-47`、`app/middleware.py:50-98` |
 | 单个附件超过图片/文本上限 | 413 | `文件超过上限 …` / `图片超过上限 …` | 压缩图片或拆分文本后再上传 | `app/api/attachments.py:73-90` |
 | 附件类型不支持 / 内容与扩展名不符 / 文本不是 UTF-8 | 400 | 具体到文件类型的说明 | 换 PNG/JPEG/GIF/WebP 图片或 UTF-8 文本 | `app/services/attachments/validators.py` |
-| 附件总容量或条数超配额 | 409 | `附件总容量已达上限（200 MB）…` | 删除不再需要的会话/文件，或调高配额 | `app/services/attachments/service.py:_enforce_quota` |
+| 附件总容量或条数超配额 | 409 | `附件总容量已达上限（200 MB）…` | 删除不再需要的附件，或调高配额 | `app/services/attachments/service.py:_enforce_quota` |
 | 请求体不满足 Pydantic 模型（含历史顺序、长度、审批形状） | 422 | `detail` 是逐字段数组（`loc` / `msg` / `type`） | 按 `loc` 指到的字段改请求 | `app/schemas/chat.py` |
 | 显式传了 `model` 但不在启用列表里 | 400 | `模型 {model} 不在可用模型列表中，请从模型列表中选择。` | 刷新 `/api/models` 后重选 | `app/api/chat.py:93-95` |
 | 请求的思考等级不在该模型声明的等级内 | 400 | `模型 {key} 不支持思考等级 {effort}，可选等级：<列表>。` | 从列表里选，或不传该字段 | `app/api/chat.py:103-118` |

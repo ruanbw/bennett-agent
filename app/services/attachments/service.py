@@ -179,7 +179,7 @@ async def _enforce_quota(session: AsyncSession, user_id: uuid.UUID, incoming_siz
     ).one()
     if int(count) >= settings.attachment_max_files_per_user:
         raise AttachmentQuotaExceeded(
-            f"附件数量已达上限（{settings.attachment_max_files_per_user} 个），请删除不再需要的会话或文件。"
+            f"附件数量已达上限（{settings.attachment_max_files_per_user} 个），请删除不再需要的附件后再上传。"
         )
     total_mb = settings.attachment_max_total_bytes_per_user / (1024 * 1024)
     if int(total) + incoming_size > settings.attachment_max_total_bytes_per_user:
@@ -266,6 +266,26 @@ async def _delete_object_quietly(key: str) -> None:
 async def get_attachment(session: AsyncSession, user_id: uuid.UUID, attachment_id: uuid.UUID) -> Attachment | None:
     """按 `(id, user_id)` 取元数据。双条件是硬性的：只按 id 查会让拿到别人 id 的人读到文件。"""
     return await session.scalar(select(Attachment).where(Attachment.id == attachment_id, Attachment.user_id == user_id))
+
+
+async def delete_attachment(
+    session: AsyncSession, *, user_id: uuid.UUID, attachment_id: uuid.UUID
+) -> Attachment | None:
+    """删除用户自己的一条附件，释放配额；不存在或不属于当前用户都返回 `None`。
+
+    按 `(id, user_id)` 双条件取行（同 `get_attachment`），不区分「不存在」与「不是你的」。
+    删除顺序与孤儿回收（`db/maintenance.py:cleanup_unused_attachments`）一致：先删行并
+    提交，再删对象——对象删除失败只记 warning 留下孤儿对象，不能让已成功的删除失败。
+    返回被删行；行在 commit 后已过期，调用方只应判 `None` 与否，不要再读其属性。
+    """
+    record = await get_attachment(session, user_id, attachment_id)
+    if record is None:
+        return None
+    storage_key = record.storage_key
+    await session.delete(record)
+    await session.commit()
+    await _delete_object_quietly(storage_key)
+    return record
 
 
 async def resolve_attachment_rows(
@@ -360,6 +380,7 @@ __all__ = [
     "AttachmentTooLarge",
     "ResolvedAttachment",
     "create_attachment",
+    "delete_attachment",
     "estimate_attachment_tokens",
     "get_attachment",
     "load_attachment_contents",

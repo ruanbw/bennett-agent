@@ -1,4 +1,4 @@
-"""聊天附件接口：上传原件与按 id 读取。
+"""聊天附件接口：上传原件、按 id 读取与删除。
 
 ## 为什么是原始 body，不是 multipart
 
@@ -8,7 +8,7 @@
 
 ## 权限边界
 
-两个端点都在 `current_active_user` 之下，且查询一律带 `user_id`：附件是用户私有的，
+三个端点都在 `current_active_user` 之下，且查询一律带 `user_id`：附件是用户私有的，
 管理员也看不到别人的文件。下载不让请求方提供对象键，只接受附件 id，键从数据库行里取。
 
 ## 错误码
@@ -40,6 +40,7 @@ from app.services.attachments import (
     create_attachment,
     get_attachment,
 )
+from app.services.attachments import delete_attachment as delete_attachment_record
 from app.services.attachments.validators import disposition_filename
 from app.services.auth import current_active_user
 from app.services.storage import ObjectNotFound, ObjectStoreError, StorageNotConfigured, get_object_store
@@ -204,3 +205,24 @@ async def download_attachment(
             "X-Content-Type-Options": "nosniff",
         },
     )
+
+
+@router.delete(
+    "/{attachment_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    summary="删除自己的聊天附件（释放配额）",
+)
+async def delete_attachment(
+    attachment_id: uuid.UUID,
+    user: User = Depends(current_active_user),  # noqa: B008
+    session: AsyncSession = Depends(get_async_session),  # noqa: B008
+) -> Response:
+    """删除附件并释放配额。
+
+    不存在与不属于当前用户一律 404（同下载端点，避免用 id 探测别人的附件）。
+    对象删除失败只在服务层记 warning，不影响 204：行已经删掉，桶里至多留孤儿对象。
+    """
+    deleted = await delete_attachment_record(session, user_id=user.id, attachment_id=attachment_id)
+    if deleted is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="附件不存在")
+    return Response(status_code=status.HTTP_204_NO_CONTENT)

@@ -515,3 +515,184 @@ async def service_load(rows):
     from app.services.attachments import load_attachment_contents
 
     return await load_attachment_contents(rows)
+
+
+# ---------------------------------------------------------------------
+# 删除附件（释放配额）
+# ---------------------------------------------------------------------
+def _statement_bind_values(statement) -> list[object]:  # noqa: ANN001 - 替身按语句取绑定值
+    clause = statement.whereclause
+    clauses = list(getattr(clause, "clauses", [clause]))
+    values: list[object] = []
+    for expr in clauses:
+        right = getattr(expr, "right", None)
+        value = getattr(right, "value", None)
+        if value is not None:
+            values.append(value)
+    return values
+
+
+class _DeleteFakeSession:
+    """附件删除替身：`scalar` 按双条件绑定值匹配行，配额查询从剩余行现算。"""
+
+    def __init__(self, rows) -> None:  # noqa: ANN001 - 替身
+        self.rows = list(rows)
+        self.deleted: list[object] = []
+        self.commits = 0
+        self.events: list[str] = []
+
+    async def scalar(self, statement):  # noqa: ANN001 - 替身
+        values = _statement_bind_values(statement)
+        for row in self.rows:
+            if row.id in values and row.user_id in values:
+                return row
+        return None
+
+    async def delete(self, obj) -> None:  # noqa: ANN001 - 替身
+        self.deleted.append(obj)
+        self.rows.remove(obj)
+        self.events.append("delete-row")
+
+    async def commit(self) -> None:
+        self.commits += 1
+        self.events.append("commit")
+
+    async def execute(self, statement):  # noqa: ANN001 - 配额查询替身
+        values = _statement_bind_values(statement)
+        user_id = values[0] if values else None
+        mine = [row for row in self.rows if row.user_id == user_id]
+        count = len(mine)
+        total = sum(row.size_bytes for row in mine)
+
+        class _Result:
+            def one(self) -> tuple[int, int]:
+                return (count, total)
+
+        return _Result()
+
+
+class _DeleteEventStore(_FakeStore):
+    def __init__(self, events: list[str]) -> None:
+        super().__init__()
+        self._events = events
+
+    async def delete(self, key: str) -> None:
+        self._events.append("delete-object")
+        await super().delete(key)
+
+
+def _attachment_row(user_id: uuid.UUID, size_bytes: int = 1000) -> Attachment:
+    attachment_id = uuid.uuid4()
+    return Attachment(
+        id=attachment_id,
+        user_id=user_id,
+        filename="a.png",
+        content_type="image/png",
+        kind="image",
+        size_bytes=size_bytes,
+        token_estimate=1600,
+        storage_key=f"attachments/{user_id}/{attachment_id}.png",
+    )
+
+
+async def test_delete_own_attachment_frees_quota(monkeypatch: pytest.MonkeyPatch) -> None:
+    from app.config import settings as app_settings
+    from app.services.attachments import service as attachment_service
+
+    user_id = uuid.uuid4()
+    keep = _attachment_row(user_id, 600)
+    gone = _attachment_row(user_id, 400)
+    session = _DeleteFakeSession([keep, gone])
+    store = _DeleteEventStore(session.events)
+    store.objects = {keep.storage_key: b"keep", gone.storage_key: b"gone"}
+    monkeypatch.setattr(attachment_service, "get_object_store", lambda: store)
+    monkeypatch.setattr(app_settings, "attachment_max_files_per_user", 2)
+    monkeypatch.setattr(app_settings, "attachment_max_total_bytes_per_user", 800)
+
+    # 删前条数已满（2 >= 2）：配额拒绝。
+    with pytest.raises(attachment_service.AttachmentQuotaExceeded):
+        await attachment_service._enforce_quota(session, user_id, 1)  # type: ignore[arg-type]
+    before_count = len(session.rows)
+    before_total = sum(row.size_bytes for row in session.rows)
+
+    deleted = await attachment_service.delete_attachment(session, user_id=user_id, attachment_id=gone.id)  # type: ignore[arg-type]
+
+    assert deleted is not None
+    assert deleted.storage_key == gone.storage_key
+    assert session.rows == [keep]
+    assert before_count - len(session.rows) == 1
+    assert before_total - sum(row.size_bytes for row in session.rows) == gone.size_bytes
+    assert store.deleted == [gone.storage_key]
+    assert gone.storage_key not in store.objects
+    assert keep.storage_key in store.objects
+    # 先删行并提交、再删对象（与孤儿回收一致）。
+    assert session.events == ["delete-row", "commit", "delete-object"]
+    # 删后配额统计下降，重新放行。
+    await attachment_service._enforce_quota(session, user_id, 1)  # type: ignore[arg-type]
+
+
+async def test_delete_other_users_attachment_touches_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
+    from app.services.attachments import service as attachment_service
+
+    owner_id = uuid.uuid4()
+    row = _attachment_row(owner_id)
+    session = _DeleteFakeSession([row])
+    store = _FakeStore()
+    store.objects = {row.storage_key: b"data"}
+    monkeypatch.setattr(attachment_service, "get_object_store", lambda: store)
+
+    result = await attachment_service.delete_attachment(session, user_id=uuid.uuid4(), attachment_id=row.id)  # type: ignore[arg-type]
+
+    assert result is None
+    assert session.rows == [row]
+    assert session.deleted == []
+    assert session.commits == 0
+    assert store.deleted == []
+    assert store.objects[row.storage_key] == b"data"
+
+
+async def test_delete_missing_attachment_returns_none(monkeypatch: pytest.MonkeyPatch) -> None:
+    from app.services.attachments import service as attachment_service
+
+    session = _DeleteFakeSession([])
+    store = _FakeStore()
+    monkeypatch.setattr(attachment_service, "get_object_store", lambda: store)
+
+    result = await attachment_service.delete_attachment(session, user_id=uuid.uuid4(), attachment_id=uuid.uuid4())  # type: ignore[arg-type]
+
+    assert result is None
+    assert session.rows == []
+    assert session.deleted == []
+    assert session.commits == 0
+    assert store.deleted == []
+
+
+async def test_delete_attachment_endpoint_status_codes(monkeypatch: pytest.MonkeyPatch) -> None:
+    from types import SimpleNamespace
+
+    from fastapi import HTTPException
+
+    from app.api import attachments as api_module
+    from app.services.attachments import service as attachment_service
+
+    user_id = uuid.uuid4()
+    mine = _attachment_row(user_id)
+    others = _attachment_row(uuid.uuid4())
+    session = _DeleteFakeSession([mine, others])
+    store = _FakeStore()
+    store.objects = {mine.storage_key: b"mine", others.storage_key: b"other"}
+    monkeypatch.setattr(attachment_service, "get_object_store", lambda: store)
+    user = SimpleNamespace(id=user_id)
+
+    response = await api_module.delete_attachment(mine.id, user=user, session=session)  # type: ignore[arg-type]
+    assert response.status_code == 204
+    assert mine not in session.rows
+    assert others in session.rows
+
+    # 已删除、别人的、不存在的都返回 404（不可区分），且不误删别人的行与对象。
+    for attachment_id in (mine.id, others.id, uuid.uuid4()):
+        with pytest.raises(HTTPException) as excinfo:
+            await api_module.delete_attachment(attachment_id, user=user, session=session)  # type: ignore[arg-type]
+        assert excinfo.value.status_code == 404
+    assert others in session.rows
+    assert others.storage_key in store.objects
