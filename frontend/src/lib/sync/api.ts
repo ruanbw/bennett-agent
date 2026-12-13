@@ -80,7 +80,9 @@ export class SyncHttpError extends Error {
    * 砍半后同一批能推进（见 `engine.pushBatch` 的 413 分支）。
    */
   get isTooLarge(): boolean {
-    return this.status === 413;
+    // `too_many_rows` 是服务端把 SYNC_PUSH_MAX_ROWS 配得比客户端批次上限更小：内容没错，
+    // 只是这一批装得太多，砍半就能推进。判成 fatal 会让这类部署的推送永久停摆。
+    return this.status === 413 || this.code === 'too_many_rows';
   }
 
   /**

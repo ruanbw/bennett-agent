@@ -38,6 +38,8 @@ describe('SyncHttpError 分类', () => {
   it('413 不是 fatal，且单独可识别（客户端据此砍半重试）', () => {
     expect(error(413).isFatal).toBe(false);
     expect(error(413).isTooLarge).toBe(true);
+    expect(error(400, 'too_many_rows').isTooLarge).toBe(true);
+    expect(error(400, 'too_many_rows').isFatal).toBe(false);
     expect(error(400).isTooLarge).toBe(false);
   });
 });

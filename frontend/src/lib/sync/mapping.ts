@@ -424,7 +424,9 @@ export function sanitizeAttachments(value: unknown): MessageAttachment[] | undef
     const raw = asRecord(item);
     if (!raw) continue;
     const id = typeof raw.id === 'string' ? raw.id : '';
-    if (!/^[A-Za-z0-9_-]{1,64}$/.test(id)) continue;
+    // 聊天接口的 `AttachmentRef.id` 是 `uuid.UUID`，不是通用 ID_PATTERN。放过 `att_xxx`
+    // 会让这条消息之后每一轮 /api/chat 都 422（直到它滚出 30 条窗口），用户没有自救入口。
+    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id)) continue;
     attachments.push({
       id,
       name:

@@ -639,3 +639,25 @@ describe('导出附件', () => {
     expect(md).toContain('图.png');
   });
 });
+
+
+describe('导出附件名转义', () => {
+  it('附件名里的原始 HTML 不能进入 Markdown', () => {
+    const md = buildConversationMarkdown(session, [
+      userMessage({
+        attachments: [
+          {
+            id: 'att_1',
+            name: '</blockquote><img src=x onerror=alert(1)>.png',
+            contentType: 'image/png',
+            kind: 'image',
+            size: 10,
+          },
+        ],
+      }),
+    ])
+
+    expect(md).not.toContain('<img src=x')
+    expect(md).toContain('&lt;')
+  })
+})

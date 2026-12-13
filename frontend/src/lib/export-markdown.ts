@@ -157,7 +157,10 @@ function renderAttachments(message: MessageRecord): string[] {
   const attachments = message.attachments ?? [];
   if (attachments.length === 0) return [];
   const names = attachments
-    .map((attachment) => `${attachment.kind === 'image' ? '🖼' : '📄'} ${attachment.name}`)
+    .map(
+      (attachment) =>
+        `${attachment.kind === 'image' ? '🖼' : '📄'} ${escapeHtml(attachment.name)}`,
+    )
     .join('、');
   return [`> 附件：${names}`];
 }

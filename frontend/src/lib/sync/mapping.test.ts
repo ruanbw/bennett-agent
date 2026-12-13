@@ -6,6 +6,7 @@ import {
   buildPushBatch,
   fromConversationRow,
   fromMessageRow,
+  sanitizeAttachments,
   sanitizeMessagePayload,
   shouldApplyRemote,
   toConversationPushRow,
@@ -723,8 +724,20 @@ describe('approval: null 是跨设备的清除信号', () => {
 
 describe('附件的跨设备同步', () => {
   const attachments = [
-    { id: 'att_1', name: '图.png', contentType: 'image/png', kind: 'image' as const, size: 1234 },
-    { id: 'att_2', name: '日志.log', contentType: 'text/plain', kind: 'text' as const, size: 55 },
+    {
+      id: '550e8400-e29b-41d4-a716-446655440000',
+      name: '图.png',
+      contentType: 'image/png',
+      kind: 'image' as const,
+      size: 1234,
+    },
+    {
+      id: '550e8400-e29b-41d4-a716-446655440001',
+      name: '日志.log',
+      contentType: 'text/plain',
+      kind: 'text' as const,
+      size: 55,
+    },
   ];
 
   it('附件元数据进 payload：另一台设备才看得到历史里的图和文件', () => {
@@ -740,14 +753,26 @@ describe('附件的跨设备同步', () => {
   it('畸形附件条目被逐条丢弃，不让 React 渲染崩溃或聊天 422', () => {
     const payload = sanitizeMessagePayload({
       attachments: [
-        { id: 'ok_1', name: '图.png', contentType: 'image/png', kind: 'image', size: 1 },
+        {
+          id: '550e8400-e29b-41d4-a716-446655440002',
+          name: '图.png',
+          contentType: 'image/png',
+          kind: 'image',
+          size: 1,
+        },
         { id: 'bad id!', name: 'x', kind: 'image' },
         { id: 42, name: 'no-id' },
         'not-an-object',
       ],
     });
     expect(payload.attachments).toEqual([
-      { id: 'ok_1', name: '图.png', contentType: 'image/png', kind: 'image', size: 1 },
+      {
+        id: '550e8400-e29b-41d4-a716-446655440002',
+        name: '图.png',
+        contentType: 'image/png',
+        kind: 'image',
+        size: 1,
+      },
     ]);
   });
 
@@ -755,3 +780,23 @@ describe('附件的跨设备同步', () => {
     expect(sanitizeMessagePayload({ attachments: 'oops' }).attachments).toBeUndefined();
   });
 });
+
+
+describe('附件 id 形状', () => {
+  it('丢掉非 UUID id：聊天接口的 AttachmentRef.id 是 uuid.UUID', () => {
+    expect(
+      sanitizeAttachments([
+        { id: 'att_1', name: '旧客户端.png', kind: 'image', size: 1 },
+        { id: '550e8400-e29b-41d4-a716-446655440000', name: '正常.png', kind: 'image', size: 2 },
+      ]),
+    ).toEqual([
+      {
+        id: '550e8400-e29b-41d4-a716-446655440000',
+        name: '正常.png',
+        contentType: '',
+        kind: 'image',
+        size: 2,
+      },
+    ])
+  })
+})
