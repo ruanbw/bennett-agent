@@ -114,7 +114,7 @@ class Message(Base):
         # 只增加写放大（消息是最热的写表），换不到任何查询计划。
         UniqueConstraint("conversation_id", "seq", name="uq_message_conversation_seq"),
         # 冗余的 `user_id` 用复合外键绑死到会话归属：只靠「每条 INSERT 都记得传 user_id」
-        # 的话，漏一次就会让 `pull`（按 `Message.user_id` 过滤）把别人的消息投给错误租户。
+        # 的话，漏一次就会让 `pull`（按 `Message.user_id` 过滤）把别人的消息投给错误用户。
         # 级联删仍能到消息：删 `user` → 级联删 `conversation` → 再级联删 `message`。
         ForeignKeyConstraint(
             ["conversation_id", "user_id"],

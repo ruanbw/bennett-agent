@@ -365,7 +365,7 @@ class ResilientToolset(WrapperToolset[None]):
 
     `_mcp_toolsets` 只包住了 toolset 的**构造**，而连接错误发生在每次 run 的 `get_tools()`
     （pydantic-ai 的 tool manager 直接 await）：启动时活着的 server 一旦断掉，异常会穿出 run 落进
-    `chat_service` 的通用错误分支，**所有租户的每一轮对话**都失败且只能重启进程——正好是模块 docstring
+    `chat_service` 的通用错误分支，**所有用户的每一轮对话**都失败且只能重启进程——正好是模块 docstring
     「MCP 只是增强」的反面。`call_tool` 同理：协议级错误在 `tool_error_behavior="failed"` 下仍被转成
     `ModelRetry`，模型会对着挂掉的 server 反复重试同一个调用。
     """

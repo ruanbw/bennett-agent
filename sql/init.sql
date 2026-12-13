@@ -113,7 +113,7 @@ CREATE TABLE IF NOT EXISTS message (
     created_at      BIGINT      NOT NULL,
     CONSTRAINT uq_message_conversation_seq UNIQUE (conversation_id, seq),
     -- 冗余的 user_id 由复合外键绑死到会话归属（而不是两条互相独立的 FK）：
-    -- 漏传一次 user_id，pull 就会把别人的消息投给错误租户。删 user → 删 conversation → 删 message。
+    -- 漏传一次 user_id，pull 就会把别人的消息投给错误用户。删 user → 删 conversation → 删 message。
     CONSTRAINT fk_message_conversation_user FOREIGN KEY (conversation_id, user_id)
         REFERENCES conversation (id, user_id) ON DELETE CASCADE,
     CONSTRAINT ck_message_role CHECK (role IN ('user', 'assistant'))

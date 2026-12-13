@@ -427,13 +427,13 @@ def test_overlong_extra_header_values_are_rejected(schema_name):
 
 @pytest.mark.parametrize("schema_name", _EXTRA_HEADER_SCHEMAS)
 def test_at_limit_value_and_normal_custom_headers_pass(schema_name):
-    """上限内、非保留的自定义头必须原样通过：微软的 `api-key`、私有网关的 `x-tenant-id` 都靠它接入。"""
+    """上限内、非保留的自定义头必须原样通过：微软的 `api-key`、私有网关的 `x-project-id` 都靠它接入。"""
     from app.schemas.admin import MAX_EXTRA_HEADER_VALUE_CHARS
 
     headers = {
         "api-key": "k" * MAX_EXTRA_HEADER_VALUE_CHARS,
         "anthropic-version": "2023-06-01",
-        "x-tenant-id": "t-1",
+        "x-project-id": "p-1",
     }
 
     parsed = _schema(schema_name)(**_schema_kwargs(schema_name, headers))

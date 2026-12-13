@@ -61,7 +61,7 @@ async def verify_schema_at_head() -> None:
             "数据库结构已漂移：模型里声明的主键 / 外键，库里没有，或语义不一致（本地列、目标表、目标列、"
             "ON DELETE）。这两类约束丢了都不会有「表不存在」那种响亮症状：缺 "
             "`fk_message_conversation_user` 时 `message.user_id` 就退化成一条普通 UUID，而同步 pull "
-            "正是按它过滤租户——一条写错归属的消息会被投给另一个用户；缺主键则 `ON CONFLICT (id)` "
+            "正是按它过滤用户——一条写错归属的消息会被投给另一个用户；缺主键则 `ON CONFLICT (id)` "
             "在运行期直接 500。请重建开发库（docker compose down -v && docker compose up -d postgres），"
             "或在生产上手工执行（约束已存在但语义不同——多半是 ON DELETE 被改过——先 "
             "DROP CONSTRAINT 再执行对应语句）：\n" + detail
@@ -90,7 +90,7 @@ async def _missing_columns() -> list[tuple[str, str]]:
     `BIGSERIAL` 的序列语义、`GUID` 这类自定义 TypeDecorator）编译成字符串再和 metadata 对字面，
     本仓库里两边写法不同但语义相同的组合（`String(64)` vs `VARCHAR(64)`、`DateTime(timezone=True)`
     vs `TIMESTAMP WITH TIME ZONE`）一旦被判断成漂移，正确无误的库就起不来了。类型改窄/改宽的
-    后果是写入期报错（响亮），不像缺外键那样静默放行错误租户，所以这里刻意不查。
+    后果是写入期报错（响亮），不像缺外键那样静默放行错误用户，所以这里刻意不查。
     """
     from sqlalchemy import inspect as _inspect
 
@@ -116,7 +116,7 @@ async def _missing_keys() -> list[tuple[str, str]]:
     """模型声明的主键 / 外键、库里没有或语义不一致的，返回 `[(语义签名, 补建用的 SQL)]`。
 
     为什么单独比：`_missing_columns` 只看列名，`_missing_indexes` 只看具名对象，两类主键级约束都
-    落在它们的盲区里。后果比缺列更隐蔽——缺外键不报错，只是「租户绑定」这条不变量从库里消失，
+    落在它们的盲区里。后果比缺列更隐蔽——缺外键不报错，只是「用户绑定」这条不变量从库里消失，
     任何一条漏传 `user_id` 的写入路径都会静默把消息挂到别人名下（pull 按 `Message.user_id` 过滤）。
     """
     expected = _expected_key_constraints()

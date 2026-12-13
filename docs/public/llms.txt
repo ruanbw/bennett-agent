@@ -1,6 +1,6 @@
 # Bennett Agent
 
-> 自托管、可审批的 AI Agent 执行环境：后端是 FastAPI + PydanticAI + LiteLLM 的 SSE 流式服务，前端是 React 19 + Vite 的用户端与管理后台，数据落在 PostgreSQL / Redis / S3 兼容对象存储，代码执行交给 OpenSandbox 沙箱。它把 Agent 应用里最容易出错的部分显式做出来：隔离执行、服务端权限闸门、工具是受管能力、上下文有预算、服务端无状态。单部署多用户，不是组织级多租户。
+> 自托管、可审批的 AI Agent 执行环境：后端是 FastAPI + PydanticAI + LiteLLM 的 SSE 流式服务，前端是 React 19 + Vite 的用户端与管理后台，数据落在 PostgreSQL / Redis / S3 兼容对象存储，代码执行交给 OpenSandbox 沙箱。它把 Agent 应用里最容易出错的部分显式做出来：隔离执行、服务端权限闸门、工具是受管能力、上下文有预算、服务端无状态。单部署多用户，一个部署服务一个团队或一台机器。
 
 文档正文为中文，按「指南 / 功能 / 设计 / 运维」组织，每页只讲一个主题，页末列出相关源码路径。仓库：https://github.com/ruanbw/bennett-agent
 

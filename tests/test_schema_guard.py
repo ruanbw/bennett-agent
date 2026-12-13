@@ -101,7 +101,7 @@ def test_missing_key_constraints_reports_missing_foreign_key():
     """缺 `fk_message_conversation_user` 是最危险的一种漂移：没有任何运行期症状。
 
     `message.user_id` 退化成一条普通 UUID 之后，任何一条漏传 / 传错 `user_id` 的写入路径都会
-    静默成功，而同步 pull 正是按 `Message.user_id` 过滤租户——别人的消息会被投给错误租户。
+    静默成功，而同步 pull 正是按 `Message.user_id` 过滤用户——别人的消息会被投给错误用户。
     """
     expected = {_FK_SIGNATURE: _FK_DDL}
 
@@ -354,7 +354,7 @@ def test_message_binds_user_id_to_its_conversation_by_composite_foreign_key():
     """`message.user_id` 是冗余列，只能靠复合外键和会话归属绑死。
 
     两条互相独立的 FK 时它退化成一列普通 UUID：任何一条写入路径漏传/传错，`pull`
-    （按 `Message.user_id` 过滤）就会把别人的消息投给错误租户。
+    （按 `Message.user_id` 过滤）就会把别人的消息投给错误用户。
     """
     assert "uq_conversation_id_user" in {constraint.name for constraint in Conversation.__table__.constraints}
 

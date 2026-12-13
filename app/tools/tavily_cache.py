@@ -45,7 +45,7 @@ class SearchResultCache:
     def make_key(query: str, max_results: int, scope: str = "") -> tuple[str, str, int]:
         """归一化关键词参与 key（大小写与首尾空白不影响命中）。
 
-        `scope` 是租户维度（用户 id）：不同用户不共享，避免搜索结果里的注入内容在他人上下文里存续。
+        `scope` 是用户维度（用户 id）：不同用户不共享，避免搜索结果里的注入内容在他人上下文里存续。
         """
         return (scope, query.strip().lower(), max_results)
 
@@ -86,7 +86,7 @@ _memory_cache = SearchResultCache()
 class SearchCache:
     """搜索缓存的异步外观：按 `SEARCH_CACHE_BACKEND` 选 Redis 或进程内 LRU。
 
-    键是 `{prefix}:search:{scope}:{sha256(query|max_results)}`：`scope` 是租户，避免注入内容跨账号存续
+    键是 `{prefix}:search:{scope}:{sha256(query|max_results)}`：`scope` 是用户，避免注入内容跨账号存续
     （空 scope 用 `-` 占位），query 进哈希而不是直接当键，`max_results` 参与哈希因为有 5 条与 10 条两种请求。
     """
 

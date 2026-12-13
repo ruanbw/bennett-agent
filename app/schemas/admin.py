@@ -26,14 +26,14 @@ MAX_API_KEY_CHARS = 1000
 MAX_MODEL_ID_CHARS = 200
 
 #: 自定义请求头（`extra_headers`）的名字白名单：字母/数字/连字符，覆盖 Azure 的 `api-key`
-#: 与私有网关的 `x-tenant-id`，同时挡掉空格、冒号这类会让 httpx 自己抛 `InvalidHeader` 的写法。
+#: 与私有网关的 `x-project-id`，同时挡掉空格、冒号这类会让 httpx 自己抛 `InvalidHeader` 的写法。
 EXTRA_HEADER_NAME = re.compile(r"^[A-Za-z0-9-]{1,64}$")
 
 #: 固定请求头是配置而不是数据面：超过这个数量说明用法错了，而每一项都会进每条出站请求。
 MAX_EXTRA_HEADERS = 20
 
 #: 自定义请求头**值**的长度上限。值会原样进每条出站请求，几十 KB 的一个头既让每条请求都在抄它，
-#: 也会撞上 httpx/网关自己的限制；正常网关的静态头（版本号、租户 ID）不超过几十个字符。
+#: 也会撞上 httpx/网关自己的限制；正常网关的静态头（版本号、项目 ID）不超过几十个字符。
 MAX_EXTRA_HEADER_VALUE_CHARS = 1024
 
 #: 保留头：这些头的值由 httpx / HTTP 协议自己决定，管理员覆盖它只会让请求在**本地**就构造失败。

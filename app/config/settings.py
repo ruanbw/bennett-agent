@@ -267,7 +267,7 @@ class Settings(BaseSettings):
         default="proxy",
         description=(
             "出站策略。生产默认 `proxy`（白名单代理）；`open` 只给本地/自用，"
-            "启动时会打一条警告——多租户下自由联网等于把「上传件可能被外带」交给模型决定。"
+            "启动时会打一条警告——把服务开放给多个用户时，自由联网等于把「上传件可能被外带」交给模型决定。"
         ),
     )
     sandbox_artifact_max_bytes: int = Field(
