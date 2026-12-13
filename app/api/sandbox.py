@@ -153,21 +153,30 @@ async def sandbox_status(
     user: User = Depends(current_active_user),  # noqa: B008
     session: AsyncSession = Depends(get_async_session),  # noqa: B008
 ) -> SandboxStatusResponse:
-    """返回该用户最近一条租约（含已销毁的），让界面能说「已回收，产物在这里」。
+    """返回该用户最近一条租约（含已销毁的）的状态，让界面能说「已回收，产物在这里」。
 
+    `state` / `expires_at` 只看最新租约：刚建好的机器还没导出过，`artifact_uri` 为空，
+    按产物找会把活机器报成 404。产物键只有在最新租约自己没有时才回查更早的带产物租约
+    （回收后重建，旧产物仍在桶里）；回查不到也只是 `artifact_uri=None`。
     `session_id` 只校验形状、不参与查询：机器按用户分；404 只表示「从来没有过环境」。
     """
     if not settings.sandbox_enabled:
         raise HTTPException(status_code=404, detail="未启用执行环境")
 
-    # 只找带产物的租约：最新租约可能是回收后新建的空机器，产物键在旧行上。
-    lease = await get_latest_artifact_lease(session, user_id=user.id)
+    lease = await get_latest_lease(session, user_id=user.id)
     if lease is None:
         raise HTTPException(status_code=404, detail="该会话还没有执行环境")
+
+    artifact_uri = lease.artifact_uri
+    if artifact_uri is None:
+        # 产物键可能落在更早的租约上：最新租约是回收后重建的空机器。
+        artifact_lease = await get_latest_artifact_lease(session, user_id=user.id)
+        artifact_uri = artifact_lease.artifact_uri if artifact_lease is not None else None
+
     return SandboxStatusResponse(
         state=lease.state,
         expires_at=lease.hard_expires_at,
-        artifact_uri=lease.artifact_uri,
+        artifact_uri=artifact_uri,
     )
 
 
@@ -187,15 +196,17 @@ async def sandbox_artifacts(
     user: User = Depends(current_active_user),  # noqa: B008
     session: AsyncSession = Depends(get_async_session),  # noqa: B008
 ) -> SandboxArtifactsResponse:
-    """把最近一条租约的 `artifact_uri` 翻成预签名直链。
+    """把最近一条**带产物**的租约的 `artifact_uri` 翻成预签名直链。
 
-    永远 200：「还没销毁过所以没产物」是最常见的情形，做成 404 会让每次轮询都变成一条错误日志。
-    `session_id` 同样只回显不寻址；对象存储未配置时降级成空列表而不是 503（产物本就尽力而为）。
+    不能取最新租约：回收后只要再用一次沙箱，最新租约就是一条还没导出的新行，
+    旧产物仍在桶里却会从清单里消失。永远 200：「还没销毁过所以没产物」是最常见的情形，
+    做成 404 会让每次轮询都变成一条错误日志。`session_id` 同样只回显不寻址；
+    对象存储未配置时降级成空列表而不是 503（产物本就尽力而为）。
     """
     if not settings.sandbox_enabled:
         raise HTTPException(status_code=404, detail="未启用执行环境")
 
-    lease = await get_latest_lease(session, user_id=user.id)
+    lease = await get_latest_artifact_lease(session, user_id=user.id)
     if lease is None:
         return SandboxArtifactsResponse(session_id=session_id)
 
