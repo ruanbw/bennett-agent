@@ -191,9 +191,16 @@ description: IndexedDB 本地优先 + 服务端权威日志的同步协议：行
 - 标签页隐藏时不发长轮询（`timeout` 传 0）：挂一个 25 秒的请求，只会在切回来时立刻作废。
 - 登出前有一次最后推送（2 秒预算），返回仍未推上去的行数，界面据此提示「这些内容会丢」。
 
+## 对话侧水位 `sync_head`（服务端历史重建，灰度）
+
+对话请求新增可选字段 `sync_head`（`ChatRequest`，整数、≥0），数值与 pull 游标 `v1:<version>` 中的 version 同源——即该用户的 `sync_counter.version`（**用户级**水位，`_head_version`），不是会话级 `seq`/`seq_counter`。前端在对话传输时只做透传：sync 引擎导出 `getSyncHead()`（内存里 pull 游标的数字部分，读不出形状就回 null 不发送），`chat-runs` 把它放进 `streamChat` 参数，请求体仍照常全量发送回放原文，本批不改客户端回放逻辑。
+
+服务端只有在开关 `CHAT_SERVER_HISTORY_ENABLED` 开启、`sync_head` 与当前 head 相等、且当前会话按 `(id, user_id)` 归属当前用户并存在（非墓碑）时，才从 `message` 表按 `(conversation_id, seq)` 升序取最近窗口行重建历史；其余任何情况（含字段缺失、head 不等、会话不存在或不归属、副本形状对不齐）整批回落客户端回放。`sync_head` 是不可信整数，只用来选路径：填错回落，真正的归属判定在服务端双查，不经它授权。本节的写路径、发号与拉取语义本批不变——sync 依然只是镜像，服务端副本不是唯一权威（本轮未同步的提示词仍归客户端，见 [对话与流式事件](./chat.md#服务端历史重建灰度默认关闭) 的末尾规则）。重建适配与回落清单见 `app/services/server_history.py` 的模块 docstring，开关默认关的理由见 `docs/features/chat.md`。
+
 ## 相关源码
 
 - `app/services/sync_service.py` — push / pull、发号、游标、拒绝判定
+- `app/services/server_history.py` — 对话侧灰度：按 `sync_head` 从副本重建历史（默认关）
 - `app/api/sync.py` — 两个端点与错误映射
 - `app/schemas/sync.py` — 请求响应形状与拒绝原因枚举
 - `app/services/sync_notifier.py` — 长轮询唤醒端口、进程内实现与 Redis pub/sub 实现

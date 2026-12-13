@@ -80,6 +80,11 @@ export interface Capabilities {
    * 比不给建议更糟。老服务端不返回这个字段，`fetchCapabilities` 会按 false 收窄。
    */
   sandbox: boolean;
+  /**
+   * 服务端历史重建灰度开关（`CHAT_SERVER_HISTORY_ENABLED`，默认关）。一期前端只透传
+   * `sync_head`、不据此改发送形状，本字段先留口给二期；老服务端不返回时按 false 处理。
+   */
+  server_history?: boolean;
   tools: string[];
   /**
    * 已配置**且连通**的 MCP server。连不上的不在这个列表里——它们的原因在 `mcp_error`。

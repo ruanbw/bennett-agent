@@ -36,6 +36,22 @@ class InvalidChatHistory(ValueError):
     """
 
 
+def chat_history_chars(messages: list[ChatMessage]) -> int:
+    """一份历史的总字符数，口径与入口的 `MAX_HISTORY_CHARS` 预算逐字一致。
+
+    `content` + `thinking` + 每个工具调用的 `args`/`tool_call_id`/`tool_name` 全计入：
+    只算正文时，填满 id 与工具名就能让真实 prompt 多出几十万字符而总预算不动
+    （见 `app/schemas/chat.py:_check_history_budget` 的同一段注释）。两条历史来源
+    （客户端回放与服务端重建）共用这一份口径、在同一个入口点判定。
+    """
+    return sum(
+        len(message.content)
+        + len(message.thinking or "")
+        + sum(len(call.args) + len(call.tool_call_id) + len(call.tool_name) for call in message.tool_calls)
+        for message in messages
+    )
+
+
 def convert_chat_history(
     messages: list[ChatMessage],
     *,

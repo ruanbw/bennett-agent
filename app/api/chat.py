@@ -437,6 +437,9 @@ async def chat_stream(request: ChatRequest, user: User = Depends(current_active_
                 approval_token=request.approval_token,
                 # 拒绝理由：只随被拒条目进回灌文案，不进回执签名（见 approval_flow.py）
                 approval_reasons=request.approval_reasons,
+                # 服务端历史重建的水位（灰度，默认关）：开关关时服务层忽略；请求体仍照常
+                # 走 pydantic 校验，回落回放也仍是这份 `messages`。
+                sync_head=request.sync_head,
                 # 本会话授予的权限；`None` 表示客户端未指定，由服务层使用默认授权。
                 permissions=request.permissions,
             ):

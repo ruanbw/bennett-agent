@@ -119,6 +119,13 @@ export interface StreamChatParams {
    */
   contextAnchor?: { messageIndex: number; contextTokens: number } | null;
   /**
+   * 当前已知同步 head（用户级，sync 引擎 pull 游标的数字部分）。灰度开关在服务端
+   * 关闭时它被忽略、仍走 messages 回放；开启且与服务端 head 相等时服务端改用其
+   * sync 副本重建历史。只透传、不改变发送形状：messages 仍照常全量发送（回落路径
+   * 与服务端兼容校验都要它），本批不改客户端的回放逻辑。
+   */
+  syncHead?: number | null;
+  /**
    * 本会话授予的权限键。总是发送（空数组也是有效值）：
    * - `null`/缺省表示「客户端没选择」，服务端会退回默认只读+联网；
    * - `[]` 表示用户明确不预先授权任何能力，连只读工具也会先询问。
@@ -400,6 +407,7 @@ export async function* streamChat({
   reasoningEffort,
   messages,
   contextAnchor = null,
+  syncHead = null,
   permissions = null,
   approvals = null,
   approvalReasons = null,
@@ -422,6 +430,12 @@ export async function* streamChat({
       messages,
       // 会话标识：不合法的 id 宁可不带，也不能让整轮对话因服务端 422 失败
       ...(isSessionIdSendable(sessionId) ? { session_id: sessionId } : {}),
+      // 同步 head：只有非负整数才上行；读不到（游标还没加载回来）就不带，
+      // 服务端按缺失处理走回放。开关关时后端忽略它；还没声明本字段的老服务端
+      // 收到未声明字段按 pydantic 默认口径忽略，不会因此 422。
+      ...(syncHead !== null && syncHead !== undefined && Number.isSafeInteger(syncHead) && syncHead >= 0
+        ? { sync_head: syncHead }
+        : {}),
       // 线上字段名用 snake_case：与 messages / reasoning_effort 保持一致
       ...(contextAnchor
         ? {

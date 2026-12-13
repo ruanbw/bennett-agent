@@ -141,6 +141,29 @@ export function getStatus(): SyncStatus {
   return status;
 }
 
+/**
+ * 把 pull 游标的数字部分读成服务端历史重建用的 `sync_head`（用户级同步 head，
+ * 与 `sync_counter.version` 同源）。游标对客户端本是不透明字符串，这里只在
+ * 形状正好是 `v1:<非负整数>` 时取数字部分——格式将来变了读不出就回 null，
+ * 对话请求随之不带 `sync_head` 并回落回放，不会因为版本错位误触发重建。
+ */
+export function syncHeadFromCursor(value: string | null): number | null {
+  if (!value) return null;
+  const match = /^v1:(\d+)$/.exec(value.trim());
+  if (!match) return null;
+  const head = Number(match[1]);
+  return Number.isSafeInteger(head) ? head : null;
+}
+
+/**
+ * 当前引擎已知的同步 head（内存里的 pull 游标数字部分）。
+ * 引擎尚未从库里读到游标（刚启动）时为 null——对话请求就不带这个字段，
+ * 服务端按「无 sync_head」走回放，行为与老客户端一致。
+ */
+export function getSyncHead(): number | null {
+  return syncHeadFromCursor(cursor);
+}
+
 export function subscribeStatus(listener: () => void): () => void {
   statusListeners.add(listener);
   return () => {

@@ -45,7 +45,8 @@ vi.mock('./api', () => ({
   },
 }));
 
-const { flushPending, getStatus, requeueRejectedRows, startSync, stopSync } = await import('./engine');
+const { flushPending, getStatus, requeueRejectedRows, startSync, stopSync, syncHeadFromCursor } =
+  await import('./engine');
 const { SyncHttpError } = await import('./api');
 
 const session = (id: string): SessionRecord => ({ id, title: '标题', createdAt: 1, updatedAt: 1 });
@@ -94,6 +95,21 @@ function hangPullUntilReleased(): Promise<unknown> {
     hangingPulls.push(() => resolve({ cursor: 'v1:99', has_more: false, conversations: [], messages: [] }));
   });
 }
+
+describe('syncHeadFromCursor（服务端历史重建的水位读取）', () => {
+  it('只认 v1:<非负整数> 形状并取数字部分', () => {
+    expect(syncHeadFromCursor('v1:42')).toBe(42);
+    expect(syncHeadFromCursor('v1:0')).toBe(0);
+  });
+
+  it('读不出的游标回 null——对话请求随之不带 sync_head 并回落回放', () => {
+    expect(syncHeadFromCursor(null)).toBeNull();
+    expect(syncHeadFromCursor('')).toBeNull();
+    expect(syncHeadFromCursor('v2:42')).toBeNull();
+    expect(syncHeadFromCursor('v1:-1')).toBeNull();
+    expect(syncHeadFromCursor('v1:abc')).toBeNull();
+  });
+});
 
 beforeEach(async () => {
   mocks.pushRows.mockReset();

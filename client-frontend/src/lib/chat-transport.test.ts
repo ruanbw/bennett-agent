@@ -192,6 +192,47 @@ describe('请求体', () => {
     expect('context_anchor' in JSON.parse(init.body)).toBe(false)
   })
 
+  it('带 syncHead 时按 sync_head 上行，messages 仍照常全量发送', async () => {
+    const fetchMock = stubFetch({ body: bodyFrom([frame({ type: 'done' })]) })
+
+    for await (const _ of streamChat({
+      sessionId: SESSION_ID,
+      model: null,
+      reasoningEffort: null,
+      messages: [{ role: 'user', content: '你好' }],
+      syncHead: 42,
+      signal: NO_SIGNAL,
+    })) {
+      // 消费掉
+    }
+
+    const [, init] = fetchMock.mock.calls[0]
+    const body = JSON.parse(init.body)
+    expect(body.sync_head).toBe(42)
+    // 一期只加透传、不改行为：回放仍在请求体里（服务端回落路径与入口校验都要它）
+    expect(body.messages).toEqual([{ role: 'user', content: '你好' }])
+  })
+
+  it('没有 syncHead（或非法值）时整个字段都不出现，老路径逐字不变', async () => {
+    for (const syncHead of [undefined, null, -1, 1.5] as const) {
+      const fetchMock = stubFetch({ body: bodyFrom([frame({ type: 'done' })]) })
+
+      for await (const _ of streamChat({
+        sessionId: SESSION_ID,
+        model: null,
+        reasoningEffort: null,
+        messages: [{ role: 'user', content: '你好' }],
+        syncHead,
+        signal: NO_SIGNAL,
+      })) {
+        // 消费掉
+      }
+
+      const [, init] = fetchMock.mock.calls[0]
+      expect('sync_head' in JSON.parse(init.body)).toBe(false)
+    }
+  })
+
   it('旧格式 id（含下划线）照常发出：同步接口一直认它，聊天不能反过来拒绝', async () => {
     const fetchMock = stubFetch({ body: bodyFrom([frame({ type: 'done' })]) })
 

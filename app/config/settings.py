@@ -409,6 +409,19 @@ class Settings(BaseSettings):
             "executor 生命周期、事件体积与单例约束，再考虑默认打开。"
         ),
     )
+    chat_server_history_enabled: bool = Field(
+        default=False,
+        description=(
+            "服务端历史重建灰度开关（设计 `docs/design/architecture-review-2026-12.md` §4.3 一期）："
+            "**默认关**——关时 `ChatRequest.sync_head` 被忽略，历史仍由客户端回放的 `messages` 提供，"
+            "行为逐字不变。打开且请求带 `sync_head`、其值与该用户在服务端的同步 head（`sync_counter.version`，"
+            "pull 游标的数字部分，用户级水位）相等、且当前会话在服务端存在并归当前用户时，"
+            "服务端按 `(conversation_id, seq)` 从 sync 副本重建历史（当前这轮未同步的提示词除外，见"
+            "`app/services/server_history.py` 的尾部规则）；任何不一致都回落回放。先灰度观察重建与回放的"
+            "转换一致性、回落率与附件解析口径，再考虑默认打开：一期仍要求客户端在请求体里带回放"
+            "（回落路径与兼容校验都需要它），所以带宽收益尚未兑现。"
+        ),
+    )
     chat_background_run_max_seconds: int = Field(
         default=3600,
         ge=60,

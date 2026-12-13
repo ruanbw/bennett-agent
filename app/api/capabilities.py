@@ -43,6 +43,9 @@ def collect_capabilities() -> CapabilitiesResponse:
         web_search="tavily_search" in tools,
         # 灰度开关的布尔位（设计 §4.1）：只报告开没开，不改变任何现有字段的口径。
         background_runs=settings.chat_background_runs_enabled,
+        # 只报告灰度开关本身（与 background_runs 同口径）：前端一期不据此改变请求形状，
+        # 只为二期「要不要等同步再发」留判据。
+        server_history=settings.chat_server_history_enabled,
         # 关着时模型看不到这几个工具，前端也不该提「跑代码」；开了但没带 session_id 由工具自己拒绝，
         # 那是请求级问题，不该把部署能力报成不可用。
         sandbox=any(name.startswith("sandbox_") for name in tools),

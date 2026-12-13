@@ -20,7 +20,7 @@ from app.db import Attachment, async_session_maker
 from app.runtime.guard import collect_tool_failures
 from app.runtime.permissions import AgentRunDeps, resolve_granted_permissions
 from app.runtime.scopes import cache_scope, sandbox_scope, tool_audit_scope
-from app.schemas.chat import ChatMessage, ContextAnchor
+from app.schemas.chat import MAX_HISTORY_CHARS, ChatMessage, ContextAnchor
 from app.schemas.events import (
     ChatEvent,
     ContextCompacted,
@@ -49,7 +49,7 @@ from app.services.attachments import (
     load_attachment_contents,
     resolve_attachment_rows,
 )
-from app.services.chat_history import InvalidChatHistory, convert_chat_history
+from app.services.chat_history import InvalidChatHistory, chat_history_chars, convert_chat_history
 from app.services.context_compaction import (
     SUMMARY_TIMEOUT_SECONDS,
     CompactionPlan,
@@ -65,6 +65,7 @@ from app.services.metrics import (
 )
 from app.services.model_service import ChatModelSnapshot
 from app.services.model_target import ModelTarget
+from app.services.server_history import load_server_history
 from app.services.step_up import has_step_up_grant
 from app.services.suggestion_service import generate_start_suggestions
 from app.services.title_service import (
@@ -370,6 +371,7 @@ async def stream_chat_events(
     permissions: list[str] | None = None,
     approval_token: str | None = None,
     approval_reasons: dict[str, str] | None = None,
+    sync_head: int | None = None,
     total_budget_seconds: float | None = None,
 ) -> AsyncGenerator[ChatEvent, None]:
     """产出本轮对话的聊天事件流，必以 `Done` 或 `StreamError` 收尾。
@@ -378,6 +380,10 @@ async def stream_chat_events(
     `permissions` 是本会话已授予的权限键（`None` 表示客户端未指定，使用默认授权）。
     超预算以 `context_overflow` 收尾；上游瞬时失败只在还没向客户端产出任何事件时才重试。
 
+    `sync_head` 是客户端已知的用户级同步 head（灰度开关 `CHAT_SERVER_HISTORY_ENABLED`，
+    默认关）：开关开且其值与服务端 head 相等、会话归当前用户时用 sync 副本重建历史
+    （判定在 `app/services/server_history.py`），否则一字不改地走 `messages` 回放。
+
     `total_budget_seconds` 是本轮总时长预算：`None` 沿用模块常量 `TOTAL_STREAM_BUDGET_SECONDS`
     （同步路径行为逐字不变）；后台 run 路径传「run 剩余时限」进来，否则一个 segment 内部还会
     撞 600s 墙（设计 `docs/design/background-runs.md` §5.2 的 segment 内预算参数化）。
@@ -385,6 +391,53 @@ async def stream_chat_events(
     seen_clarification_ids: set[str] = set()
     model_name = snapshot.key
     target = snapshot.target
+
+    # 历史来源在本入口一次性定死，后面的附件解析、预算预检、压缩与转换全部吃同一份
+    # 「最终历史」：灰度开关开且 sync_head 与服务端 head 相等、会话归当前用户、副本形状
+    # 可适配时用服务端 sync 副本重建（普通轮的当前提示词是本地未同步尾部，按
+    # `server_history` 的尾部规则只借请求体末条，见该模块 docstring）；任一条件不成立
+    # 都回到 `messages` 回放原文。查副本失败同样回落：回落路径若也因库不可用失败，
+    # 会在它自己的检查点报出来，不在这里把一次可降级的优化变成整轮故障。
+    # `sync_head` 是不可信整数游标，只触发路径选择——错了就回落，真正的归属判定由
+    # `load_server_history` 的 `(id, user_id)` 双查完成，不经它授权。
+    messages = list(messages)
+    if settings.chat_server_history_enabled and sync_head is not None:
+        try:
+            server_messages = await load_server_history(
+                user_id=user_id,
+                session_id=session_id,
+                sync_head=sync_head,
+                request_messages=messages,
+                approvals=approvals,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.warning("服务端历史重建读取失败，回落客户端回放 (session=%s)", session_id, exc_info=True)
+            server_messages = None
+        if server_messages is not None:
+            messages = server_messages
+            # 锚点下标指的是请求体数组的位置（客户端的窗口/裁剪结果），重建窗口与它不是
+            # 同一份数组：继续用会把真值加到错的消息上。丢锚点退回从零估算最终历史，
+            # 偏高是安全方向；回落回放时锚点保持原样。
+            context_anchor = None
+            logger.info("用了服务端 sync 副本重建历史 (session=%s, messages=%d)", session_id, len(messages))
+
+    # 历史总字符上限对最终历史生效，两条来源共用这一个检查点：HTTP 入口的
+    # `ChatRequest._check_history_budget` 读的是请求体，服务端副本不受请求体字符上限，
+    # 只在入口查请求体等于给重建路径漏一道（副本超限的历史仍会进预算/转换）。
+    # 回放路径在 HTTP 入口已查过一次，这里对同口径再查一次是重复但无害的防御
+    # （直调本函数的调用方不经过 schema，正好由这里兜住）。
+    total_history_chars = chat_history_chars(messages)
+    if total_history_chars > MAX_HISTORY_CHARS:
+        _record_rejected_stream("invalid_history")
+        yield StreamError(
+            message=(
+                f"对话历史总长度 {total_history_chars} 字符超出上限 {MAX_HISTORY_CHARS} 字符，请精简输入或开始新会话"
+            ),
+            retryable=False,
+        )
+        return
 
     # 附件的存在性与归属必须在预算预检之前定下来：预算要把「图片/文本占多少 token」算进去，
     # 而这一步只需要元数据（不读对象存储）。按 `(id, user_id)` 一次取齐，顺手标记 used_at。

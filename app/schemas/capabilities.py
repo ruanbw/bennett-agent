@@ -43,6 +43,14 @@ class CapabilitiesResponse(BaseModel):
             "`/api/chat/runs*` 一律 404。本字段只透传设置值，前端不得据此改现有对话形状（设计 §4.1）。"
         ),
     )
+    server_history: bool = Field(
+        default=False,
+        description=(
+            "服务端历史重建（从 sync 副本按 seq 重建历史，见 `docs/features/chat.md`）是否开启。"
+            "默认关（灰度）：关时前端发送的 `sync_head` 被忽略、历史走回放，老服务端不返回本字段。"
+            "只透传设置值，供二期前端决定是否在发送前等同步完成；一期前端不据此改发送形状。"
+        ),
+    )
     sandbox: bool = Field(
         default=False,
         description=(

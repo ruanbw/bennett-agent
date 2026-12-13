@@ -585,6 +585,7 @@ def _segment_event_source(
         approvals=request.approvals,
         approval_token=request.approval_token,
         approval_reasons=request.approval_reasons,
+        sync_head=request.sync_head,
         permissions=request.permissions,
         total_budget_seconds=total_budget_seconds,
     )

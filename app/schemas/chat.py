@@ -253,6 +253,20 @@ class ChatRequest(BaseModel):
         pattern=r"^run_[A-Za-z0-9_-]{1,59}$",
         description="续跑审批时绑定的后台 run 标识（run_<uuid4 hex>）；仅灰度开关开启时生效",
     )
+    #: 客户端当前已知的同步 head：数值与 sync pull 的不透明游标 `v1:<version>` 中的 version 同源
+    #: （`sync_counter.version`，**用户级**水位，不是会话级 `seq`）。它不是凭据、只用来选历史来源：
+    #: 服务端开关打开且它与当前 head 相等时才用服务端 sync 副本重建（判定点见
+    #: `app/services/server_history.py`），不等/缺失一律回落到 `messages` 回放，老客户端不带它完全照旧。
+    sync_head: int | None = Field(
+        default=None,
+        ge=0,
+        le=2**63 - 1,
+        description=(
+            "可选：客户端当前同步水位（用户级同步 head，与 pull 游标的数字部分一致）。"
+            "仅当服务端灰度开关 CHAT_SERVER_HISTORY_ENABLED 开启且它与服务端 head 相等时，"
+            "服务端才尝试用 sync 副本重建历史；其余情况忽略本字段走 `messages` 回放。"
+        ),
+    )
     #: 客户端那条助手消息的 id：建 run 时落进 `chat_run.client_message_id`，只存不用做寻址
     #: （设计 §3.1）。服务端不校验它与历史的对应关系——它是客户端落库行的对齐键，不是凭据。
     client_message_id: str | None = Field(

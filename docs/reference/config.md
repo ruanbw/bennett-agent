@@ -156,6 +156,7 @@ Redis 故障时的行为由限流那两个字段决定（见下一节），缓�
 | `CHAT_RATE_LIMIT_PER_MINUTE` | int | `30` | 单个**账号**每分钟的对话/标题请求数（≥0，0 = 不限流）。 |
 | `USAGE_MONTHLY_TOKEN_BUDGET_PER_USER` | int | `0` | 单个用户每个自然月（UTC）的 token 预算（≥0，0 = 不限制）。口径是账本 `prompt_tokens + completion_tokens`（计费口径），`cache_read_tokens` 是 prompt 子集不重复计。全局一个数、不按角色分级，`superadmin` 豁免；只在对话入口的下一轮开始前拦截（在飞轮次可冲过预算，不做流中途掐断），标题/建议等内部调用不拦。后端「系统配置」里可改，改完对新请求立刻生效。 |
 | `CHAT_BACKGROUND_RUNS_ENABLED` | bool | `False` | 后台 run 灰度开关（设计 [后台运行与长任务](../design/background-runs.md) §4.1/§8 一期）。关（默认）时对话主链路逐字不变、`/api/chat/runs*` 一律 404；开后生成与 HTTP 解耦（断开不终止本轮、事件落 Redis List 可续看、`POST /api/chat` 响应头带 `X-Chat-Run-Id`）。 |
+| `CHAT_SERVER_HISTORY_ENABLED` | bool | `False` | 服务端历史重建灰度开关（设计 [架构复审（2026-12）](../design/architecture-review-2026-12.md) §4.3 一期）。关（默认）时 `sync_head` 被忽略、历史走客户端回放逐字不变；开后请求带 `sync_head` 且与服务端用户级同步 head 相等、会话归当前用户时，从 sync 副本按 `(conversation_id, seq)` 重建历史，任何不一致自动回落回放。一期仍要求客户端带回放原文，带宽收益未兑现，见 [对话与流式事件](../features/chat.md#服务端历史重建灰度默认关闭)。 |
 | `CHAT_BACKGROUND_RUN_MAX_SECONDS` | int | `3600` | 单个后台 run 的总时限（秒，≥60），启动时写入 `deadline_at` 后只被沙箱硬 TTL 收窄。默认值是设计建议值（§5.2/§10 Q1 未决，待二期指标校准）。 |
 | `CHAT_BACKGROUND_RUN_EVENT_RETENTION_SECONDS` | int | `86400` | run 事件日志（Redis List）在终态后的保留秒数（≥60）。这就是事件原文在服务端的存活期，事件面只对 run 主人开放（设计 §9）。数值未决（§10 Q5）。 |
 | `CHAT_BACKGROUND_RUN_MAX_EVENTS` | int | `100000` | 单 run 事件条数上限（≥1000）：seq 等于 List 下标 +1，截断头部会破坏游标，故超限整 run 判失败（`error_code=event_log_full`）而不截断。 |

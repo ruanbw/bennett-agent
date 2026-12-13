@@ -47,6 +47,7 @@ import {
 } from './chat-store';
 import { ChatRequestError } from './chat-request-error';
 import { fetchChatRunSnapshot, streamChat, streamRunEvents } from './chat-transport';
+import { getSyncHead } from './sync/engine';
 import { describeConnectionFailure } from './connection-failure';
 import { notify } from './toast';
 import { acquireRunLock, notifySessionsChanged as broadcastToOtherTabs } from './multi-tab';
@@ -535,6 +536,9 @@ async function executeRun(
       messages: contextMessages,
       // 上一轮上游回报的真实用量：有了它，服务端只估算它之后的那几条消息
       contextAnchor,
+      // 同步水位透传：服务端灰度开关关时忽略、开时据此尝试副本重建；不读它选不选，
+      // 回放逻辑一行不动（见 chat-transport 的 syncHead 说明）。
+      syncHead: getSyncHead(),
       // 本轮授权集合：审批闸门据此跳过已授权的工具、拦下未授权的调用。
       permissions,
       approvals: resuming ? approvals : null,

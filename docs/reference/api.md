@@ -152,6 +152,7 @@ X-RateLimit-Reset: 12
 | `approval_reasons` | `{tool_call_id: str}` | 否 | 拒绝理由；仅对 `approvals` 为拒绝（false）的条目生效，批准条目与未知 id 一律忽略，单条服务端截断至 500 字符（不报错）、trim 后为空的条目丢弃；不进 `approval_token` 签名、不落 `tool_audit` |
 | `run_id` | str（`run_...`，≤64） | 否 | 续跑审批时绑定的后台 run 标识；仅灰度开关开启且带 approvals 时服务端据此找 `waiting_approval` 行，找不到回 404。未带时（老客户端）回退绑该用户唯一的在途行 |
 | `client_message_id` | str（≤64） | 否 | 客户端助手消息 id：建 run 时落 `chat_run.client_message_id` 作落库对齐键，服务端只存不用做寻址、不校验真伪 |
+| `sync_head` | int（≥0） | 否 | 客户端当前同步水位：与 pull 游标 `v1:<version>` 中的 version 同源（`sync_counter.version`，用户级水位，非会话级 `seq`）。不是凭据，只触发路径选择：灰度开关 `CHAT_SERVER_HISTORY_ENABLED` 开启且它与服务端 head 相等、会话归当前用户时，服务端按 `(conversation_id, seq)` 从 sync 副本重建历史（当前提示词为本地未同步尾部时只借本表 `messages` 末条，前缀以副本为准）；不等/缺失/开关关一律忽略本字段走 `messages` 回放。`messages` 本身仍照常做 pydantic 校验，校验不过照样 422 |
 
 历史总长度上限 `MAX_HISTORY_CHARS` = 400000 字符（`content` 与 `thinking` 之和）。
 
@@ -228,6 +229,7 @@ X-RateLimit-Reset: 12
 | --- | --- | --- |
 | `web_search` | bool | 联网搜索工具（`tavily_search`）是否已装配 |
 | `sandbox` | bool | 四个 `sandbox_*` 工具是否已装配 |
+| `server_history` | bool | 服务端历史重建灰度开关 `CHAT_SERVER_HISTORY_ENABLED` 本身（默认 false）；一期前端只透传 `sync_head`、不据此改请求形状，留口给二期 |
 | `tools` | str[] | 本轮装配给 Agent 的工具名，按注册顺序 |
 | `mcp_servers` | `McpServerStatus[]` | 已配置且连通的 MCP server；连不上的不在这里 |
 | `mcp_error` | str \| null | 配了但没连上的原因；全部连通或未配置时为 `null` |
