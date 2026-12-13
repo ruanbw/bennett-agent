@@ -188,8 +188,12 @@ def _account_bucket(monkeypatch):
     reset_account_failure_limiter()
 
 
-async def test_account_failures_beyond_limit_return_429(_account_bucket):
-    """按 IP 的桶换 IP 就绕过：单账号连续失败必须自己封顶，且 429 带 Retry-After。"""
+async def test_account_failures_beyond_limit_look_like_bad_credentials(_account_bucket):
+    """按 IP 的桶换 IP 就绕过：单账号连续失败必须自己封顶。
+
+    响应必须与未知邮箱一致（400 LOGIN_BAD_CREDENTIALS），不能回 429——否则「第 21 次
+    变 429」本身就是邮箱存在性信号。
+    """
     manager, _ = _manager()
 
     assert await manager.authenticate(_credentials()) is None
@@ -197,8 +201,8 @@ async def test_account_failures_beyond_limit_return_429(_account_bucket):
     with pytest.raises(HTTPException) as excinfo:
         await manager.authenticate(_credentials())
 
-    assert excinfo.value.status_code == 429
-    assert excinfo.value.headers and "Retry-After" in excinfo.value.headers
+    assert excinfo.value.status_code == 400
+    assert excinfo.value.detail == "LOGIN_BAD_CREDENTIALS"
 
 
 async def test_account_limit_does_not_leak_across_accounts(_account_bucket):
@@ -246,8 +250,8 @@ async def test_account_limit_uses_the_shared_redis_bucket(monkeypatch):
         with pytest.raises(HTTPException) as excinfo:
             await manager.authenticate(_credentials(email=victim.email))
 
-        assert excinfo.value.status_code == 429
-        assert 60 < int(excinfo.value.headers["Retry-After"]) <= 3600
+        assert excinfo.value.status_code == 400
+        assert excinfo.value.detail == "LOGIN_BAD_CREDENTIALS"
     finally:
         reset_account_failure_limiter()
 

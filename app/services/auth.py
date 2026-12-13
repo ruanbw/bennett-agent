@@ -18,9 +18,10 @@ from fastapi_users.authentication import AuthenticationBackend, CookieTransport
 from fastapi_users.authentication.strategy.db import AccessTokenDatabase, DatabaseStrategy
 from fastapi_users.db import SQLAlchemyUserDatabase
 from fastapi_users.exceptions import InvalidPasswordException, UserAlreadyExists, UserNotExists
+from fastapi_users.router.common import ErrorCode
 from sqlalchemy import func, select
 
-from app.api.rate_limit import RedisSlidingWindowLimiter, SlidingWindowLimiter, too_many
+from app.api.rate_limit import RedisSlidingWindowLimiter, SlidingWindowLimiter
 from app.config import settings
 from app.db import (
     AccessToken,
@@ -269,13 +270,17 @@ class UserManager(UUIDIDMixin, BaseUserManager[User, uuid.UUID]):
         metrics.increment(AUTH_LOGIN_FAILURES_TOTAL, reason=reason)
 
     async def _enforce_account_failure_limit(self, user: User) -> None:
-        """账号维度的失败上限：超了就让这次失败变成 429（ASVS 2.2.1）。
+        """账号维度的失败上限：超了就让这次失败变成 400（ASVS 2.2.1）。
 
         按 IP 的桶（`app/api/rate_limit.py:enforce_auth_rate_limit`）换个出口即绕过，分布式
         凭据填充只能按账号拦；默认 20/小时，比 ASVS 的 100/小时更严。
         只在**失败**分支计数，所以正确密码永远能登录，被锁的只是「继续猜」——合法用户不会被
         锁在门外，这也是这里不需要「成功即清零」的原因（限流器没有单键删除接口，整片
         `reset()` 反而给了攻击者「登录自己的账号来解锁目标账号」的能力）。
+
+        响应必须与「邮箱不存在」完全一致：未知邮箱永远是 400 LOGIN_BAD_CREDENTIALS，
+        而锁定分支若回 429，攻击者对同一邮箱发满额度就能判定它是否注册（存在性枚举）。
+        锁定信息只留在日志与指标里，不进入响应。
         """
         limit = settings.account_login_failure_limit_per_hour
         if limit <= 0:
@@ -287,7 +292,14 @@ class UserManager(UUIDIDMixin, BaseUserManager[User, uuid.UUID]):
         # 这一条是刚那次失败尝试的**附加标记**，不是第二次尝试：看板按 reason 分开看，
         # 把三个 reason 相加不等于失败次数。
         self._log_login_failure(user.email, reason="account_locked")
-        raise too_many(retry_after, limit=limiter.limit)
+        logger.info(
+            "账号失败次数已达上限，按普通凭据错误返回（retry_after=%.0fs，避免邮箱枚举）",
+            retry_after,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=ErrorCode.LOGIN_BAD_CREDENTIALS,
+        )
 
     async def on_after_register(self, user: User, request: Request | None = None) -> None:
         """新用户注册后只记一条日志：注册开放，但建号不授予权限，提权只能走管理后台。"""
