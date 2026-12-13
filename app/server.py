@@ -95,6 +95,25 @@ async def _sweep_sync_tombstones_on_startup() -> None:
         logger.info("启动回收同步墓碑: 删除=%d", purged)
 
 
+async def _sweep_orphaned_chat_runs_on_startup() -> None:
+    """启动清扫残留的非终态后台 run（设计 §5.5 的启动一次落法，见
+    `chat_run_service.sweep_orphaned_runs_on_startup` 的单进程假设声明）。
+
+    与上面几位启动清理同口径：失败只记警告不阻断启动——清扫是维护动作，数据库瞬时故障
+    不该把服务拦在启动之外（残留行还在，下次启动或机会式过期路径仍能处理）。
+    """
+    try:
+        from app.services.chat_run_service import sweep_orphaned_runs_on_startup
+
+        swept = await sweep_orphaned_runs_on_startup()
+    except Exception:  # noqa: BLE001 - 维护动作的任何故障都必须与启动隔离
+        logger.warning("启动清扫残留后台 run 失败（不影响启动）", exc_info=True)
+        return
+
+    if swept:
+        logger.info("启动清扫残留后台 run: %d 个判 failed", swept)
+
+
 def _warn_if_auth_rate_limit_is_global() -> None:
     """反代部署 + 未配 `trusted_proxy_headers` 时告警：认证限流会退化成全站单桶。
 
@@ -169,6 +188,10 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     await _cleanup_expired_sessions_on_startup()
     await _sweep_sync_tombstones_on_startup()
     await _sweep_unused_attachments_on_startup()
+    # 残留后台 run 清扫放在其它启动清理之后、开始接客之前：此刻本进程还没起过任何 segment
+    # 任务，行上停在非终态的只能是上一进程的残留（单进程假设见清扫函数）；放后面也是因为
+    # 它读的回执窗设置可能已被上面的系统配置加载覆盖。
+    await _sweep_orphaned_chat_runs_on_startup()
     _warn_if_auth_rate_limit_is_global()
     await _warn_if_provider_keys_are_undecryptable()
     await _ensure_object_storage()

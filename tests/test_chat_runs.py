@@ -42,6 +42,7 @@ from app.schemas.events import (
 )
 from app.services import chat_run_service as runs
 from app.services.redis_client import get_redis
+from app.services.sandbox import lease as lease_repo
 
 
 # ---------------------------------------------------------------------
@@ -298,6 +299,8 @@ async def test_segment_budget_param_uses_run_remaining_time(db_factory, monkeypa
     )
     assert await _wait_segment(created.run_id) == "completed"
     assert calls and 3500 < calls[0]["total_budget_seconds"] <= 3600
+    # 二期取消句柄透传：起 segment 时建的 token 必须传进 stream_chat_events（None 会让框架侧取消失效）
+    assert calls[0].get("cancellation_token") is not None
 
 
 async def test_deadline_abort_marks_timeout(db_factory, monkeypatch):
@@ -865,3 +868,283 @@ def test_init_sql_and_migration_define_same_chat_run_shape():
         for state in CHAT_RUN_ACTIVE_STATES + ("completed", "failed", "cancelled"):
             assert f"'{state}'" in text
     assert "'schema_version', '3'" in init_sql
+
+
+# ---------------------------------------------------------------------
+# 二期：取消全链路（DB 意图 + 分片检查点生效）、CAS 定序、启动清扫、回收排除
+# ---------------------------------------------------------------------
+async def _seed_run_row(factory, user_id, state, *, deadline_at=None, updated_at=None):  # noqa: ANN001
+    """直接插一行指定状态的 run（绕过建行+起任务），供清扫/排除用例摆残留行。"""
+    now = runs._now()
+    row = ChatRun(
+        id=runs.new_run_id(),
+        user_id=user_id,
+        conversation_id="sess_run_test",
+        state=state,
+        segment_no=1,
+        last_seq=0,
+        model="test/model",
+        client_message_id=None,
+        deadline_at=deadline_at or (now + runs.timedelta(hours=1)),
+        worker_id="deadhost:4242",
+        created_at=now,
+        updated_at=updated_at or now,
+    )
+    async with factory() as session:
+        session.add(row)
+        await session.commit()
+    return row.id
+
+
+async def _wait_for_events(run_id: str, count: int) -> None:
+    for _ in range(250):
+        if await runs.events_length(run_id) >= count:
+            return
+        await asyncio.sleep(0.02)
+    raise AssertionError(f"事件未在期限内落到 {count} 条")
+
+
+async def test_cancel_running_accepted_then_executor_lands_cancelled(db_factory, monkeypatch):
+    """running 时取消：端点先回「已受理」（running + cancel_requested），executor 在分片检查点
+    中止当前 segment（不靠新轮询循环）、落 cancelled 终态并补取消终态事件；事件日志不删。"""
+    user_id = uuid.uuid4()
+    await _seed_user(db_factory, user_id)
+    gate = asyncio.Event()
+
+    async def make_gen(kwargs) -> AsyncIterator:  # noqa: ANN001
+        yield ContentDelta(delta="跑到一半")
+        await gate.wait()  # 模拟最长 300s 那类工具执行：分片之间没有事件
+        yield Done()  # pragma: no cover - 取消先到
+
+    _install_fake_stream(monkeypatch, make_gen)
+    created = await runs.create_and_start_segment(
+        user_id=user_id, snapshot=SimpleNamespace(key="test/model"), request=_request()
+    )
+    await _wait_for_events(created.run_id, 1)
+
+    accepted = await chat_runs_api.cancel_run(created.run_id, user=_user(user_id))
+    assert accepted.state == "running" and accepted.cancel_requested is True
+
+    assert await _wait_segment(created.run_id) == "cancelled"
+    final = await runs.get_owned_run(created.run_id, user_id)
+    assert final.state == "cancelled"
+    assert final.error_code == "cancelled_by_user"
+    assert final.cancel_requested_at is not None and final.finished_at is not None
+
+    stored = await runs.read_events_after(created.run_id, 0)
+    assert [json.loads(p)["type"] for _, p in stored] == ["content", "error"]
+    assert json.loads(stored[-1][1])["message"] == "生成已取消"
+
+
+async def test_cancel_waiting_approval_direct_terminal_and_idempotent(db_factory, monkeypatch):
+    """waiting 时取消：无 segment 在跑，直接落 cancelled 终态；连点两次 + 服务层再调都幂等回快照。"""
+    user_id = uuid.uuid4()
+    await _seed_user(db_factory, user_id)
+    waiting = await _make_waiting_run(db_factory, monkeypatch, user_id)
+
+    cancelled = await chat_runs_api.cancel_run(waiting.run_id, user=_user(user_id))
+    assert cancelled.state == "cancelled"
+    assert cancelled.error_code == "cancelled_by_user"
+    assert cancelled.finished_at is not None
+
+    again = await chat_runs_api.cancel_run(waiting.run_id, user=_user(user_id))
+    assert again.state == "cancelled"
+    via_service = await runs.request_cancel(waiting.run_id, user_id)
+    assert via_service.state == "cancelled"
+
+
+async def test_cancel_terminal_run_returns_current_state(db_factory, monkeypatch):
+    """已终态取消幂等：completed 行 cancel 后仍是 completed，不改判、不报错（停止键连点不炸）。"""
+    user_id = uuid.uuid4()
+    await _seed_user(db_factory, user_id)
+
+    async def make_gen(kwargs) -> AsyncIterator:  # noqa: ANN001
+        yield Done()
+
+    _install_fake_stream(monkeypatch, make_gen)
+    created = await runs.create_and_start_segment(
+        user_id=user_id, snapshot=SimpleNamespace(key="test/model"), request=_request()
+    )
+    assert await _wait_segment(created.run_id) == "completed"
+
+    result = await chat_runs_api.cancel_run(created.run_id, user=_user(user_id))
+    assert result.state == "completed" and result.error_code is None
+
+
+async def test_cancel_ownership_uniform_404_and_switch_off_404(db_factory, monkeypatch):
+    """归属双查统一口径（同续看端点）：别人的 run 与不存在的 run 同样 404、同样文案；
+    灰度开关关时取消端点整体不存在（404 先于归属判定）。"""
+    owner_id, stranger_id = uuid.uuid4(), uuid.uuid4()
+    await _seed_user(db_factory, owner_id)
+    await _seed_user(db_factory, stranger_id)
+    run_id = await _seed_run_row(db_factory, owner_id, "running")
+
+    with pytest.raises(runs.RunNotFoundError):
+        await runs.request_cancel(run_id, stranger_id)
+    with pytest.raises(HTTPException) as other_exc:
+        await chat_runs_api.cancel_run(run_id, user=_user(stranger_id))
+    with pytest.raises(HTTPException) as missing_exc:
+        await chat_runs_api.cancel_run("run_00000000000000000000000000000000", user=_user(owner_id))
+    assert other_exc.value.status_code == missing_exc.value.status_code == 404
+    assert other_exc.value.detail == missing_exc.value.detail
+
+    monkeypatch.setattr(settings, "chat_background_runs_enabled", False)
+    with pytest.raises(HTTPException) as off_exc:
+        await chat_runs_api.cancel_run(run_id, user=_user(owner_id))
+    assert off_exc.value.status_code == 404
+
+
+async def test_cancel_vs_approval_cas_winner_decides(db_factory, monkeypatch):
+    """CAS 定序而非先到特判：
+
+    - cancel 先落终态后，续跑抢不到 `waiting_approval → running`，得 RunStateConflictError
+      （端点口径 409，附状态 cancelled）；
+    - 续跑先抢到（行已 running）后，cancel 只能记意图，executor 分片点收尾成 cancelled。
+    """
+    user_id = uuid.uuid4()
+    await _seed_user(db_factory, user_id)
+    waiting = await _make_waiting_run(db_factory, monkeypatch, user_id)
+    await runs.request_cancel(waiting.run_id, user_id)
+    with pytest.raises(runs.RunStateConflictError) as exc_info:
+        await runs.resume_approval_segment(
+            run_id=waiting.run_id,
+            user_id=user_id,
+            snapshot=SimpleNamespace(key="test/model"),
+            request=_approval_request(waiting.run_id),
+        )
+    assert exc_info.value.current.state == "cancelled"
+
+    # 反向：续跑先赢，cancel 后到只记意图并最终收尾 cancelled。
+    user2_id = uuid.uuid4()
+    await _seed_user(db_factory, user2_id)
+    waiting2 = await _make_waiting_run(db_factory, monkeypatch, user2_id)
+
+    async def make_gen(kwargs) -> AsyncIterator:  # noqa: ANN001
+        await asyncio.sleep(30)
+        yield Done()  # pragma: no cover - 取消先到
+
+    _install_fake_stream(monkeypatch, make_gen)
+    resumed = await runs.resume_approval_segment(
+        run_id=waiting2.run_id,
+        user_id=user2_id,
+        snapshot=SimpleNamespace(key="test/model"),
+        request=_approval_request(waiting2.run_id),
+    )
+    assert resumed.state == "running"
+    accepted = await runs.request_cancel(waiting2.run_id, user2_id)
+    assert accepted.state == "running" and accepted.cancel_requested_at is not None
+    assert await _wait_segment(waiting2.run_id) == "cancelled"
+
+
+async def test_startup_sweep_fails_orphans_and_respects_paused_window(db_factory, monkeypatch):
+    """启动清扫：残留 queued/running/waiting 判 failed/worker_restarted（单进程假设）；
+    paused 只按既有机会式口径处理（过回执窗判 failed/approval_expired、窗内不碰）；终态不碰；幂等。"""
+    monkeypatch.setattr(settings, "approval_token_ttl_seconds", 60)
+    now = runs._now()
+    seeded: dict[str, str] = {}
+    for label, state, updated_at in [
+        ("queued", "queued", None),
+        ("running", "running", None),
+        ("waiting", "waiting_approval", None),
+        ("paused_fresh", "paused", None),
+        ("paused_stale", "paused", now - runs.timedelta(seconds=120)),
+        ("completed", "completed", None),
+    ]:
+        uid = uuid.uuid4()
+        await _seed_user(db_factory, uid)
+        seeded[label] = await _seed_run_row(db_factory, uid, state, updated_at=updated_at)
+        if label == "completed":
+            # completed 行补 finished_at 语义位由 update 单独写，不影响「清扫不碰终态」断言
+            async with db_factory() as session:
+                from sqlalchemy import update as sa_update
+
+                await session.execute(sa_update(ChatRun).where(ChatRun.id == seeded[label]).values(finished_at=now))
+                await session.commit()
+
+    swept = await runs.sweep_orphaned_runs_on_startup()
+    assert swept == 4
+
+    async with db_factory() as session:
+        from sqlalchemy import select as sa_select
+
+        rows = {row.id: row for row in (await session.execute(sa_select(ChatRun))).scalars().all()}
+
+    assert rows[seeded["queued"]].state == "failed"
+    assert rows[seeded["queued"]].error_code == "worker_restarted"
+    assert rows[seeded["running"]].state == rows[seeded["waiting"]].state == "failed"
+    assert rows[seeded["running"]].error_code == rows[seeded["waiting"]].error_code == "worker_restarted"
+    assert rows[seeded["paused_fresh"]].state == "paused"
+    assert rows[seeded["paused_stale"]].state == "failed"
+    assert rows[seeded["paused_stale"]].error_code == "approval_expired"
+    assert rows[seeded["completed"]].state == "completed"
+    # 判死的补了终态事件（paused 不补：无活跃观看者）
+    assert await runs.events_length(seeded["running"]) == 1
+    assert await runs.events_length(seeded["paused_stale"]) == 0
+    # 幂等：再扫一轮不重复计数
+    assert await runs.sweep_orphaned_runs_on_startup() == 0
+
+
+async def test_startup_sweep_wrapper_failure_does_not_block_startup(monkeypatch):
+    """清扫本身失败只记日志：lifespan 的包装函数吞错返回，不把服务拦在启动之外。"""
+    from app import server as server_module
+
+    async def _boom() -> int:
+        raise RuntimeError("database is down")
+
+    monkeypatch.setattr(runs, "sweep_orphaned_runs_on_startup", _boom)
+    assert await server_module._sweep_orphaned_chat_runs_on_startup() is None
+
+
+async def _seed_lease(factory, user_id, lease_id: str, *, now):  # noqa: ANN001
+    async with factory() as session:
+        session.add(
+            SandboxLease(
+                id=lease_id,
+                user_id=user_id,
+                session_id="sess_run_test",
+                provider="fake",
+                provider_ref="ref-1",
+                template="tpl",
+                template_version="v1",
+                state="ready",
+                created_at=now - runs.timedelta(hours=5),
+                last_activity=now - runs.timedelta(hours=5),
+                hard_expires_at=now - runs.timedelta(minutes=1),
+            )
+        )
+        await session.commit()
+
+
+async def test_find_destroyable_excludes_lease_of_active_run(db_factory, monkeypatch):
+    """回收排除行为（真 SQL 走 sqlite）：在途 run 且 deadline 未过时，其租约连硬 TTL 到期候选
+    都不进候选集（只是不让 reaper 先拆，provider 侧硬顶时钟不受影响——见 lease.py 双时钟注释）；
+    deadline 已过、或灰度开关关时，同一租约照常进候选集。"""
+    now = runs._now()
+    # sqlite 回读的 datetime 是 naive，find_destroyable 末尾的 Python 侧比较要求与 now 同 naive
+    # （真 PG 的 TIMESTAMPTZ 回来是 aware，生产路径不走这里的 naive 分支）。
+    naive_now = now.replace(tzinfo=None)
+
+    async def candidates_for(user_case: str) -> list[str]:  # noqa: ANN202
+        uid = uuid.uuid4()
+        await _seed_user(db_factory, uid)
+        await _seed_lease(db_factory, uid, f"sbx_{user_case}", now=now)
+        if user_case != "norun":
+            deadline = now - runs.timedelta(minutes=1) if user_case == "past" else now + runs.timedelta(hours=1)
+            await _seed_run_row(db_factory, uid, "running", deadline_at=deadline)
+        async with db_factory() as session:
+            found = await lease_repo.find_destroyable(session, now=naive_now)
+        return [c.lease.id for c in found]
+
+    assert "sbx_active" not in await candidates_for("active")
+    assert "sbx_past" in await candidates_for("past")
+    assert "sbx_norun" in await candidates_for("norun")
+
+    monkeypatch.setattr(settings, "chat_background_runs_enabled", False)
+    # 开关关：同一形状（在途 run + deadline 未过）的租约必须在候选里（条件整体不进查询）
+    uid = uuid.uuid4()
+    await _seed_user(db_factory, uid)
+    await _seed_lease(db_factory, uid, "sbx_off", now=now)
+    await _seed_run_row(db_factory, uid, "running", deadline_at=now + runs.timedelta(hours=1))
+    async with db_factory() as session:
+        found_off = await lease_repo.find_destroyable(session, now=naive_now)
+    assert "sbx_off" in [c.lease.id for c in found_off]

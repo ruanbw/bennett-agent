@@ -842,3 +842,35 @@ async def test_destroy_timeout_marks_failed_and_the_loop_continues(reap: ReapHar
 
     assert summary.failed == 2
     assert [error for _lease_id, error in reap.failed_marks] == ["销毁超时", "销毁超时"]
+
+
+async def test_find_destroyable_excludes_runs_in_flight_when_enabled(monkeypatch):
+    """二期 §5.3 形状锁（开关开）：候选查询带 NOT EXISTS 子查询，谓词 = 在途状态集（与部分唯一
+    索引逐字对齐）+ `deadline_at > now`。排除在查询层而非 reaper 循环逐条过滤——关在这里、
+    任何候选原因（idle/hard_ttl/destroying 重试）都进不了候选集，reaper 不需要再判一遍。"""
+    monkeypatch.setattr(settings, "chat_background_runs_enabled", True)
+    session = _RecordingSession()
+
+    await lease_repo.find_destroyable(session)  # type: ignore[arg-type]
+
+    sql = _sql(session.statements[-1])
+    # SQLAlchemy 把 ~exists() 编成 `NOT (EXISTS (...))`，语义即 NOT EXISTS 子查询；
+    # 断言归一化后的形状（NOT + EXISTS + chat_run 同现），别被括号拼写绊住。
+    assert "NOT (EXISTS" in sql
+    assert "chat_run" in sql
+    for state in ("queued", "running", "waiting_approval", "paused"):
+        assert f"'{state}'" in sql
+    assert "deadline_at" in sql
+
+
+async def test_find_destroyable_query_unchanged_when_switch_off(monkeypatch):
+    """开关关：排除条件整体不进查询，候选 SQL 与灰度前同形（无 chat_run、无 NOT EXISTS）——
+    灰度回滚只关开关即可，回收路径没有半套新语义残留。"""
+    monkeypatch.setattr(settings, "chat_background_runs_enabled", False)
+    session = _RecordingSession()
+
+    await lease_repo.find_destroyable(session)  # type: ignore[arg-type]
+
+    sql = _sql(session.statements[-1])
+    assert "chat_run" not in sql
+    assert "EXISTS" not in sql

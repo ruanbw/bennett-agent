@@ -18,7 +18,6 @@ import type { MessageQueueController } from '@assistant-ui/react';
 import { XIcon } from 'lucide-react';
 import { db, deleteMessages } from '../db';
 import {
-  abortChatRun,
   buildLiveMessage,
   clearFinishedRun,
   dismissApproval,
@@ -34,6 +33,7 @@ import {
   resumeApprovalRun,
   resumePersistedServerRun,
   startChatRun,
+  stopChatRun,
   subscribeRun,
   toRuntimeMessage,
 } from '../lib/chat-runs';
@@ -780,13 +780,14 @@ export function ChatProvider({
     ]
   );
 
-  // adapter 声明 onCancel 返回 Promise<void>；实现里是同步 abort，包成 async 只是满足返回类型
+  // adapter 声明 onCancel 返回 Promise<void>；停止编排是异步的（灰度路径先向服务端请求取消
+  // 再断本地观看，见 chat-runs.stopChatRun），这里 await 它保证顺序。
   const onCancel = useCallback(async () => {
     if (currentSessionId) {
       // 先暂停队列推进再中止：中止那一轮的收尾（finishRun → notifyIdle）不应把队头
       // 放出来，否则「停止生成」会变成「跳到下一条排队消息」。
       onCancelRunRef.current?.();
-      abortChatRun(currentSessionId);
+      await stopChatRun(currentSessionId);
     }
   }, [currentSessionId]);
 

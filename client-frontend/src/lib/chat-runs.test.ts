@@ -8,6 +8,7 @@ import {
   requestSessionMessagesReload,
   resumePersistedServerRun,
   startChatRun,
+  stopChatRun,
 } from './chat-runs'
 
 /**
@@ -21,6 +22,7 @@ const mocks = vi.hoisted(() => ({
   streamChat: vi.fn(),
   streamRunEvents: vi.fn(),
   fetchChatRunSnapshot: vi.fn(),
+  cancelChatRun: vi.fn(),
   /** loadSessionMessages 读回的记录（真实实现按 seq 优先、createdAt 兜底排序）。 */
   records: [] as MessageRecord[],
   /** `db.messages.get`：审批续跑清空前的快照来源。 */
@@ -50,6 +52,7 @@ vi.mock('./chat-transport', () => ({
   streamChat: mocks.streamChat,
   streamRunEvents: mocks.streamRunEvents,
   fetchChatRunSnapshot: mocks.fetchChatRunSnapshot,
+  cancelChatRun: mocks.cancelChatRun,
 }))
 
 /** 吐完预设事件后一直挂着：模拟「仍在生成」。 */
@@ -78,6 +81,7 @@ beforeEach(() => {
   mocks.streamChat.mockReset()
   mocks.streamRunEvents.mockReset()
   mocks.fetchChatRunSnapshot.mockReset().mockResolvedValue(null)
+  mocks.cancelChatRun.mockReset().mockResolvedValue(null)
   mocks.records.length = 0
   mocks.record = null
   mocks.get.mockReset().mockImplementation(async () => mocks.record)
@@ -720,5 +724,58 @@ describe('resumePersistedServerRun（刷新恢复）', () => {
     await resumePersistedServerRun('a', [halfRecord({ serverRunId: 'run_resume3' })])
 
     expect(mocks.fetchChatRunSnapshot).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('stopChatRun（停止键：灰度路径先请求取消再断跟随）', () => {
+  it('已绑 serverRunId：先调取消端点（本地 signal 此时未 abort），后 abort 本地控制器', async () => {
+    const gate = new Promise<void>(() => {})
+    mocks.streamChat.mockImplementation(async function* (params: { onRunId?: (id: string) => void }) {
+      params.onRunId?.('run_stop1')
+      yield { type: 'content', delta: 'A' } as ChatEvent
+      await gate
+    })
+    const order: string[] = []
+    mocks.cancelChatRun.mockImplementation(async (runId: string) => {
+      order.push(`cancel:${runId}:aborted=${String(getRun('a')?.controller.signal.aborted)}`)
+      return { run_id: runId, state: 'running', segment_no: 1, last_seq: 1, cancel_requested: true }
+    })
+
+    start()
+    await vi.waitFor(() => expect(getRun('a')?.serverRunId).toBe('run_stop1'))
+
+    await stopChatRun('a')
+
+    expect(order).toEqual(['cancel:run_stop1:aborted=false'])
+    expect(getRun('a')?.controller.signal.aborted).toBe(true)
+  })
+
+  it('取消请求未获确认（null）时仍 abort 本地：停不下来比多跑一轮更糟', async () => {
+    mocks.streamChat.mockImplementation(async function* (params: { onRunId?: (id: string) => void }) {
+      params.onRunId?.('run_stop2')
+      yield { type: 'content', delta: 'A' } as ChatEvent
+      await new Promise<void>(() => {})
+    })
+    mocks.cancelChatRun.mockResolvedValue(null)
+
+    start()
+    await vi.waitFor(() => expect(getRun('a')?.serverRunId).toBe('run_stop2'))
+
+    await stopChatRun('a')
+
+    expect(mocks.cancelChatRun).toHaveBeenCalledWith('run_stop2')
+    expect(getRun('a')?.controller.signal.aborted).toBe(true)
+  })
+
+  it('没有 serverRunId（开关关/老路径）：不调取消端点，纯断开语义不变', async () => {
+    pendingStream({ type: 'content', delta: 'A' })
+
+    start()
+    await vi.waitFor(() => expect(getRun('a')?.content).toBe('A'))
+
+    await stopChatRun('a')
+
+    expect(mocks.cancelChatRun).not.toHaveBeenCalled()
+    expect(getRun('a')?.controller.signal.aborted).toBe(true)
   })
 })

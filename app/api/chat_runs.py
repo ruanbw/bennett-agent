@@ -1,8 +1,8 @@
 """后台 run 接口：发起（202）、快照、续看跟随、审批续跑（设计 `docs/design/background-runs.md` §4）。
 
 全部端点只在灰度开关 `chat_background_runs_enabled` 开启时存在，关时一律 404、不影响对话主路
-（§4.1）。取消端点是二期（§4.3），本批不挂。鉴权与对话入口同口径：登录 cookie + `(id, user_id)`
-双查归属，不属于与不存在统一 404（§9，参照附件下载口径）。
+（§4.1）。鉴权与对话入口同口径：登录 cookie + `(id, user_id)` 双查归属，不属于与不存在统一
+404（§9，参照附件下载口径）。取消端点（二期，§4.3）与对话入口共用账号限流桶。
 """
 
 from __future__ import annotations
@@ -229,6 +229,35 @@ async def resume_run_approval(
     return _to_response(resumed)
 
 
+@router.post(
+    "/{run_id}/cancel",
+    response_model=RunSnapshotResponse,
+    status_code=202,
+    summary="请求取消后台 run（202 + 快照）",
+    dependencies=[Depends(current_active_user), Depends(enforce_chat_rate_limit)],
+)
+async def cancel_run(
+    run_id: str,
+    user: User = Depends(current_active_user),  # noqa: B008
+):
+    """请求取消（设计 §4.3）：202 立即回快照，不等工具停完。
+
+    快照就是受理语义本身：`running` 时状态不变、`cancel_requested=true` 表示取消已受理、
+    run 将在执行器下一个分片检查点收尾成 `cancelled`；`waiting_approval`/`paused`/`queued`
+    无活任务、直接落 `cancelled` 终态；已终态幂等回当前快照不报错（停止键连点不炸）。
+    分片间正在跑的单条工具调用（如沙箱里最长 300s 的命令）不会被立即掐断——响应不承诺立即
+    停工具，只承诺意图已落 DB 权威列且执行器探到后必定收尾。取消不删事件日志：续看在
+    `cancelled` 后回放完日志即结束。与 approvals 并发时以 CAS 定序（谁先把行推离前态谁赢），
+    取消后到达的续跑由 approvals 端点回 409。
+    """
+    _require_enabled()
+    try:
+        snapshot = await runs.request_cancel(run_id, user.id)
+    except runs.RunNotFoundError:
+        raise HTTPException(status_code=404, detail="后台任务不存在") from None
+    return _to_response(snapshot)
+
+
 @router.get(
     "/{run_id}/events",
     summary="run 事件续看（SSE：先回放存量再跟随）",
@@ -310,8 +339,9 @@ async def follow_run_events(
                     "paused",
                 ):
                     return
-                # TODO（二期 §5.5）：executor 所在进程已死而行卡在 running 时，这里会一直等到
-                # 客户端断开——判死清扫与 worker 存活键是二期，一期接受这个滞留面。
+                # 进程内滞留面：executor 所在进程已死而行卡在 running 时，这里会一直等到客户端
+                # 断开——启动清扫（`sweep_orphaned_runs_on_startup`，单进程假设）只在下次启动时把
+                # 残留判 failed；常驻判死 + worker 存活键仍是后续演进（设计 §5.5）。
                 await asyncio.sleep(runs.FOLLOW_POLL_INTERVAL_SECONDS)
         finally:
             try:

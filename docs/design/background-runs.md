@@ -5,7 +5,7 @@ description: 把单轮对话解绑为可断开续看的后台任务：方案、�
 
 # 后台运行与长任务
 
-> 状态：**一期最小切片已实施**（灰度开关默认关，见文末「实施状态」一节；二期起未实施）。
+> 状态：**一期最小切片 + 二期三件已实施**（灰度开关默认关，见文末「实施状态」两节；二期其余项未实施）。
 > 一句话结论在 §2 末尾：采用「断开续看」（方案 A）——生成与 HTTP 解耦，事件落服务端日志，
 > 重连只回放加续看；真正可恢复的 agent 检查点（方案 C）在本机 `pydantic-ai 2.31.1` 上只能
 > 做到审批分段边界，不做中途接管。
@@ -841,6 +841,40 @@ App 启动时 `GET /api/chat/runs?state=active` 取自己的在途 run，
 - §4.4 的同步 422：审批验签仍在段内权威完成，一次性消费使「端点同步预验回 422」与段内验签
   不能共存，一期改为 202 + 验签失败回 `waiting_approval`（`error_code=approval_expired`）；
   §4.2 的 pub/sub 唤醒（现为轮询）、§3.4 服务端代写 sync（三期）、§2.3 分段检查点（四期）均未做。
+
+## 实施状态（二期：取消、回收排除、启动清扫）
+
+**已落地**（其余二期项——跟随 pub/sub 唤醒、run 指标——未做，仍在后续期）：
+
+- §4.3 取消全链路：`POST /api/chat/runs/{run_id}/cancel`（202 + 快照，归属双查统一 404，
+  灰度关时整体 404，与对话入口共用账号限流桶）；取消意图存既有 `cancel_requested_at` 列
+  （§3.1 的存储位，一期已建、本批不加列），DB 权威 + `{prefix}:chat_run:{run_id}:cancel`
+  Redis 提示键双查；`waiting_approval`/`paused`/`queued` 无活任务直接 CAS 落 `cancelled`
+  终态，已终态幂等回快照。与 approvals 并发以 CAS 定序，后到的续跑回 409。
+- executor 分片检查点生效：与 deadline 检查同一处（片长 2s，不新加轮询循环），另在每条事件
+  落日志前探提示键覆盖事件密集期。`CancellationToken` 已透传进 `stream_chat_events`
+  （`None` 时同步路径不变）；探到后先 cancel 句柄再收生成器、补「生成已取消」终态事件、
+  落 `cancelled`（`error_code=cancelled_by_user`，不存原文）。分片间在跑的沙箱命令不被掐断
+  （既有语义），快照 `cancel_requested=true` 即「已受理、将收尾」，不承诺立即停工具。
+  取消不删事件日志，续看在 `cancelled` 后回放完即结束。前端停止键在灰度在途时先调本端点
+  再断本地跟随，收尾走既有 stopped 渲染（「已停止」）。
+- §5.3 回收排除：`find_destroyable` 候选查询在灰度开启时加 `NOT EXISTS` 子查询，排除
+  `user_id` 有在途状态行（与部分唯一索引同集：queued/running/waiting_approval/paused）且
+  `deadline_at > now` 的租约；开关关时条件整体不进查询。**与 §5.3 原文的一处裁决差异**：
+  本批按实施口径把硬 TTL 候选与 `paused` 一并纳入排除（原文为硬 TTL 除外、paused 不排除）；
+  双时钟下这不延长机器寿命——provider 侧 timeout 到点仍真杀机器，排除只是不让 reaper 先拆，
+  且一期双 cap 已把 run deadline 收窄到 `hard_expires_at`，故与硬顶的实际重叠仅 cap 复核
+  节流窗（10s 量级）。双 cap 口径已复核与排除一致（segment 启动 + 攒批回写 + 分片节流三点收窄）。
+- 启动清扫（§5.5 的启动一次落法，非原设计的存活键常驻循环）：lifespan 在接客前调
+  `sweep_orphaned_runs_on_startup`，残留 `queued`/`running`/`waiting_approval` 判
+  `failed`/`worker_restarted` 并补终态事件，`paused` 只按既有机会式口径（过回执窗判
+  `failed`/`approval_expired`，不另发明第二套）；清扫失败只记日志不阻断启动。
+  **多 worker 已知缺陷（不假装解决）**：清扫按单进程假设成立（本进程接客前未起过 segment，
+  非终态行必是上进程残留）；多 worker 下每个进程启动都会误判别进程在跑的 run——正解仍是
+  §5.5 的 worker 存活键 + 常驻清扫宽限，前置条件是先落存活键，留后续期。
+
+一期一节「未做」清单里 §4.3 取消、§5.3 回收排除两项已由本节落地；§5.5 存活键判死以
+上段的启动清扫部分替代，常驻循环未做。
 
 ## 相关源码
 

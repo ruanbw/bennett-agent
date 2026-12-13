@@ -1,12 +1,13 @@
 """后台 run 的服务端编排：run 行状态机、事件日志与 detached segment 执行。
 
-设计依据 `docs/design/background-runs.md`（一期最小切片）：生成从 HTTP 解耦后由本模块的
-executor 任务消费既有 `stream_chat_events`，每条事件先写 Redis List 事件日志、再扇给本进程
-的初始观看者，客户端断开只摘掉观看者、不动任务。状态面在 Postgres（`chat_run` 行，迁移走
-条件 UPDATE），事件面在 Redis List，任一进程的续看端点都能按 seq 读到同一份日志。
+设计依据 `docs/design/background-runs.md`（一期最小切片 + 二期取消/清扫）：生成从 HTTP 解耦后
+由本模块的 executor 任务消费既有 `stream_chat_events`，每条事件先写 Redis List 事件日志、再扇
+给本进程的初始观看者，客户端断开只摘掉观看者、不动任务。状态面在 Postgres（`chat_run` 行，
+迁移走条件 UPDATE），事件面在 Redis List，任一进程的续看端点都能按 seq 读到同一份日志。
 
-一期不做的（设计二期，见各 TODO）：取消端点与 `CancellationToken` 透传、worker 存活键 +
-清扫判死、沙箱回收排除在途 run 的租约（`find_destroyable`）、续看 pub/sub 唤醒。
+二期已落地：取消全链路（DB `cancel_requested_at` 权威 + Redis 提示键 + executor 分片检查点生效）、
+启动清扫残留非终态 run。仍未做（见各 TODO）：worker 存活键 + 常驻清扫循环（本批清扫按单进程假设，
+见 `sweep_orphaned_runs_on_startup`）、续看 pub/sub 唤醒（跟随轮询维持）。
 """
 
 from __future__ import annotations
@@ -21,6 +22,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, cast
 
+from pydantic_ai import CancellationToken
 from sqlalchemy import select, update
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.exc import IntegrityError
@@ -29,6 +31,7 @@ from app.config import settings
 from app.db import async_session_maker
 from app.db.models.chat_run import (
     CHAT_RUN_ACTIVE_STATES,
+    CHAT_RUN_TERMINAL_STATES,
     ChatRun,
     new_run_id,
 )
@@ -80,6 +83,13 @@ _ERROR_CODE_INTERRUPTED = "interrupted"
 _ERROR_CODE_INTERNAL = "internal_error"
 _ERROR_CODE_APPROVAL_EXPIRED = "approval_expired"
 _ERROR_CODE_WORKER_LOST = "worker_lost"
+_ERROR_CODE_CANCELLED = "cancelled_by_user"
+_ERROR_CODE_WORKER_RESTARTED = "worker_restarted"
+
+#: 取消生效时补进事件日志的终态事件文案：用户主动取消不是故障，`retryable=False` 让前端
+#: 不给出「重试」按钮（既有终态渲染逻辑下，本地停止路径走 stopped 收尾；回放路径按普通
+#: error 事件展示）。文案是类别短语，不带任何用户原文。
+_CANCELLED_EVENT_MESSAGE = "生成已取消"
 
 
 class RunNotFoundError(Exception):
@@ -179,6 +189,16 @@ def events_key(run_id: str) -> str:
 
 def _followers_key(run_id: str) -> str:
     return f"{settings.redis_key_prefix}:chat_run:{run_id}:followers"
+
+
+def cancel_key(run_id: str) -> str:
+    """取消提示键（设计 §4.3）：`{prefix}:chat_run:{run_id}:cancel` = `"1"`，TTL 取到 run deadline。
+
+    它只是提示层：权威在 DB 的 `cancel_requested_at`，executor 分片检查点双查（提示键先探、
+    DB 落库值兜底）。键写失败不影响取消成立——提交在前、提示在后，顺序与 sync 的
+    「提交之后再唤醒」同序（`sync_service` 先例）。
+    """
+    return f"{settings.redis_key_prefix}:chat_run:{run_id}:cancel"
 
 
 def _events_ttl_seconds(deadline_at: datetime, *, now: datetime) -> int:
@@ -340,6 +360,159 @@ async def get_owned_run(run_id: str, user_id: uuid.UUID) -> RunSnapshot:
             if row is None:  # 并发删除的极窄窗口：按不存在处理，与双查口径一致
                 raise RunNotFoundError(run_id)
         return snapshot_of(row)
+
+
+async def _write_cancel_hint(run_id: str, deadline_at: datetime, *, now: datetime) -> None:
+    """提交后写取消提示键（best-effort）：写不进只告警，DB 权威兜底让 executor 在分片点查到。"""
+    try:
+        ttl = max(60, int((_as_aware(deadline_at) - now).total_seconds()))
+        await get_redis().set(cancel_key(run_id), "1", ex=ttl)
+    except Exception:  # noqa: BLE001 - 提示层失败不应让已落库的取消意图回滚成错误
+        warn_throttled(
+            "chat_run_cancel_hint", f"run {run_id} 取消提示键写入失败（DB 意图已落库，executor 分片点双查兜底）"
+        )
+
+
+async def request_cancel(run_id: str, user_id: uuid.UUID) -> RunSnapshot:
+    """请求取消一个 run（设计 §4.3），返回提交后的快照；不属于/不存在抛 `RunNotFoundError`（端点 404）。
+
+    状态语义按 §3.2/§4.3，本批的裁决是：
+
+    - `running`：DB 只记意图（`cancel_requested_at` 条件更新，仅当还没记过时）+ 提交后写 Redis
+      提示键；状态保持 `running`，快照里 `cancel_requested=true` 就是「已受理、run 将收尾」。
+      executor 在下一个分片检查点（与 deadline 检查同一处，不另起轮询）中止当前 segment 并把行
+      落 `cancelled` 终态。分片之间正在跑的单条工具调用不会被立即掐断——取消调的只是
+      `CancellationToken` 与生成器收尾，沙箱命令进程按既有语义在容器里跑完，不在本批改动；
+    - `queued`/`waiting_approval`/`paused`：无 segment 在跑，直接条件迁移落 `cancelled` 终态
+      （`error_code=cancelled_by_user`，只存类别不存原文）。`queued` 的 CAS 输给起任务方时
+      按输者重读处理（下条）；
+    - 已终态（`completed`/`failed`/`cancelled`）：幂等返回当前快照，不报错——前端停止键连点
+      不该炸。与 approvals 的竞态靠 CAS 定序：谁的条件更新先把行推离前态谁赢；取消先落终态时
+      后到的续跑在 `resume_approval_segment` 抢不到 `waiting_approval → running`，回 409。
+
+    竞态处理：每轮先在短命 session 里双查行再条件更新，rowcount 是唯一裁决；抢不到就重读行
+    按新状态再判一轮（至多三轮），三轮都抢不到最终回当前快照而不是抛错——取消是幂等动作，
+    「别人刚把行推走」对调用方等价于「已经不是我能取消的那个状态了」。
+    """
+    for _attempt in range(3):
+        now = _now()
+        async with async_session_maker() as session:
+            row = await _fetch_row(session, run_id, user_id=user_id)
+            if row is None:
+                raise RunNotFoundError(run_id)
+            state = row.state
+            current = snapshot_of(row)  # commit 后行属性可能过期，先摘快照、用快照字段推进
+            if state in CHAT_RUN_TERMINAL_STATES:
+                return current
+            if state == "running":
+                if row.cancel_requested_at is not None:
+                    # 已受理过：幂等。顺手重写提示键（首写失败/键已过期时让 executor 更快探到）。
+                    await _write_cancel_hint(run_id, current.deadline_at, now=now)
+                    return await get_owned_run(run_id, user_id)
+                result = await session.execute(
+                    update(ChatRun)
+                    .where(
+                        ChatRun.id == run_id,
+                        ChatRun.user_id == user_id,
+                        ChatRun.state == "running",
+                        ChatRun.cancel_requested_at.is_(None),
+                    )
+                    .values(cancel_requested_at=now, updated_at=now)
+                )
+                won = cast(CursorResult[Any], result).rowcount == 1
+                await session.commit()
+                if won:
+                    # 提示在提交之后（sync 先例同序）：executor 不会探到还没落库的意图。
+                    await _write_cancel_hint(run_id, current.deadline_at, now=now)
+                    return await get_owned_run(run_id, user_id)
+                continue
+            # queued / waiting_approval / paused：无活任务，直接落终态（CAS 与续跑抢同一行）。
+            result = await session.execute(
+                update(ChatRun)
+                .where(ChatRun.id == run_id, ChatRun.user_id == user_id, ChatRun.state == state)
+                .values(
+                    state="cancelled",
+                    cancel_requested_at=current.cancel_requested_at or now,
+                    error_code=_ERROR_CODE_CANCELLED,
+                    finished_at=now,
+                    updated_at=now,
+                )
+            )
+            won = cast(CursorResult[Any], result).rowcount == 1
+            await session.commit()
+            if won:
+                await _write_cancel_hint(run_id, current.deadline_at, now=now)
+                return await get_owned_run(run_id, user_id)
+            # CAS 输了：行刚被别的写者推走（续跑起 segment、或同用户另一路取消已落终态），重读再判。
+    return await get_owned_run(run_id, user_id)
+
+
+#: `request_cancel` 的同义名：端点层按动词读法不同环境叫法不一，两边都留着导出面免得调用方猜。
+cancel_run = request_cancel
+
+
+async def sweep_orphaned_runs_on_startup(*, now: datetime | None = None) -> int:
+    """启动清扫：上次进程已死的 executor 留下的非终态 run 在启动时判终态（本批范围，设计 §5.5/§6 的简化落法）。
+
+    **单进程假设（已知多 worker 缺陷，写明不假装解决）**：判死依据是「本次启动的这个进程
+    在 yield 之前还没有起过任何 segment 任务，所以行上还停在 `running`/`waiting_approval`/
+    `queued` 的必是上一进程的残留」——多 worker 部署下每个进程启动都跑这一次清扫，会把别进程
+    正在跑的 run 误判 `failed`。设计 §5.5 的正解是 worker 存活键（Redis 短 TTL）+ 常驻清扫循环
+    按存活宽限判死，那是后续演进；§6.1 一期 segment 由受请求进程执行的口径下，本批先按单进程
+    落启动清扫并声明这条假设。CAS（`WHERE id=? AND state=<读到的值>`）保证清扫与原 executor
+    真活着的收尾之间只有一个赢家，手慢的一方按 rowcount 停手。
+
+    `paused` 不走上一条：它按既有机会式口径处置（与 `_fail_stale_paused` 同一回执窗、同一
+    `error_code=approval_expired`，不另发明第二套）——只有又过了一个回执窗的才判 `failed`，
+    窗口内的原样留着。已终态行不碰。判 `failed` 的补一条终态 error 事件进日志（best-effort，
+    写不进只告警；对 `paused` 不补，它本来就没有活跃观看者）。
+    返回本次清扫的行数。
+    """
+    moment = now or _now()
+    stale_before = moment - timedelta(seconds=int(settings.approval_token_ttl_seconds))
+    async with async_session_maker() as session:
+        rows = list(
+            (
+                await session.execute(
+                    select(ChatRun).where(ChatRun.state.in_(("queued", "running", "waiting_approval", "paused")))
+                )
+            )
+            .scalars()
+            .all()
+        )
+        candidates = [
+            (row.id, row.state) for row in rows if row.state != "paused" or _as_aware(row.updated_at) <= stale_before
+        ]
+        swept_ids: list[str] = []
+        for run_id, state in candidates:
+            result = await session.execute(
+                update(ChatRun)
+                .where(ChatRun.id == run_id, ChatRun.state == state)
+                .values(
+                    state="failed",
+                    error_code=_ERROR_CODE_APPROVAL_EXPIRED if state == "paused" else _ERROR_CODE_WORKER_RESTARTED,
+                    finished_at=moment,
+                    updated_at=moment,
+                )
+            )
+            if cast(CursorResult[Any], result).rowcount == 1:
+                swept_ids.append(run_id)
+        await session.commit()
+
+    for run_id in swept_ids:
+        state_hint = dict(candidates)[run_id]
+        if state_hint == "paused":
+            continue
+        try:
+            payload = StreamError(message="生成意外中断，请重试", retryable=True).model_dump_json()
+            client = get_redis()
+            await client.rpush(events_key(run_id), payload)
+            await client.expire(events_key(run_id), int(settings.chat_background_run_event_retention_seconds))
+        except Exception:  # noqa: BLE001 - 补事件是尽力而为：行已判终态，补不进不回滚清扫
+            warn_throttled("chat_run_event_store", f"run {run_id} 启动清扫终态事件补写失败")
+    if swept_ids:
+        logger.info("启动清扫残留后台 run: %d 个判 failed", len(swept_ids))
+    return len(swept_ids)
 
 
 async def list_active_runs(
@@ -566,6 +739,7 @@ def _segment_event_source(
     *,
     user_id: uuid.UUID,
     total_budget_seconds: float,
+    cancellation_token: CancellationToken | None = None,
 ) -> AsyncIterator[ChatEvent]:
     """构造一个 segment 的事件源：原样走既有 `stream_chat_events`，只多传总预算参数。
 
@@ -588,6 +762,9 @@ def _segment_event_source(
         sync_head=request.sync_head,
         permissions=request.permissions,
         total_budget_seconds=total_budget_seconds,
+        # 取消句柄透传（设计 §4.3）：executor 探到取消意图后 cancel() 中断 agent 流；
+        # 沙箱命令进程不随协程消失，取消粒度仍是分段检查点（见 execute_segment）。
+        cancellation_token=cancellation_token,
     )
 
 
@@ -620,11 +797,15 @@ async def start_segment(
         raise RunStateConflictError(await get_owned_run(run_id, user_id))
     effective_deadline = await _narrow_deadline_by_sandbox_cap(run_id, user_id, _as_aware(deadline_at))
     remaining = max(0.1, (effective_deadline - _now()).total_seconds())
+    # 取消句柄在起 segment 时建、executor 与事件源共持一份（设计 §2.3 的现成句柄）：
+    # 只有本进程的 executor 能 cancel 它，跨进程的取消意图靠 DB 权威列 + Redis 提示键传到这里。
+    cancellation_token = CancellationToken()
     event_source = _segment_event_source(
         snapshot,
         request,
         user_id=user_id,
         total_budget_seconds=remaining,
+        cancellation_token=cancellation_token,
     )
     _spawn_segment_task(
         run_id,
@@ -634,6 +815,7 @@ async def start_segment(
             event_source=event_source,
             deadline_at=effective_deadline,
             initial_seq=initial_seq,
+            cancellation_token=cancellation_token,
         ),
     )
     return await get_owned_run(run_id, user_id)
@@ -718,15 +900,23 @@ async def execute_segment(
     deadline_at: datetime,
     initial_seq: int = 0,
     check_interval: float = DEADLINE_CHECK_INTERVAL_SECONDS,
+    cancellation_token: CancellationToken | None = None,
 ) -> str:
     """跑完一个 segment：消费事件 → 写日志 → 扇观看者 → 按终态事件推 run 状态。
 
-    返回最终 run 状态（`completed`/`failed`/`waiting_approval`）。失败关闭口径（设计 §6.4）：
+    返回最终 run 状态（`completed`/`failed`/`waiting_approval`/`cancelled`）。失败关闭口径（设计 §6.4）：
     事件写不进 Redis 就中止 segment、run 判 `failed` + `error_code=event_store_unavailable`，
     不学限流降级到进程内——降级后别的进程的跟随端点是全盲的，比失败更坏。
     deadline 检查点是分片等待的每次唤醒（片长 `check_interval`，默认 2s）：到点就取消正在等的
     下一事件（shield 在任务上反复 `wait`，不能反复 `wait_for(anext)`——后者超时即取消生成器，
     现行 `_iterate_with_total_budget` 正是拿这个语义当总超时用的，见 chat_service）。
+
+    取消检查点与 deadline 检查点同一处（设计 §4.3 双查，不另起轮询）：每消费一条事件前先探
+    Redis 提示键，长工具执行期间每次分片唤醒再查 DB 的 `cancel_requested_at` 权威列（提示键只在
+    本进程提交路径上写、跨进程也写同一个键，但键写失败/已过期时 DB 兜底）。探到后先
+    `cancellation_token.cancel()` 中断 agent 流，再取消等待中的下一事件、补取消终态事件、把行
+    落 `cancelled`。分片之间正在跑的沙箱命令不会被立即掐断：协程取消不杀容器进程（既有语义），
+    取消响应里也不承诺立即停工具（快照的 `cancel_requested=true` 就是这个意思）。
     """
     loop = asyncio.get_running_loop()
     client = get_redis()
@@ -741,6 +931,8 @@ async def execute_segment(
     final_state: str | None = None
     final_error_code: str | None = None
     saw_approval = False
+    # 本段是否已探到取消意图并据此收尾：CancelledError 收尸分支据它区分「用户取消」与「进程死了」。
+    cancel_seen = False
     # 本段第一个事件就是验签失败的 error 事件 → 回等待态而不是失败（见模块常量说明）。
     first_event = True
 
@@ -801,6 +993,32 @@ async def execute_segment(
             except Exception:  # noqa: BLE001 - 收尾动作不该盖住已经定好的段结局
                 logger.debug("run %s 关闭事件源时出错（已忽略）", run_id, exc_info=True)
 
+    def signal_cancel() -> None:
+        """对 agent 流发取消信号：只中断框架侧的流，沙箱命令进程不在这一刀之内（见 docstring）。"""
+        if cancellation_token is None:
+            return
+        try:
+            cancellation_token.cancel()
+        except Exception:  # noqa: BLE001 - 信号发不出还有 pending 取消 + aclose 两道收尾
+            logger.debug("run %s 取消句柄 cancel() 失败（已忽略）", run_id, exc_info=True)
+
+    async def cancel_hinted() -> bool:
+        """Redis 提示层（设计 §4.3）：键存在即取消意图已提交（端点恒在 DB 提交后写键）。"""
+        try:
+            return bool(await client.exists(cancel_key(run_id)))
+        except Exception:  # noqa: BLE001 - 提示层读不到不假装没有：分片点还有 DB 权威兜底
+            return False
+
+    async def cancel_requested_in_db() -> bool:
+        """DB 权威层：`cancel_requested_at` 非空即已受理（跨进程的 executor 也靠这一列兜底）。"""
+        try:
+            async with async_session_maker() as session:
+                requested_at = await session.scalar(select(ChatRun.cancel_requested_at).where(ChatRun.id == run_id))
+        except Exception:  # noqa: BLE001 - 查不到意图时按「未取消」继续跑本片，下一片再查
+            warn_throttled("chat_run_state", f"run {run_id} 分片点取消意图 DB 复核失败")
+            return False
+        return requested_at is not None
+
     try:
         aiter = event_source.__aiter__()
         while True:
@@ -808,7 +1026,17 @@ async def execute_segment(
                 pending = asyncio.ensure_future(aiter.__anext__())
             done, _ = await asyncio.wait({pending}, timeout=check_interval)
             if not done:
-                # 分片唤醒：这一片没等到事件，就核对 deadline（检查点）与沙箱硬顶节流复核。
+                # 分片唤醒：这一片没等到事件，就在同一检查点核对取消意图（DB 权威）、deadline 与沙箱硬顶节流复核。
+                if await cancel_requested_in_db():
+                    # 用户意图优先于 deadline：两刀同时到时记 cancelled 而不是 timeout。
+                    cancel_seen = True
+                    signal_cancel()
+                    pending.cancel()
+                    await asyncio.gather(pending, return_exceptions=True)
+                    pending = None
+                    await append_event(StreamError(message=_CANCELLED_EVENT_MESSAGE, retryable=False))
+                    final_state, final_error_code = "cancelled", _ERROR_CODE_CANCELLED
+                    break
                 now_mono = loop.time()
                 if now_mono - last_cap_check >= SANDBOX_CAP_RECHECK_INTERVAL_SECONDS:
                     effective_deadline = await _narrow_deadline_by_sandbox_cap(run_id, user_id, effective_deadline)
@@ -830,6 +1058,15 @@ async def execute_segment(
             pending = None
             event_first = first_event
             first_event = False
+            # 每条事件落日志前探提示键（设计 §4.3「每轮先查」）：事件密集期分片点（2s 无事件才唤醒）
+            # 可能迟迟不触发，提示键让取消在下一条事件前生效。这条刚到的事件随之丢弃——它到达时
+            # 取消已受理，继续落日志再判完成/审批会与取消终态抢同一行（CAS 定序下多半是白落）。
+            if await cancel_hinted():
+                cancel_seen = True
+                signal_cancel()
+                await append_event(StreamError(message=_CANCELLED_EVENT_MESSAGE, retryable=False))
+                final_state, final_error_code = "cancelled", _ERROR_CODE_CANCELLED
+                break
             await append_event(event)
 
             if isinstance(event, ApprovalRequiredEvent):
@@ -862,18 +1099,21 @@ async def execute_segment(
             int(settings.chat_background_run_max_events),
         )
     except asyncio.CancelledError:
-        # executor 任务本身被取消（进程停机）：尽量把行判失败留痕再上抛，收尾用 shield 挡一次取消。
+        # executor 任务本身被取消（进程停机）：尽量把行留痕再上抛，收尾用 shield 挡一次取消。
+        # 若取消意图已探到（或句柄已被 cancel() 过），行落 cancelled 而不是 worker_lost——
+        # 终态要诚实地区分「用户要停」与「进程死了」（设计 §4.3 末条：标志没人消费时才判失败）。
         await cleanup_source()
+        user_cancelled = cancel_seen or (cancellation_token is not None and cancellation_token.cancelled)
         try:
             await asyncio.wait_for(
                 asyncio.shield(
                     _transition(
                         run_id,
                         from_state="running",
-                        to_state="failed",
+                        to_state="cancelled" if user_cancelled else "failed",
                         values={
                             "last_seq": seq,
-                            "error_code": _ERROR_CODE_WORKER_LOST,
+                            "error_code": _ERROR_CODE_CANCELLED if user_cancelled else _ERROR_CODE_WORKER_LOST,
                             "finished_at": _now(),
                         },
                     )
@@ -881,7 +1121,7 @@ async def execute_segment(
                 timeout=5,
             )
         except Exception:  # noqa: BLE001 - 停机路径上最后的留痕，失败也不该遮蔽取消本身
-            logger.debug("run %s 取消时判失败未写成", run_id, exc_info=True)
+            logger.debug("run %s 取消时判终态未写成", run_id, exc_info=True)
         raise
     except Exception:  # noqa: BLE001 - 事件源炸了：段结局是失败，不把异常抛给没人接的任务
         logger.exception("run %s 的 segment 事件源异常，判失败收尾", run_id)
@@ -950,6 +1190,8 @@ __all__ = [
     "RunSnapshot",
     "RunStateConflictError",
     "acquire_follower",
+    "cancel_key",
+    "cancel_run",
     "create_and_start_segment",
     "create_run_row",
     "events_key",
@@ -960,8 +1202,10 @@ __all__ = [
     "list_active_runs",
     "read_events_after",
     "release_follower",
+    "request_cancel",
     "resume_approval_segment",
     "segment_task_for",
+    "sweep_orphaned_runs_on_startup",
     "snapshot_of",
     "start_segment",
     "subscribe_run",

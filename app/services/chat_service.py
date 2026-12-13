@@ -12,6 +12,7 @@ from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, 
 from typing import Any
 from uuid import uuid4
 
+from pydantic_ai import CancellationToken
 from pydantic_ai.messages import ModelResponse
 from pydantic_ai.run import AgentRunResultEvent
 
@@ -373,6 +374,7 @@ async def stream_chat_events(
     approval_reasons: dict[str, str] | None = None,
     sync_head: int | None = None,
     total_budget_seconds: float | None = None,
+    cancellation_token: CancellationToken | None = None,
 ) -> AsyncGenerator[ChatEvent, None]:
     """产出本轮对话的聊天事件流，必以 `Done` 或 `StreamError` 收尾。
 
@@ -387,6 +389,11 @@ async def stream_chat_events(
     `total_budget_seconds` 是本轮总时长预算：`None` 沿用模块常量 `TOTAL_STREAM_BUDGET_SECONDS`
     （同步路径行为逐字不变）；后台 run 路径传「run 剩余时限」进来，否则一个 segment 内部还会
     撞 600s 墙（设计 `docs/design/background-runs.md` §5.2 的 segment 内预算参数化）。
+
+    `cancellation_token` 是后台 run 取消的进程内句柄（设计 §4.3）：`None` 时不传给框架，
+    同步路径行为不变；执行器探到取消意图后调 `cancel()`，agent 流随即中断——但沙箱里已在跑的
+    命令进程不会随协程消失（`app/services/sandbox/base.py` 的注释），取消的粒度是分段检查点，
+    不是立即掐断工具（见 `chat_run_service.execute_segment`）。
     """
     seen_clarification_ids: set[str] = set()
     model_name = snapshot.key
@@ -859,6 +866,8 @@ async def stream_chat_events(
                         deferred_tool_results=resume_results,
                         # 本会话的授权集合：审批闸门按它决定跳过还是拦下工具调用。
                         deps=run_deps,
+                        # 取消句柄（后台 run）：None 即框架默认行为，同步路径不变。
+                        cancellation_token=cancellation_token,
                     ) as stream:
                         async for event in _iterate_with_total_budget(stream, remaining):
                             # 刷新必须在终态事件之前：它被下面 continue 掉，若排在最前面会漏报切换、

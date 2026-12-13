@@ -16,7 +16,8 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
-from app.db import SandboxCommand, SandboxLease
+from app.db import ChatRun, SandboxCommand, SandboxLease
+from app.db.models.chat_run import CHAT_RUN_ACTIVE_STATES
 from app.services.sandbox.base import (
     SandboxCapacityError,
     SandboxError,
@@ -297,10 +298,22 @@ async def find_destroyable(
     """回收候选集：`ready`/`paused`/`destroy_failed`/`destroying` 中到期或空闲过久的租约。
     只给候选，不是「该杀的」：心跳在 Redis，调用方必须逐个用 `heartbeat_alive` 复核后再销毁。
 
-    TODO（二期，设计 `docs/design/background-runs.md` §5.3/§8）：排除 `user_id` 在 `chat_run`
-    有 `queued/running/waiting_approval` 行的租约出空闲回收候选集（硬 TTL 除外）——后台 run
-    期间用户关了页就没有心跳、审批等待期必然超过空闲阈值，没这道排除开关打开时沙箱会被
-    中途回收、run 里的工具随即走既有降级。一期只在这里留标记，不改候选语义。
+    在途 run 排除（设计 `docs/design/background-runs.md` §5.3，二期落地）：灰度开关开启时，
+    `user_id` 在 `chat_run` 有在途状态行且 `deadline_at > now` 的租约整条退出候选集——后台 run
+    期间用户关了页就没有心跳、审批等待期必然超过空闲阈值、模型长推理的跨步间隙也可能超过空闲
+    阈值，靠心跳/活动时间在这里都会误拆正在被任务等着的机器。排除做在候选查询层（NOT EXISTS
+    子查询）而不是 reaper 循环里逐条过滤：与 tombstone 回收按服务端时刻判据同一风格，且候选数、
+    日志口径都不被污染。在途状态集与部分唯一索引谓词逐字对齐（`CHAT_RUN_ACTIVE_STATES`：
+    queued/running/waiting_approval/paused）；叠加 `deadline_at > now` 是因为在途行过了硬 deadline
+    本就该让路——executor 分片点会把行推向终态，残留行等启动清扫。
+
+    双时钟关系（写明，免得下次读代码的人以为排除能延长机器寿命）：硬 TTL 候选同样被这条排除
+    拦下，但这只是**不让 reaper 先拆**——provider 侧建机时就用 `sandbox_hard_ttl_seconds` 当超时，
+    到点仍会真杀机器，排除不回拨那只钟。run 侧的一期双 cap 已按此对齐：executor 在 segment
+    启动、每批回写与分片节流复核时把 `deadline_at` 收窄到租约的 `hard_expires_at`（只窄不宽），
+    所以 cap 生效后 `deadline_at > now` 蕴含机器还没到硬顶，硬 TTL 候选与本排除的实际重叠仅剩
+    cap 复核节流窗（10s 量级）的滞后窗口。开关关闭时本条件整体不进查询（见下面闸门），候选
+    语义与灰度前逐字一致。
     """
     now = now or datetime.now(timezone.utc)
     idle = settings.sandbox_idle_seconds if idle_seconds is None else idle_seconds
@@ -308,29 +321,45 @@ async def find_destroyable(
     # `destroying` 的重试门槛要比「120s 打包 + 200MB 读回」宽松，又不能宽到硬杀后一直占着容量位。
     destroying_before = now - timedelta(seconds=DESTROYING_STALE_SECONDS)
 
-    rows = await session.scalars(
-        select(SandboxLease)
-        .where(
-            SandboxLease.state.in_((STATE_READY, STATE_PAUSED, STATE_DESTROY_FAILED, STATE_DESTROYING)),
-            # `destroying` 的判据必须与另外三种互斥：通用的空闲分支对它几乎必然成立，
-            # age 门槛会被直接绕过，所以两类分开写。
-            or_(
-                and_(
-                    SandboxLease.state != STATE_DESTROYING,
-                    or_(
-                        SandboxLease.hard_expires_at < now,
-                        # coalesce：`last_activity` 为空表示还没跑过命令，那就从创建起算空闲。
-                        func.coalesce(SandboxLease.last_activity, SandboxLease.created_at) < idle_before,
-                    ),
-                ),
-                and_(
-                    SandboxLease.state == STATE_DESTROYING,
-                    # 没有 `destroying_since` 的旧数据按 `created_at` 兜底：宁可晚点重试，
-                    # 也别让它永久占着容量位。
-                    func.coalesce(SandboxLease.destroying_since, SandboxLease.created_at) < destroying_before,
+    conditions = [
+        SandboxLease.state.in_((STATE_READY, STATE_PAUSED, STATE_DESTROY_FAILED, STATE_DESTROYING)),
+        # `destroying` 的判据必须与另外三种互斥：通用的空闲分支对它几乎必然成立，
+        # age 门槛会被直接绕过，所以两类分开写。
+        or_(
+            and_(
+                SandboxLease.state != STATE_DESTROYING,
+                or_(
+                    SandboxLease.hard_expires_at < now,
+                    # coalesce：`last_activity` 为空表示还没跑过命令，那就从创建起算空闲。
+                    func.coalesce(SandboxLease.last_activity, SandboxLease.created_at) < idle_before,
                 ),
             ),
+            and_(
+                SandboxLease.state == STATE_DESTROYING,
+                # 没有 `destroying_since` 的旧数据按 `created_at` 兜底：宁可晚点重试，
+                # 也别让它永久占着容量位。
+                func.coalesce(SandboxLease.destroying_since, SandboxLease.created_at) < destroying_before,
+            ),
+        ),
+    ]
+    if settings.chat_background_runs_enabled:
+        # 开关关时条件整体不出现在这里（不是「条件成立但子查询查空」）：关时查询形状与灰度前
+        # 逐字一致，灰度回滚不需要再动回收路径。开时同一条 NOT EXISTS 拦全部候选原因（见 docstring
+        # 的双时钟说明）——reaper 循环里不逐条过滤，候选集出口即终局。
+        active_run_exists = (
+            select(1)
+            .where(
+                ChatRun.user_id == SandboxLease.user_id,
+                ChatRun.state.in_(CHAT_RUN_ACTIVE_STATES),
+                ChatRun.deadline_at > now,
+            )
+            .exists()
         )
+        conditions.append(~active_run_exists)
+
+    rows = await session.scalars(
+        select(SandboxLease)
+        .where(*conditions)
         # 先到期的先回收：候选数受节点池容量约束，不发 limit 也不会失控。
         .order_by(SandboxLease.hard_expires_at)
     )

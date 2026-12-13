@@ -3,7 +3,14 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { TRANSPORT_INCOMPLETE, type ChatEvent } from '../types'
 import { CONNECT_TIMEOUT_MESSAGE } from './api'
 import { API_BASE_URL } from './constants'
-import { IDLE_TIMEOUT_MS, MAX_FRAME_CHARS, PRE_HEADER_TIMEOUT_MS, streamChat, streamRunEvents } from './chat-transport'
+import {
+  IDLE_TIMEOUT_MS,
+  MAX_FRAME_CHARS,
+  PRE_HEADER_TIMEOUT_MS,
+  cancelChatRun,
+  streamChat,
+  streamRunEvents,
+} from './chat-transport'
 import { describeConnectionFailure } from './connection-failure'
 
 const encoder = new TextEncoder()
@@ -1007,5 +1014,37 @@ describe('后台 run 灰度路径（响应头 run_id / 帧 seq / 续看）', () 
       types.push(event.type)
     }
     expect(types).toEqual(['approval_required'])
+  })
+
+  it('cancelChatRun 向取消端点 POST 并回快照（已受理语义在快照里）', async () => {
+    const fetchMock = stubFetch({
+      json: async () => ({
+        run_id: 'run_cancel1',
+        state: 'running',
+        segment_no: 1,
+        last_seq: 3,
+        cancel_requested: true,
+        error_code: null,
+      }),
+    })
+
+    const snapshot = await cancelChatRun('run_cancel1')
+
+    expect(String(fetchMock.mock.calls[0]?.[0])).toContain('/api/chat/runs/run_cancel1/cancel')
+    expect(fetchMock.mock.calls[0]?.[1]).toMatchObject({ method: 'POST' })
+    expect(snapshot).toMatchObject({ state: 'running', cancel_requested: true })
+  })
+
+  it('cancelChatRun 失败（非 2xx / 断网）回 null，不把停止动作变成抛错', async () => {
+    stubFetch({ ok: false, status: 404 })
+    await expect(cancelChatRun('run_missing')).resolves.toBeNull()
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => {
+        throw new Error('network down')
+      }),
+    )
+    await expect(cancelChatRun('run_cancel1')).resolves.toBeNull()
   })
 })

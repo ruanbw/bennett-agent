@@ -127,6 +127,8 @@ mark_destroyed   →  落终态
 
 候选集只给「可能该杀的」，调用方必须逐个复核心跳后再动手。心跳在 Redis、候选在数据库，两处时钟不共用一个 `now`，所以回收原因随候选一起返回（`DestroyCandidate.reason`），不在判定时重算——重算会让归因写错。
 
+后台 run 灰度开启时，候选查询层还多一道排除（`find_destroyable` 的 NOT EXISTS 子查询）：`user_id` 在 `chat_run` 有在途行（queued/running/waiting_approval/paused）且未过 run deadline 的租约整条退出候选集——用户关了页没有心跳、审批等待与模型长推理的间隙都可能超过空闲阈值，机器不能在任务还等着它时被判空闲回收。双时钟关系：这只是不让 reaper 先拆，provider 侧硬顶超时到点仍真杀机器（排除不延长寿命）；run deadline 已被双 cap 收窄到 `hard_expires_at`，两口径一致。灰度关闭时该条件整体不进查询，候选语义与从前一致。
+
 回收原因：`idle` / `hard_ttl` / `session_deleted` / `user_banned` / `user_reset` / `error`。其中 `session_deleted` 目前是保留取值：会话被删不会单独拆机器，因为机器按用户分，删一个会话不等于用户不用了。
 
 同一轮还会扫 `provisioning` 超过 `sandbox_idle_seconds` 的残留行（控制面在建机中途被硬杀），把它们标成 `destroy_failed` 并告警——机器可能已经建出来了，但只有 provider 知道，所以不猜着销毁，留给人工核对。

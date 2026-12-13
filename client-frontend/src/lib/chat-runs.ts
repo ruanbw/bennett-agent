@@ -46,7 +46,7 @@ import {
   settleRunningToolCalls,
 } from './chat-store';
 import { ChatRequestError } from './chat-request-error';
-import { fetchChatRunSnapshot, streamChat, streamRunEvents } from './chat-transport';
+import { cancelChatRun, fetchChatRunSnapshot, streamChat, streamRunEvents } from './chat-transport';
 import { getSyncHead } from './sync/engine';
 import { describeConnectionFailure } from './connection-failure';
 import { notify } from './toast';
@@ -128,6 +128,35 @@ export function abortAllRuns(): void {
   for (const sessionId of activeSessionIds()) {
     abortRun(sessionId);
   }
+}
+
+/**
+ * 用户点「停止」（含 Esc / assistant-ui 的 onCancel）的编排入口。
+ *
+ * 灰度开启且本轮已绑服务端 run（`serverRunId` 非空，响应头回填过）时，停止语义是
+ * 「请求服务端取消」而不再是「断开连接就等于终止」：先等取消端点回快照（受理确认，
+ * `cancel_requested=true`；在跑的单条工具调用不会被立即掐断，这是响应已声明的粒度），
+ * 再 abort 本地控制器摘掉观看连接——顺序反过来，本地收尾会先把 run 标成已停止，
+ * 而服务端 run 在灰度路径下根本不知道用户停过，还会在后台把整轮跑完。取消调不通
+ * （网络/开关刚关）时照样 abort：本地「停下来不看」是底线，服务端意图以 DB 为准、
+ * 调通的那一次才算数，失败只进日志。
+ *
+ * 收尾形态走既有终态渲染：本地 abort 让 `executeRun` 按 AbortError 收尾（stopped 落库），
+ * 消息区按既有 `aborted` 分支出「已停止」状态行，不为取消另造一套终态 UI。开关关闭时
+ * `serverRunId` 恒为 null，本函数退化成原 `abortRun` 纯断开语义，逐字不变。
+ * 与 `abortChatRun` 的分工：会话删除、登出走纯 abort（登出按设计不取消服务端 run；
+ * 删会话同理不在本函数语义内），只有「停止生成」这一个用户动作走这里。
+ */
+export async function stopChatRun(sessionId: string): Promise<void> {
+  const run = getRun(sessionId);
+  if (!run || run.finished) return;
+  if (run.serverRunId) {
+    const snapshot = await cancelChatRun(run.serverRunId);
+    if (!snapshot) {
+      console.warn('后台 run 取消请求未获确认，仍按本地停止收尾（服务端意图未落库）:', run.serverRunId);
+    }
+  }
+  abortRun(sessionId);
 }
 
 /**

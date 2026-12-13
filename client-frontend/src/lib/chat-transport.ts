@@ -524,6 +524,9 @@ export interface ChatRunSnapshot {
   state: string;
   segment_no: number;
   last_seq: number;
+  /** 取消已受理（状态仍在途、`cancel_requested` 为真）：run 将收尾，不承诺在跑工具立即停。 */
+  cancel_requested?: boolean;
+  error_code?: string | null;
 }
 
 /**
@@ -533,6 +536,24 @@ export interface ChatRunSnapshot {
 export async function fetchChatRunSnapshot(runId: string, signal?: AbortSignal): Promise<ChatRunSnapshot | null> {
   try {
     const response = await apiFetch(`/api/chat/runs/${encodeURIComponent(runId)}`, { signal });
+    if (!response.ok) return null;
+    return (await response.json()) as ChatRunSnapshot;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 请求取消一个后台 run：`POST /api/chat/runs/{id}/cancel`，回快照。
+ *
+ * 这是「已受理」的确认而不是「已停下」的承诺：快照 state 仍在途、`cancel_requested=true`
+ * 就是受理完成（执行器在分片检查点收尾）；已终态时回当前状态快照（幂等）。任何失败都回
+ * null——停止动作先调它再断本地跟随时，调不通也得让用户能停下观看（服务端 run 的命运
+ * 归 DB 里的取消意图，不归这一条请求的成败），日志口径在调用方。
+ */
+export async function cancelChatRun(runId: string): Promise<ChatRunSnapshot | null> {
+  try {
+    const response = await apiFetch(`/api/chat/runs/${encodeURIComponent(runId)}/cancel`, { method: 'POST' });
     if (!response.ok) return null;
     return (await response.json()) as ChatRunSnapshot;
   } catch {
