@@ -7,6 +7,7 @@ import asyncio
 import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from typing import Any
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
@@ -484,6 +485,52 @@ def _install_unhandled_error_handler(app: FastAPI) -> None:
         )
 
 
+class UnhandledErrorMiddleware:
+    """在 CORS / 安全头内侧兜住未捕获异常，返回与 `_install_unhandled_error_handler` 同形状的 500。
+
+    为什么不能只靠 FastAPI 的 `@app.exception_handler(Exception)`：它被装进最外层的
+    `ServerErrorMiddleware`，500 由那里直接 `send`，绕过 CORS 与安全头。跨域部署时浏览器
+    只看到一个 `Failed to fetch`，读不到 `error_id`，也分不清 500 与断网。
+
+    位置必须在 CORS 内侧（注册顺序比 CORS 早）：响应仍会经过 CORS 与安全头中间件。
+    """
+
+    def __init__(self, app: Any) -> None:  # noqa: ANN401 - ASGI app
+        self.app = app
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:  # noqa: ANN401
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        started = False
+
+        async def send_wrapper(message: dict[str, Any]) -> None:
+            nonlocal started
+            if message["type"] == "http.response.start":
+                started = True
+            await send(message)
+
+        try:
+            await self.app(scope, receive, send_wrapper)
+        except Exception:
+            if started:
+                # SSE / 流式响应已经发出 200：只能交给最外层记录并断开，不能再写第二个响应。
+                raise
+            from fastapi.responses import JSONResponse
+
+            error_id = (scope.get("state") or {}).get("request_id") or "-"
+            logger.exception("未处理异常 (error_id=%s, path=%s)", error_id, scope.get("path", ""))
+            response = JSONResponse(
+                status_code=500,
+                content={
+                    "detail": f"服务器内部错误，请重试（错误编号 {error_id}）",
+                    "error_id": error_id,
+                },
+            )
+            await response(scope, receive, send)
+
+
 def create_app() -> FastAPI:
     docs_enabled = _api_docs_enabled()
     app = FastAPI(
@@ -504,6 +551,8 @@ def create_app() -> FastAPI:
 
     _install_cookie_security_scheme(app)
     _install_unhandled_error_handler(app)
+    # 注册在 CORS/安全头之前 = 位于它们内侧：500 也会带 CORS 与安全头。
+    app.add_middleware(UnhandledErrorMiddleware)
 
     cors_origins = settings.get_cors_origins()
     if settings.cors_allow_credentials and "*" in cors_origins:

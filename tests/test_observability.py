@@ -581,3 +581,44 @@ def test_unhandled_exception_is_counted_as_5xx_not_none():
         assert metrics.counter_value(HTTP_REQUESTS_TOTAL, method="GET", route="/boom", status="none") == 0.0
     finally:
         metrics.reset()
+
+
+def test_500_keeps_cors_and_security_headers_for_cross_origin_clients():
+    """500 由最外层 ServerErrorMiddleware 生成时会绕过 CORS 与安全头。
+
+    跨域部署下浏览器把它变成 `Failed to fetch`：前端分不清 500 与断网，也读不到
+    `error_id`。异常捕获必须在 CORS 内侧。
+    """
+    from fastapi import FastAPI
+    from fastapi.middleware.cors import CORSMiddleware
+    from fastapi.testclient import TestClient
+
+    from app.middleware import SecurityHeadersMiddleware
+    from app.observability import REQUEST_ID_HEADER, RequestContextMiddleware
+    from app.server import UnhandledErrorMiddleware
+
+    app = FastAPI()
+    # 注册顺序：后注册的更外层；Unhandled 在 CORS 内侧。
+    app.add_middleware(UnhandledErrorMiddleware)
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=["https://app.test"],
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+    app.add_middleware(RequestContextMiddleware)
+    app.add_middleware(SecurityHeadersMiddleware)
+
+    @app.get("/api/boom")
+    async def boom() -> None:
+        raise RuntimeError("boom")
+
+    client = TestClient(app, raise_server_exceptions=False)
+    response = client.get("/api/boom", headers={"Origin": "https://app.test"})
+
+    assert response.status_code == 500
+    assert response.headers["access-control-allow-origin"] == "https://app.test"
+    assert response.headers["x-content-type-options"] == "nosniff"
+    assert response.headers["cache-control"] == "no-store"
+    assert response.headers[REQUEST_ID_HEADER] == response.json()["error_id"]
