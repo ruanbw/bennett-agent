@@ -56,11 +56,23 @@ async def db_factory(monkeypatch, tmp_path):
     用文件库不用内存库：内存库 + 连接池在多会话交错事务下会出现「UPDATE 报影响了行、
     commit 后回读还是旧值」的假象（连接复用与事务边界的组合问题），文件库走真实的
     连接池 + 提交可见性，与真 PG 的会话语义一致。"""
+    from sqlalchemy import text
+
     engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path}/runs.db")
     async with engine.begin() as conn:
         await conn.run_sync(lambda sync_conn: User.__table__.create(sync_conn))
         await conn.run_sync(lambda sync_conn: ChatRun.__table__.create(sync_conn))
         await conn.run_sync(lambda sync_conn: SandboxLease.__table__.create(sync_conn))
+        # 模型上的 Index 只声明了 postgresql_where，sqlite 会退化成「每用户唯一」的全量索引，
+        # 终态行也占名额——按在途状态集重建部分索引，才测得出真库「终态不占名额」的语义。
+        await conn.execute(text("DROP INDEX ux_chat_run_one_active_per_user"))
+        active_states = ", ".join(f"'{state}'" for state in CHAT_RUN_ACTIVE_STATES)
+        await conn.execute(
+            text(
+                "CREATE UNIQUE INDEX ux_chat_run_one_active_per_user ON chat_run (user_id) "
+                f"WHERE state IN ({active_states})"
+            )
+        )
     factory = async_sessionmaker(engine, expire_on_commit=False)
     monkeypatch.setattr(runs, "async_session_maker", factory)
     await get_redis().flushdb()
@@ -424,6 +436,76 @@ async def test_second_active_run_rejected_by_unique_index(db_factory):
         user_id=other_id, conversation_id="sess_c", model_key="test/model", client_message_id=None
     )
     assert other.run_id != first.run_id
+
+
+async def test_stale_waiting_run_reclaimed_on_create(db_factory, monkeypatch):
+    """建新 run 前抢回过期审批行：审批回执已过期且一期没有 `paused → running` 续跑路径，
+    留在 `waiting_approval` 只会永久挡住该用户，故直接判 failed/approval_expired，新 run 入队。"""
+    monkeypatch.setattr(settings, "approval_token_ttl_seconds", 60)
+    user_id = uuid.uuid4()
+    await _seed_user(db_factory, user_id)
+    waiting = await _make_waiting_run(db_factory, monkeypatch, user_id)
+
+    # 回拨到回执窗外（真实路径上 updated_at 记的就是转入 waiting 的时刻）
+    async with db_factory() as session:
+        from sqlalchemy import update
+
+        await session.execute(
+            update(ChatRun)
+            .where(ChatRun.id == waiting.run_id)
+            .values(updated_at=runs._now() - runs.timedelta(seconds=120))
+        )
+        await session.commit()
+
+    created = await runs.create_run_row(
+        user_id=user_id, conversation_id="sess_new", model_key="test/model", client_message_id=None
+    )
+    assert created.state == "queued"
+
+    old = await runs.get_owned_run(waiting.run_id, user_id)
+    assert old.state == "failed"
+    assert old.error_code == "approval_expired"
+    assert old.finished_at is not None
+
+
+async def test_fresh_waiting_run_still_rejects_new_run(db_factory, monkeypatch):
+    """回执窗内的 waiting 行仍占在途名额：建新 run 照旧抛冲突，create 路径的清扫不抢跑。"""
+    monkeypatch.setattr(settings, "approval_token_ttl_seconds", 60)
+    user_id = uuid.uuid4()
+    await _seed_user(db_factory, user_id)
+    waiting = await _make_waiting_run(db_factory, monkeypatch, user_id)
+
+    with pytest.raises(runs.ActiveRunConflictError) as exc_info:
+        await runs.create_run_row(
+            user_id=user_id, conversation_id="sess_new", model_key="test/model", client_message_id=None
+        )
+    assert exc_info.value.active is not None
+    assert exc_info.value.active.run_id == waiting.run_id
+
+    kept = await runs.get_owned_run(waiting.run_id, user_id)
+    assert kept.state == "waiting_approval"
+
+
+async def test_stale_paused_run_still_failed_on_create(db_factory, monkeypatch):
+    """先前的 paused 行照旧由 `_fail_stale_paused` 清扫：又过一个回执窗后建新 run 成功。"""
+    monkeypatch.setattr(settings, "approval_token_ttl_seconds", 60)
+    user_id = uuid.uuid4()
+    await _seed_user(db_factory, user_id)
+    paused_id = await _seed_run_row(
+        db_factory,
+        user_id,
+        "paused",
+        updated_at=runs._now() - runs.timedelta(seconds=120),
+    )
+
+    created = await runs.create_run_row(
+        user_id=user_id, conversation_id="sess_new", model_key="test/model", client_message_id=None
+    )
+    assert created.state == "queued"
+
+    old = await runs.get_owned_run(paused_id, user_id)
+    assert old.state == "failed"
+    assert old.error_code == "approval_expired"
 
 
 async def test_owned_run_double_check_uniform_for_other_user(db_factory):

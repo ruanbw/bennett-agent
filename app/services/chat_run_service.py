@@ -529,6 +529,33 @@ async def _expire_waiting_approval_if_stale(
     return result.rowcount == 1
 
 
+async def _reclaim_stale_waiting_approval(
+    session: Any,  # noqa: ANN401
+    user_id: uuid.UUID,
+    *,
+    now: datetime,
+) -> None:
+    """建新 run 前抢回占着唯一名额的过期审批行：审批回执已过期，且一期没有
+    `paused → running` 的续跑路径，留在 `waiting_approval` 只会一直挡住该用户，故直接判
+    终态 `failed`（`approval_expired`）。新 run 明确需要名额，不再等读路径那个额外的
+    `paused` 窗口；读路径的 `waiting_approval → paused` 行为保持不变。"""
+    stale_before = now - timedelta(seconds=int(settings.approval_token_ttl_seconds))
+    await session.execute(
+        update(ChatRun)
+        .where(
+            ChatRun.user_id == user_id,
+            ChatRun.state == "waiting_approval",
+            ChatRun.updated_at <= stale_before,
+        )
+        .values(
+            state="failed",
+            updated_at=now,
+            finished_at=now,
+            error_code=_ERROR_CODE_APPROVAL_EXPIRED,
+        )
+    )
+
+
 async def _fail_stale_paused(session: Any, user_id: uuid.UUID, *, now: datetime) -> None:  # noqa: ANN401
     """建新 run 前的机会式清扫：停在 `paused` 且又过了一个回执窗的 run 已无任何续跑可能，
     按设计 §3.2 的 `paused → failed`（恢复窗口过期）判终态，腾出每用户一个在途的名额。
@@ -924,6 +951,7 @@ async def create_run_row(
     )
     try:
         async with async_session_maker() as session:
+            await _reclaim_stale_waiting_approval(session, user_id, now=now)
             await _fail_stale_paused(session, user_id, now=now)
             session.add(row)
             await session.flush()
