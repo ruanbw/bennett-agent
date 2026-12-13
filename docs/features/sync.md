@@ -47,7 +47,7 @@ description: IndexedDB 本地优先 + 服务端权威日志的同步协议：行
 
 `POST /api/sync/push` 一次提交会话行与消息行。服务端逐行判定，整批不会因为某一行坏掉而失败。
 
-写入走 PostgreSQL 的 `INSERT ... ON CONFLICT DO UPDATE ... RETURNING`，条件是 `(user_id = 当前用户) AND (client_rev <= 本次修订号)`。语义：
+写入走 PostgreSQL 的 `INSERT ... ON CONFLICT DO UPDATE ... RETURNING`，条件是 `(user_id = 当前用户) AND (client_rev <= 本次修订号)`。判定仍逐行在内存里做（拒绝原因、配额、墓碑与纯重放短路都不变），通过判定的行收集后，会话与消息各用一条多值 `INSERT ... ON CONFLICT DO UPDATE ... RETURNING` 一次写入（更新取每行自己的 `excluded.*`），`RETURNING` 没返回的行按 `not_owned` 还原成拒绝。语义：
 
 | 情况 | 结果 |
 | --- | --- |

@@ -449,27 +449,90 @@ def test_tombstone_clock_comes_from_the_server_not_from_the_client():
     一条刚写下的墓碑立刻过期被回收，删除信号对其它设备永久丢失（删掉的会话在别的设备上复活）。
     """
     row = conversation("sess_a", deleted=True, created_at=0, updated_at=0)
-    statement = sync_service._conversation_upsert(uuid.uuid4(), row, 7)  # noqa: SLF001
+    statement = sync_service._conversation_upsert(uuid.uuid4(), [(row, 7)])  # noqa: SLF001
     sql = _compiled(statement)
 
     # 插入即墓碑：取服务端 now()。
     assert "tombstoned_at" in sql
     assert "now()" in sql
-    # 冲突分支只在 deleted false→true 时写 now()；已是墓碑则保留原值（重复推送不能续期）。
-    assert "tombstoned_at = CASE WHEN (conversation.deleted IS false) THEN now()" in sql
-    assert "ELSE coalesce(conversation.tombstoned_at, now()) END" in sql
-    # 客户端时间戳照样只是两列展示值，不参与墓碑时刻。
-    assert statement.compile(dialect=postgresql.dialect()).params["created_at"] == 0
+    # 冲突分支只在 excluded.deleted（本次推送是删除）且库里原行 deleted false→true 时写 now()；
+    # 已是墓碑则保留原值（重复推送不能续期）。批量语句里两个条件都必须在场。
+    assert (
+        "tombstoned_at = CASE WHEN (excluded.deleted IS true) "
+        "THEN CASE WHEN (conversation.deleted IS false) THEN now()" in sql
+    )
+    assert "ELSE coalesce(conversation.tombstoned_at, now()) END ELSE conversation.tombstoned_at END" in sql
+    # 客户端时间戳照样只是两列展示值，不参与墓碑时刻（批量 VALUES 的参数带行后缀）。
+    assert statement.compile(dialect=postgresql.dialect()).params["created_at_m0"] == 0
 
 
 def test_live_conversation_is_never_stamped_as_a_tombstone():
-    """没删的会话不许带墓碑时刻：带上了就会被回收逻辑当成一条墓碑。"""
+    """没删的会话不许带墓碑时刻：带上了就会被回收逻辑当成一条墓碑。
+
+    批量 upsert 是一条共用语句，`now()` 字面上会出现——但被 `excluded.deleted IS true`
+    守着，活行走 ELSE 支保持原值；插入分支的 `tombstoned_at` 绑定的是 NULL。
+    """
     row = conversation("sess_a", deleted=False, created_at=0, updated_at=0)
+    statement = sync_service._conversation_upsert(uuid.uuid4(), [(row, 7)])  # noqa: SLF001
 
-    sql = _compiled(sync_service._conversation_upsert(uuid.uuid4(), row, 7))  # noqa: SLF001
+    sql = _compiled(statement)
 
-    assert "then now()" not in sql.lower()
-    assert "tombstoned_at = CASE" not in sql
+    assert statement.compile(dialect=postgresql.dialect()).params["tombstoned_at_m0"] is None
+    assert "CASE WHEN (excluded.deleted IS true) THEN CASE WHEN (conversation.deleted IS false) THEN now()" in sql
+    assert "ELSE conversation.tombstoned_at END" in sql
+
+
+def test_batch_conversation_upsert_writes_many_rows_with_per_row_excluded_values():
+    """一条多值语句写多行：每行取自己的 excluded 值，WHERE 按行比较 client_rev。
+
+    这是逐行版批量化后最容易写错的形状：`set_` 若绑死某一行的 Python 值，
+    第二行起就会被写成第一行的内容；`WHERE` 若拿固定修订号比较，其余行会被误拒。
+    """
+    rows = [
+        (conversation("sess_a", deleted=True, client_rev=2), 11),
+        (conversation("sess_b", client_rev=5, title="第二行"), 12),
+    ]
+
+    statement = sync_service._conversation_upsert(uuid.uuid4(), rows)  # noqa: SLF001
+    sql = _compiled(statement)
+    params = statement.compile(dialect=postgresql.dialect()).params
+
+    # 一条语句、两组 VALUES、每行各自的版本/修订号/墓碑标记。
+    assert "ON CONFLICT (id) DO UPDATE" in sql
+    assert "(%(id_m0)s" in sql and "(%(id_m1)s" in sql
+    assert params["version_m0"] == 11 and params["version_m1"] == 12
+    assert params["client_rev_m0"] == 2 and params["client_rev_m1"] == 5
+    assert params["deleted_m0"] is True and params["deleted_m1"] is False
+    # 更新取 excluded（每行自己的 VALUES），不是绑死某个 Python 值。
+    assert "title = excluded.title" in sql
+    assert "version = excluded.version" in sql
+    # WHERE 逐行比较：与库里原行比的是这一行自己的 client_rev。
+    assert "conversation.client_rev <= excluded.client_rev" in sql
+    assert "RETURNING conversation.id" in sql
+
+
+def test_batch_message_upsert_uses_excluded_values_and_never_updates_seq():
+    """消息批量 upsert 与会话行同形状，但 `seq`（插入时定死的顺序号）不进更新集。"""
+    rows = [
+        (message("msg_1", "sess_a"), 3, 9),
+        (message("msg_2", "sess_a"), 4, 10),
+    ]
+
+    statement = sync_service._message_upsert(uuid.uuid4(), rows)  # noqa: SLF001
+    sql = _compiled(statement)
+    params = statement.compile(dialect=postgresql.dialect()).params
+    update_part = sql.split("DO UPDATE SET", 1)[1]
+
+    assert "ON CONFLICT (id) DO UPDATE" in sql
+    assert "(%(id_m0)s" in sql and "(%(id_m1)s" in sql
+    assert params["seq_m0"] == 3 and params["seq_m1"] == 4
+    assert params["version_m0"] == 9 and params["version_m1"] == 10
+    assert "payload = excluded.payload" in update_part
+    assert "version = excluded.version" in update_part
+    # seq 只在插入 VALUES 里出现，冲突更新不许动它（否则流式消息会跳位）。
+    assert "seq = excluded.seq" not in update_part
+    assert "message.client_rev <= excluded.client_rev" in sql
+    assert "RETURNING message.id" in sql
 
 
 class _PurgeStatement:
@@ -673,7 +736,7 @@ async def test_cleanup_of_a_fresh_tombstone_with_an_old_client_timestamp_deletes
     factory = _patch_purge(monkeypatch, _PurgeFactory([]))
     now = datetime(2026, 11, 2, 12, 0, tzinfo=timezone.utc)
     row = conversation("sess_a", deleted=True, created_at=0, updated_at=0)
-    upsert_sql = _compiled(sync_service._conversation_upsert(uuid.uuid4(), row, 1))  # noqa: SLF001
+    upsert_sql = _compiled(sync_service._conversation_upsert(uuid.uuid4(), [(row, 1)]))  # noqa: SLF001
 
     purged = await maintenance.cleanup_sync_tombstones(30, now=now)
 

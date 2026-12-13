@@ -455,60 +455,112 @@ async def _lock_user(session: AsyncSession, user_id: uuid.UUID) -> None:
     )
 
 
-def _conversation_upsert(user_id: uuid.UUID, row: ConversationIn, version: int):
-    """会话行的幂等 upsert（`ON CONFLICT (id) DO UPDATE`）。
+def _conversation_upsert(user_id: uuid.UUID, rows: Sequence[tuple[ConversationIn, int]]):
+    """会话行的批量幂等 upsert（多行 `INSERT ... ON CONFLICT (id) DO UPDATE`）。
+
+    `rows` 是已通过全部内存判定的 `(行, 服务端版本号)`，id 在批内唯一（调用方已去重）。
+    冲突更新取 `excluded.*`（每行自己那份 VALUES），`WHERE` 的修订号比较也用
+    `excluded.client_rev` 而不是某个固定行——这正是逐行版在每行上各用一次的同一条语义，
+    批量只是把 N 次往返压成一条语句。`RETURNING id` 的集合就是实际写入的集合：
+    被 `WHERE` 过滤掉的行不在里面，调用方据此把它们还原成 `not_owned` 拒绝。
 
     墓碑时刻 `tombstoned_at` 只由服务端时钟写，且只在 `deleted` **false→true** 那一次写：
     - 插入即墓碑（离线期间「新建又删除」）也算一次删除，取 `now()`；
-    - 冲突分支用 `CASE WHEN conversation.deleted = false THEN now() ELSE 老值 END`：SQL 里的
+    - 冲突分支用 `CASE WHEN excluded.deleted THEN (CASE WHEN conversation.deleted = false
+      THEN now() ELSE 老值 END) ELSE conversation.tombstoned_at END`：SQL 里的
       `conversation.deleted` 是**更新前**那一行，所以重复推同一条墓碑（重试拼接的批次、或客户端
-      故意反复推送）不会续期。若能续期，客户端只要一直推就能把墓碑永久钉住，回收永远不生效；
+      故意反复推送）不会续期。若能续期，客户端只要一直推就能把墓碑永久钉住，回收永远不生效。
+      非墓碑行走 ELSE 支、保持原值（等价于逐行版「不写这一列」）：活行本来就没有墓碑时刻，
+      绝不会被这条语句盖上 `now()`；
     - 绝不采用 `row.created_at / row.updated_at`：那是客户端可控的，填 1970 就能让一条刚写下的
       墓碑立刻满足回收条件，删除信号对其它设备就永久丢了。
 
     抽成函数是为了能被单测直接编译成 SQL 检查（`tests/test_sync.py` 里锁这条语义）。
     """
-    updates: dict[str, object] = {
-        "title": row.title,
-        "model": row.model,
-        "reasoning_effort": row.reasoning_effort,
-        "is_pinned": row.is_pinned,
-        "deleted": row.deleted,
-        "client_rev": row.client_rev,
-        "version": version,
-        "updated_at": row.updated_at,
-    }
-    if row.deleted:
-        updates["tombstoned_at"] = case(
-            (Conversation.deleted.is_(False), func.now()),
-            # 兼容历史行（升级回填之外、或由旧版本服务端写入的墓碑）：NULL 会让它永远不被回收，
-            # 顺手补一次服务端时刻，仍然是 now()。
-            else_=func.coalesce(Conversation.tombstoned_at, func.now()),
-        )
-    return (
-        pg_insert(Conversation)
-        .values(
-            id=row.id,
-            user_id=user_id,
-            title=row.title,
-            model=row.model,
-            reasoning_effort=row.reasoning_effort,
-            is_pinned=row.is_pinned,
-            deleted=row.deleted,
-            client_rev=row.client_rev,
-            version=version,
-            created_at=row.created_at,
-            updated_at=row.updated_at,
-            # 非墓碑行的这一列保持 NULL：`NULL` 让回收条件的 `<` 永不成立，不会被误回收。
-            tombstoned_at=func.now() if row.deleted else None,
-        )
-        .on_conflict_do_update(
-            index_elements=[Conversation.id],
-            set_=updates,
-            where=(Conversation.user_id == user_id) & (Conversation.client_rev <= row.client_rev),
-        )
-        .returning(Conversation.id)
+    statement = pg_insert(Conversation).values(
+        [
+            {
+                "id": row.id,
+                "user_id": user_id,
+                "title": row.title,
+                "model": row.model,
+                "reasoning_effort": row.reasoning_effort,
+                "is_pinned": row.is_pinned,
+                "deleted": row.deleted,
+                "client_rev": row.client_rev,
+                "version": version,
+                "created_at": row.created_at,
+                "updated_at": row.updated_at,
+                # 非墓碑行的这一列保持 NULL：`NULL` 让回收条件的 `<` 永不成立，不会被误回收。
+                "tombstoned_at": func.now() if row.deleted else None,
+            }
+            for row, version in rows
+        ]
     )
+    excluded = statement.excluded
+    return statement.on_conflict_do_update(
+        index_elements=[Conversation.id],
+        set_={
+            "title": excluded.title,
+            "model": excluded.model,
+            "reasoning_effort": excluded.reasoning_effort,
+            "is_pinned": excluded.is_pinned,
+            "deleted": excluded.deleted,
+            "client_rev": excluded.client_rev,
+            "version": excluded.version,
+            "updated_at": excluded.updated_at,
+            "tombstoned_at": case(
+                (
+                    excluded.deleted.is_(True),
+                    case(
+                        (Conversation.deleted.is_(False), func.now()),
+                        # 兼容历史行（旧版本服务端写下的墓碑、升级回填之外）：NULL 会让它永远不被
+                        # 回收，顺手补一次服务端时刻，仍然是 now()。
+                        else_=func.coalesce(Conversation.tombstoned_at, func.now()),
+                    ),
+                ),
+                else_=Conversation.tombstoned_at,
+            ),
+        },
+        where=(Conversation.user_id == user_id) & (Conversation.client_rev <= excluded.client_rev),
+    ).returning(Conversation.id)
+
+
+def _message_upsert(user_id: uuid.UUID, rows: Sequence[tuple[MessageIn, int, int]]):
+    """消息行的批量幂等 upsert（多行 `INSERT ... ON CONFLICT (id) DO UPDATE`）。
+
+    `rows` 是已通过全部内存判定的 `(行, seq, 服务端版本号)`，批内 id 唯一（调用方已去重）。
+    与会话行同一形状：更新取 `excluded.*`、`WHERE` 用 `excluded.client_rev` 逐行比较，
+    `RETURNING id` 即实际写入集。`seq` 只出现在 VALUES 里（冲突更新不碰它，与逐行版一致：
+    顺序号插入时定死，后面内容再变也不跳位）。
+    """
+    statement = pg_insert(Message).values(
+        [
+            {
+                "id": row.id,
+                "conversation_id": row.conversation_id,
+                "user_id": user_id,
+                "role": row.role,
+                "payload": row.payload,
+                "client_rev": row.client_rev,
+                "seq": seq,
+                "version": version,
+                "created_at": row.created_at,
+            }
+            for row, seq, version in rows
+        ]
+    )
+    excluded = statement.excluded
+    return statement.on_conflict_do_update(
+        index_elements=[Message.id],
+        set_={
+            "payload": excluded.payload,
+            "role": excluded.role,
+            "client_rev": excluded.client_rev,
+            "version": excluded.version,
+        },
+        where=(Message.user_id == user_id) & (Message.client_rev <= excluded.client_rev),
+    ).returning(Message.id)
 
 
 async def push(user_id: uuid.UUID, request: PushRequest) -> PushResult:
@@ -572,18 +624,28 @@ async def _push_once(user_id: uuid.UUID, request: PushRequest) -> PushResult:
         )
         quota_left = settings.sync_max_conversations_per_user - live_count
 
-        for row in sorted(conversation_rows, key=lambda item: item.id):
+        # 批量化的分界：先在内存里把每一行判定完（所有拒绝原因都来自这里），只把确定要写的
+        # 行收进 `conversation_writes`，最后用一条多值 upsert 一次写掉。拒绝顺序要与逐行版
+        # 一致（结果里可观察），所以内存拒绝和「RETURNING 差集还原的拒绝」都记下行在排序后
+        # 的位置，合并时按位置排序。版本号在这里就分配完，与逐行版在同一位置取号一致。
+        conversation_rejected: list[tuple[int, RejectedRow]] = []
+        conversation_writes: list[tuple[ConversationIn, int]] = []
+        conversation_write_positions: dict[str, int] = {}
+
+        for position, row in enumerate(sorted(conversation_rows, key=lambda item: item.id)):
             current = existing_conversations.get(row.id)
             if current is not None:
                 if current.user_id != user_id:
-                    rejected.append(_reject("conversation", row.id, "not_owned"))
+                    conversation_rejected.append((position, _reject("conversation", row.id, "not_owned")))
                     continue
                 # 墓碑不能被「未删除」的行复活：删除是单向的。
                 if current.deleted and not row.deleted:
-                    rejected.append(_reject("conversation", row.id, "conversation_deleted"))
+                    conversation_rejected.append(
+                        (position, _reject("conversation", row.id, "conversation_deleted"))
+                    )
                     continue
                 if current.client_rev > row.client_rev:
-                    rejected.append(_reject("conversation", row.id, "stale"))
+                    conversation_rejected.append((position, _reject("conversation", row.id, "stale")))
                     continue
                 if current.client_rev == row.client_rev:
                     if _conversation_signature(current) == _conversation_signature(row):
@@ -602,29 +664,45 @@ async def _push_once(user_id: uuid.UUID, request: PushRequest) -> PushResult:
                     )
             elif not row.deleted:
                 if quota_left <= 0:
-                    rejected.append(_reject("conversation", row.id, "quota_exceeded"))
+                    conversation_rejected.append((position, _reject("conversation", row.id, "quota_exceeded")))
                     continue
                 quota_left -= 1
-            # 服务端没有这条会话的墓碑也落到下面的 upsert：离线期间「新建又删除」的会话，删除行
+            # 服务端没有这条会话的墓碑也落到下面的批量 upsert：离线期间「新建又删除」的会话，删除行
             # 可能先于创建行到达；不落墓碑时后到的创建会把它复活（用户删掉的东西自己回来了）。
             # 为任意 id 写墓碑并不比「为任意 id 创建会话」多给攻击者什么：两种都能预占 id、都能刷行。
 
             version = await versions.take()
-            statement = _conversation_upsert(user_id, row, version)
-            if (await session.execute(statement)).scalar_one_or_none() is None:
-                # 前置校验已挡住所有已知情况；留着这条兜住未来的新分支，
-                # 宁可少写一行并明确拒绝，也不要静默变成「推送成功」。
-                rejected.append(_reject("conversation", row.id, "not_owned"))
-                continue
+            conversation_writes.append((row, version))
+            conversation_write_positions[row.id] = position
 
-            accepted_conversations += 1
-            wrote_rows = True
-            if row.deleted:
-                deleted_ids.add(row.id)
-                # 墓碑留下，消息清掉：墓碑是删除信号，消息没有保留价值。
-                await session.execute(delete(Message).where(Message.conversation_id == row.id))
-            else:
-                writable.add(row.id)
+        deleted_conversation_ids: list[str] = []
+        if conversation_writes:
+            written_ids = set(
+                (await session.execute(_conversation_upsert(user_id, conversation_writes))).scalars().all()
+            )
+            for row, _version in conversation_writes:
+                if row.id not in written_ids:
+                    # 前置校验已挡住所有已知情况；留着这条兜住未来的新分支，
+                    # 宁可少写一行并明确拒绝，也不要静默变成「推送成功」。
+                    conversation_rejected.append(
+                        (conversation_write_positions[row.id], _reject("conversation", row.id, "not_owned"))
+                    )
+                    continue
+                accepted_conversations += 1
+                wrote_rows = True
+                if row.deleted:
+                    deleted_ids.add(row.id)
+                    deleted_conversation_ids.append(row.id)
+                else:
+                    writable.add(row.id)
+            if deleted_conversation_ids:
+                # 墓碑留下，消息清掉：墓碑是删除信号，消息没有保留价值。一条 IN 删除清掉与
+                # 逐行版逐个删的同一批行，仍在下面查 existing_messages 之前执行。
+                await session.execute(
+                    delete(Message).where(Message.conversation_id.in_(deleted_conversation_ids))
+                )
+
+        rejected.extend(item for _position, item in sorted(conversation_rejected, key=lambda pair: pair[0]))
 
         for row_id, meta in existing_conversations.items():
             if meta.user_id == user_id and not meta.deleted and row_id not in deleted_ids:
@@ -665,21 +743,29 @@ async def _push_once(user_id: uuid.UUID, request: PushRequest) -> PushResult:
                 continue
             planned_new[row.conversation_id] = planned_new.get(row.conversation_id, 0) + 1
 
-        for row in ordered:
+        # 与会话同一分界：内存判定全做完并把 seq/version 都在此时算好，只把确定要写的行
+        # 收进 `message_writes`，最后一条多值 upsert 写掉。`seq` 与配额计数在批量执行前就
+        # 已消耗（与逐行版「先占用、后执行」一致，包括执行后被 RETURNING 差集拒绝的行），
+        # 拒绝顺序按行在 `ordered` 里的位置合并还原。
+        message_rejected: list[tuple[int, RejectedRow]] = []
+        message_writes: list[tuple[MessageIn, int, int]] = []
+        message_write_positions: dict[str, int] = {}
+
+        for position, row in enumerate(ordered):
             current = existing_messages.get(row.id)
             if current is not None and current.user_id != user_id:
                 # 不区分「存在但不是你的」与「会话不存在」，否则可拿消息 id 探测别人的行
                 # 是否存在（L-11）；消息 id 是 uuid，正常客户端不会碰到。
-                rejected.append(_reject("message", row.id, "conversation_missing"))
+                message_rejected.append((position, _reject("message", row.id, "conversation_missing")))
                 continue
             if row.conversation_id in deleted_ids:
-                rejected.append(_reject("message", row.id, "conversation_deleted"))
+                message_rejected.append((position, _reject("message", row.id, "conversation_deleted")))
                 continue
             if row.conversation_id not in writable:
-                rejected.append(_reject("message", row.id, "conversation_missing"))
+                message_rejected.append((position, _reject("message", row.id, "conversation_missing")))
                 continue
             if current is not None and current.client_rev > row.client_rev:
-                rejected.append(_reject("message", row.id, "stale"))
+                message_rejected.append((position, _reject("message", row.id, "stale")))
                 continue
             if current is not None and current.client_rev == row.client_rev:
                 if current.role == row.role and unchanged_payloads.get(row.id) == row.payload:
@@ -689,13 +775,13 @@ async def _push_once(user_id: uuid.UUID, request: PushRequest) -> PushResult:
                 # 修订号没变但内容变了：见会话分支的同一条理由。
                 logger.warning("同步行修订号未变但内容不同，按内容应用 (message=%s rev=%d)", row.id, row.client_rev)
             if _payload_too_large(row.payload):
-                rejected.append(_reject("message", row.id, "too_large"))
+                message_rejected.append((position, _reject("message", row.id, "too_large")))
                 continue
 
             if current is None:
                 used = message_counts.get(row.conversation_id, 0)
                 if used >= settings.sync_max_messages_per_conversation:
-                    rejected.append(_reject("message", row.id, "quota_exceeded"))
+                    message_rejected.append((position, _reject("message", row.id, "quota_exceeded")))
                     continue
                 message_counts[row.conversation_id] = used + 1
                 # seq 只在插入时赋值：后面内容再变（流式助手消息）也不许动它，
@@ -710,36 +796,21 @@ async def _push_once(user_id: uuid.UUID, request: PushRequest) -> PushResult:
                 seq = current.seq
 
             version = await versions.take()
-            statement = (
-                pg_insert(Message)
-                .values(
-                    id=row.id,
-                    conversation_id=row.conversation_id,
-                    user_id=user_id,
-                    role=row.role,
-                    payload=row.payload,
-                    client_rev=row.client_rev,
-                    seq=seq,
-                    version=version,
-                    created_at=row.created_at,
-                )
-                .on_conflict_do_update(
-                    index_elements=[Message.id],
-                    set_={
-                        "payload": row.payload,
-                        "role": row.role,
-                        "client_rev": row.client_rev,
-                        "version": version,
-                    },
-                    where=(Message.user_id == user_id) & (Message.client_rev <= row.client_rev),
-                )
-                .returning(Message.id)
-            )
-            if (await session.execute(statement)).scalar_one_or_none() is None:
-                rejected.append(_reject("message", row.id, "not_owned"))
-                continue
-            accepted_messages += 1
-            wrote_rows = True
+            message_writes.append((row, seq, version))
+            message_write_positions[row.id] = position
+
+        if message_writes:
+            written_ids = set((await session.execute(_message_upsert(user_id, message_writes))).scalars().all())
+            for row, _seq, _version in message_writes:
+                if row.id not in written_ids:
+                    message_rejected.append(
+                        (message_write_positions[row.id], _reject("message", row.id, "not_owned"))
+                    )
+                    continue
+                accepted_messages += 1
+                wrote_rows = True
+
+        rejected.extend(item for _position, item in sorted(message_rejected, key=lambda pair: pair[0]))
 
         version_after = await _head_version(session, user_id)
 
