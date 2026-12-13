@@ -18,6 +18,7 @@ from app.api.attachments import router as attachments_router
 from app.api.auth import router as auth_router
 from app.api.capabilities import router as capabilities_router
 from app.api.chat import router as api_router
+from app.api.chat_runs import router as chat_runs_router
 from app.api.ops import router as ops_router
 from app.api.sandbox import router as sandbox_router
 from app.api.sync import router as sync_router
@@ -598,7 +599,14 @@ def create_app() -> FastAPI:
         allow_methods=["*"],
         allow_headers=["*"],
         # 不写这一行浏览器只放行 6 个简单响应头，前端读不到限流信息，没法告诉用户还要等几秒。
-        expose_headers=["Retry-After", "X-RateLimit-Limit", "X-RateLimit-Remaining", "X-RateLimit-Reset"],
+        # X-Chat-Run-Id：跨域部署时前端要读得到头才能把 run_id 存进会话状态做续看。
+        expose_headers=[
+            "Retry-After",
+            "X-RateLimit-Limit",
+            "X-RateLimit-Remaining",
+            "X-RateLimit-Reset",
+            "X-Chat-Run-Id",
+        ],
     )
 
     # 请求 ID 要在最外层之一：连外层中间件产生的 413/403 也带 X-Request-ID。
@@ -611,6 +619,8 @@ def create_app() -> FastAPI:
     app.include_router(auth_router)
     app.include_router(attachments_router)
     app.include_router(api_router)
+    # 后台 run 端点（灰度开关关时内部一律 404，装配本身不改变老路径）。
+    app.include_router(chat_runs_router)
     app.include_router(capabilities_router)
     app.include_router(sandbox_router)
     app.include_router(admin_router)

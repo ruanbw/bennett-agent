@@ -601,6 +601,14 @@ export interface MessageRecord {
   toolCalls?: ToolCallRecord[];
   stopped?: boolean;
   incomplete?: boolean;
+  /**
+   * 本轮对应的服务端后台 run 标识（灰度开启时由响应头带回，设计 §7.1）。
+   * 只落本机：它不在 sync 的 payload 白名单里（另一台设备靠 runs 列表发现、不靠这条记录），
+   * 老记录缺失 = 没走过后台路径。刷新后凭它 + `lastSeq` 调续看端点衔接。
+   */
+  serverRunId?: string | null;
+  /** 已见的最大事件 seq（与 serverRunId 配对落库；续看时当 after_seq 用）。 */
+  lastSeq?: number;
   clarification?: ClarificationState | null;
   /**
    * 本轮被审批拦下的工具调用；缺失=没有待审批（老记录同样缺失）。
@@ -730,6 +738,10 @@ export interface Run {
   stopped: boolean;
   incomplete: boolean;
   finished: boolean;
+  /** 服务端后台 run 标识（灰度路径响应头带回）；开关关闭时恒为 null。见 MessageRecord.serverRunId。 */
+  serverRunId?: string | null;
+  /** 本轮已见的最大事件 seq；续看游标的内存镜像，随 saveProgress 一起落库。 */
+  lastSeq?: number;
 }
 
 // =====================================================================

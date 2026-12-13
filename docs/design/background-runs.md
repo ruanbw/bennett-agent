@@ -5,10 +5,10 @@ description: 把单轮对话解绑为可断开续看的后台任务：方案、�
 
 # 后台运行与长任务
 
-> 状态：**设计，未实施**。本文只定方案与边界，不改任何代码。一句话结论在 §2 末尾：
-> 采用「断开续看」（方案 A）——生成与 HTTP 解耦，事件落服务端日志，重连只回放加续看；
-> 真正可恢复的 agent 检查点（方案 C）在本机 `pydantic-ai 2.31.1` 上只能做到审批分段边界，
-> 不做中途接管。
+> 状态：**一期最小切片已实施**（灰度开关默认关，见文末「实施状态」一节；二期起未实施）。
+> 一句话结论在 §2 末尾：采用「断开续看」（方案 A）——生成与 HTTP 解耦，事件落服务端日志，
+> 重连只回放加续看；真正可恢复的 agent 检查点（方案 C）在本机 `pydantic-ai 2.31.1` 上只能
+> 做到审批分段边界，不做中途接管。
 
 ## 1. 问题定义与非目标
 
@@ -792,6 +792,55 @@ App 启动时 `GET /api/chat/runs?state=active` 取自己的在途 run，
   可空），无会话的 run 终态在三期也不能代写 `message`（复合外键要求会话行存在，
   `sql/init.sql:128-129`）。缺：三期前决定——是发起时就要求带 `session_id`
   （建议，四期历史存储也以会话为锚）、还是代写路径对无会话 run 直接放弃。
+
+## 实施状态（一期最小切片）
+
+一期已落地（提交见 `feat(chat): detach generation into tracked runs with resumable event replay`），
+灰度开关 `chat_background_runs_enabled` **默认关**；关时同步流、审批两段式、断开终止逐字不变，
+`/api/chat/runs*` 一律 404。已落地与未做如下对照，分期仍以 §8 表为准：
+
+**已落地**
+
+- §3.1 `chat_run` 表（模型 `app/db/models/chat_run.py`、迁移 `sql/migrations/002_chat_run.sql`、
+  `schema_version` 基线推进到 2）与 §3.2 状态机条件迁移；一期实际产生的迁移是
+  `queued → running`、`running → waiting_approval/completed/failed`、
+  `waiting_approval → running`，以及读路径机会式 `waiting_approval → paused`（回执窗过期，
+  无常驻清扫）。`cancelled` 与 `paused` 取值已进 CHECK 但一期不产生对应迁移，
+  `running → paused`、`paused → running` 两条边按 §3.2 注不实现。
+- §3.3 事件日志：Redis List `{prefix}:chat_run:{run_id}:events`，单生产者 RPUSH，
+  **seq 从 1 起等于下标 +1**（0 是「什么都没见过」的游标）；活跃期每次 append 续 TTL 到
+  「deadline + 保留期」、终态重置为保留窗（`chat_background_run_event_retention_seconds`，
+  默认 86400）。条数上限 `chat_background_run_max_events`（默认 100000）：超限整 run 判
+  `failed`/`event_log_full`，不截断头部（截断会整体挪动下标、破坏 §3.3 的 seq 口径）。
+- §4 端点（cancel 除外，二期）：`POST /api/chat/runs`（202）、`GET /api/chat/runs/{id}`、
+  `GET /api/chat/runs?state=active`（兼 `/active` 同义）、`GET .../events?after_seq=N`
+  （回放 + 250ms 轮询跟随、410 `run_events_expired`、owner 双查统一 404）、
+  `POST .../approvals`（202，抢不到 409）。
+- §5.1 每用户一个在途 run（部分唯一索引 `queued/running/waiting_approval/paused`，
+  撞限 409 带 `Retry-After`）、§5.2 总时限 `chat_background_run_max_seconds`（默认 3600，
+  §10 Q1 建议值）+ `stream_chat_events(total_budget_seconds=...)` 参数透传（`None` 仍是 600）、
+  沙箱硬 TTL 双 cap（segment 启动与每批回写/节流分片时读租约 `hard_expires_at` 收窄 deadline，
+  只窄不宽）；§5.4 预算口径（发起时查一次、续段不复查、落账仍随 usage 事件）。
+- §6.1 一期进程内 detached 任务（`app/services/chat_run_service.py` 的 executor）：
+  分片等待（片长 2s）守 deadline，事件先落日志再扇给本进程观看者；三个 ContextVar 作用域由
+  `stream_chat_events` 内部注入、detached 任务里不丢（测试钉住）。§6.4 事件写失败**失败关闭**
+  （判 `failed`/`event_store_unavailable`，不降级续跑）。
+- §7 前端最小恢复：响应头 `X-Chat-Run-Id` 回填、`serverRunId`/`lastSeq` 进内存 run 与本机
+  落库记录、`streamRunEvents` 跟随传输、会话回读后按快照续看（同 run 只试一次、跨标签锁、
+  410 保持半截显示）；`capabilities.background_runs` 布尔位。
+- 与 §4.1 的一处取舍：除新端点外，灰度路径同时挂在 `POST /api/chat` 本身（建 run + 起任务 +
+  初始观看流），因为一期前端零改动的灰度价值优先；老客户端不认新响应头也能用
+  （续跑回退绑唯一在途行），开关关时该路径整段跳过。
+
+**未做（留二期起，见 §8）**
+
+- §4.3 取消端点、`CancellationToken` 透传与「正在取消」快照态；`cancel_requested_at` 列已建。
+- §5.3 沙箱回收排除在途 run 用户（代码在 `find_destroyable` 留 TODO 标记）——灰度打开时
+  沙箱仍可能在 run 中被空闲回收，工具走既有降级。
+- §5.5 worker 存活键与判死清扫（行卡 `running` 的滞留面一期可见、不可判死）。
+- §4.4 的同步 422：审批验签仍在段内权威完成，一次性消费使「端点同步预验回 422」与段内验签
+  不能共存，一期改为 202 + 验签失败回 `waiting_approval`（`error_code=approval_expired`）；
+  §4.2 的 pub/sub 唤醒（现为轮询）、§3.4 服务端代写 sync（三期）、§2.3 分段检查点（四期）均未做。
 
 ## 相关源码
 

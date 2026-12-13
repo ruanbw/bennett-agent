@@ -388,6 +388,53 @@ class Settings(BaseSettings):
             "在飞的一轮可能把当月用量冲过预算，不做流中途掐断，标题生成等内部模型调用也不拦。"
         ),
     )
+    chat_background_runs_enabled: bool = Field(
+        default=False,
+        description=(
+            "后台 run 灰度开关（设计 `docs/design/background-runs.md` §4.1/§8 一期）："
+            "**默认关**——关时对话主链路（`POST /api/chat` 同步流、审批两段式、断开终止）逐字不变，"
+            "新端点 `/api/chat/runs*` 一律 404。打开后生成与 HTTP 解耦：`POST /api/chat` 改为建 run 并起"
+            "detached 任务，客户端断开不再终止本轮，事件落 Redis List 并可经续看端点回放。先灰度观察"
+            "executor 生命周期、事件体积与单例约束，再考虑默认打开。"
+        ),
+    )
+    chat_background_run_max_seconds: int = Field(
+        default=3600,
+        ge=60,
+        description=(
+            "单个后台 run 的总时限（秒），启动时写入 `chat_run.deadline_at` 后不再放宽（只会被沙箱硬 TTL 收窄，"
+            "见设计 §5.2 双 cap）。默认值 3600 是设计建议值（§5.2/§10 Q1 未决：仓库没有每轮耗时分布数据，"
+            "校准靠二期指标，改这里即可不动结构）；它约等于现行同步流 600s 预算的 6 倍。"
+        ),
+    )
+    chat_background_run_event_retention_seconds: int = Field(
+        default=86400,
+        ge=60,
+        description=(
+            "后台 run 事件日志（Redis List）在 run 终态后的保留秒数，默认 24h（设计 §3.3/§10 Q5 未决数值）。"
+            "这就是事件原文（含工具参数 JSON）在服务端的存活期——事件面只对 run 主人开放、绝不进日志（设计 §9）；"
+            "调大保留期等于同步放大这段隐私窗。活跃期间键的 TTL 由 executor 每次 append 顺带续到"
+            "「deadline + 本保留期」，到期由 Redis 自然删除，不需要 GC 循环。"
+        ),
+    )
+    chat_background_run_max_events: int = Field(
+        default=100_000,
+        ge=1000,
+        description=(
+            "单个 run 的事件条数上限（设计 §3.3/§10 Q5 未决数值，一期先给明确策略）：seq 等于 List 下标 +1，"
+            "截断头部会整体挪动下标、破坏游标语义，所以**超限不截断、整 run 判失败**"
+            "（`error_code=event_log_full`）。真实长回答的分片密度未测，二期按指标校准。"
+        ),
+    )
+    chat_background_run_max_followers: int = Field(
+        default=3,
+        ge=1,
+        description=(
+            "单个 run 同时允许的续看（events SSE）连接数，默认 3（设计 §5.1 建议值/§10 Q5 未决数值）。"
+            "跟随连接不占在途流名额，但无限开连接能吃连接池；超限回 429。仅统计续看端点，"
+            "`POST /api/chat` 的初始观看流不计入。"
+        ),
+    )
     auth_rate_limit_per_minute: int = Field(
         default=10,
         ge=0,

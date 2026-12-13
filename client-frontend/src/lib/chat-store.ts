@@ -235,6 +235,10 @@ export function createRun({
     stopped: false,
     incomplete: false,
     finished: false,
+    // 后台 run 字段（灰度路径）：run_id 由响应头在流开始时回填，lastSeq 随帧 id 推进；
+    // 开关关闭时两者保持初值，与老路径逐字一致。
+    serverRunId: null,
+    lastSeq: 0,
   };
 
   runs.set(sessionId, run);

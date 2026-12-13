@@ -32,6 +32,7 @@ import {
   pendingClarification,
   contextExhausted,
   resumeApprovalRun,
+  resumePersistedServerRun,
   startChatRun,
   subscribeRun,
   toRuntimeMessage,
@@ -303,6 +304,10 @@ export function ChatProvider({
 
   const loadMessages = useCallback(async () => {
     const records = await loadSessionMessages(currentSessionId);
+    // 后台 run 恢复入口（灰度路径）：回读到的未完成记录若带着服务端 run 游标，就按快照
+    // 判断能否在本页续看（内部自带「同 run 只试一次」与跨标签锁）。开关关闭时记录上没有
+    // 这些字段，函数直接返回；不 await——恢复是增强路径，不该挡住会话上屏。
+    void resumePersistedServerRun(currentSessionId, records);
     // 取全表的 createdAt 最大值，而不是「排在最后那条」的：读取已按服务端 seq 排序，
     // 末条不一定是最晚创建的（两台设备时钟偏差时 seq 小的那条 createdAt 反而更大）。
     // 这里要的只是「本机新消息的时间戳必须大于库里任何一条」这个不变量——本地乐观

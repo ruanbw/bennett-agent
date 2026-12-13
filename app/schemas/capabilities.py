@@ -36,6 +36,13 @@ class CapabilitiesResponse(BaseModel):
     """当前进程实际具备的能力。"""
 
     web_search: bool = Field(description="联网搜索工具（tavily_search）是否已装配")
+    background_runs: bool = Field(
+        default=False,
+        description=(
+            "后台 run（生成与 HTTP 解耦、可断开续看）是否开启。默认关（灰度）；关时前端走现有同步流路径，"
+            "`/api/chat/runs*` 一律 404。本字段只透传设置值，前端不得据此改现有对话形状（设计 §4.1）。"
+        ),
+    )
     sandbox: bool = Field(
         default=False,
         description=(

@@ -1,0 +1,867 @@
+"""后台 run 一期切片：状态机、事件日志、detached 执行、续看与审批分段（零基础设施）。
+
+真库路径的唯一索引谓词在 Postgres 上才有完整保证——这里用进程内 sqlite（aiosqlite）把
+`chat_run` / `sandbox_lease` / `user` 三张表真建出来跑 CAS 与唯一索引的真实语义
+（sqlite 的部分索引与 PG 同形），Redis 用 conftest 的 fakeredis（List 语义一致）。
+开关默认关的行为（老路径逐字不变）由既有 chat 测试套件覆盖；本文件把开关打开测新路径，
+另有两条直接锁「关时端点 404」。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import uuid
+from collections.abc import AsyncIterator
+from types import SimpleNamespace
+
+import pytest
+from fastapi import HTTPException
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+from app.api import chat as chat_api
+from app.api import chat_runs as chat_runs_api
+from app.config import settings
+from app.db.models.chat_run import CHAT_RUN_ACTIVE_STATES, ChatRun
+from app.db.models.sandbox import SandboxLease
+from app.db.models.user import User
+from app.runtime.scopes import (
+    cache_scope,
+    current_sandbox_scope,
+    resolve_audit_identity,
+    sandbox_scope,
+    tool_audit_scope,
+)
+from app.schemas.chat import ChatMessage, ChatRequest, ReplayedToolCall
+from app.schemas.events import (
+    ApprovalRequiredEvent,
+    ApprovalToolCall,
+    ContentDelta,
+    Done,
+    StreamError,
+)
+from app.services import chat_run_service as runs
+from app.services.redis_client import get_redis
+
+
+# ---------------------------------------------------------------------
+# 基础设施：sqlite 三表 + fakeredis 清空 + 开关/数值复位
+# ---------------------------------------------------------------------
+@pytest.fixture()
+async def db_factory(monkeypatch, tmp_path):
+    """把 chat_run_service 的会话工厂指到文件 sqlite（user/chat_run/sandbox_lease 三表）。
+
+    用文件库不用内存库：内存库 + 连接池在多会话交错事务下会出现「UPDATE 报影响了行、
+    commit 后回读还是旧值」的假象（连接复用与事务边界的组合问题），文件库走真实的
+    连接池 + 提交可见性，与真 PG 的会话语义一致。"""
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path}/runs.db")
+    async with engine.begin() as conn:
+        await conn.run_sync(lambda sync_conn: User.__table__.create(sync_conn))
+        await conn.run_sync(lambda sync_conn: ChatRun.__table__.create(sync_conn))
+        await conn.run_sync(lambda sync_conn: SandboxLease.__table__.create(sync_conn))
+    factory = async_sessionmaker(engine, expire_on_commit=False)
+    monkeypatch.setattr(runs, "async_session_maker", factory)
+    await get_redis().flushdb()
+    yield factory
+    # 测试里漏收尾的 segment 任务统一取消，不许拖到下一个用例
+    for task in list(runs._segment_tasks.values()):
+        task.cancel()
+    await asyncio.gather(*list(runs._segment_tasks.values()), return_exceptions=True)
+    await engine.dispose()
+
+
+@pytest.fixture(autouse=True)
+def _settings_baseline(monkeypatch):
+    """每个用例都从干净开关出发：数值类设置钉回默认，单个用例要改的自己再 monkeypatch。"""
+    monkeypatch.setattr(settings, "chat_background_runs_enabled", True)
+    monkeypatch.setattr(settings, "chat_background_run_max_seconds", 3600)
+    monkeypatch.setattr(settings, "chat_background_run_event_retention_seconds", 86400)
+    monkeypatch.setattr(settings, "chat_background_run_max_events", 100_000)
+    monkeypatch.setattr(settings, "chat_background_run_max_followers", 3)
+    monkeypatch.setattr(settings, "approval_token_ttl_seconds", 900)
+    monkeypatch.setattr(settings, "usage_monthly_token_budget_per_user", 0)
+    yield
+
+
+async def _seed_user(factory, user_id: uuid.UUID) -> None:
+    async with factory() as session:
+        session.add(
+            User(
+                id=user_id,
+                email=f"run-{user_id.hex[:8]}@example.com",
+                hashed_password="x",
+                is_active=True,
+                is_superuser=False,
+                is_verified=True,
+                role="user",
+            )
+        )
+        await session.commit()
+
+
+def _user(user_id: uuid.UUID):
+    return SimpleNamespace(id=user_id, role="user")
+
+
+def _request(**overrides) -> ChatRequest:
+    payload: dict = {
+        "messages": [ChatMessage(role="user", content="帮我跑一下测试")],
+        "session_id": "sess_run_test",
+    }
+    payload.update(overrides)
+    return ChatRequest(**payload)
+
+
+def _approval_request(run_id: str | None) -> ChatRequest:
+    return ChatRequest(
+        messages=[
+            ChatMessage(role="user", content="删掉临时文件"),
+            ChatMessage(
+                role="assistant",
+                content="",
+                tool_calls=[ReplayedToolCall(tool_call_id="c1", tool_name="sandbox_exec", args='{"command": "rm x"}')],
+            ),
+        ],
+        session_id="sess_run_test",
+        approvals={"c1": True},
+        approval_token="tok",
+        run_id=run_id,
+    )
+
+
+def _install_fake_stream(monkeypatch, make_generator):
+    """把服务层的 `stream_chat_events` 换成假事件源；返回记录每次调用 kwargs 的列表。"""
+    calls: list[dict] = []
+
+    def fake_stream(snapshot, messages, **kwargs):  # noqa: ANN001, ANN202
+        calls.append(kwargs)
+        return make_generator(kwargs)
+
+    monkeypatch.setattr(runs, "stream_chat_events", fake_stream)
+    return calls
+
+
+async def _wait_segment(run_id: str, timeout: float = 10.0) -> str:
+    task = runs.segment_task_for(run_id)
+    assert task is not None, "segment 任务应已登记"
+    return await asyncio.wait_for(asyncio.shield(task), timeout=timeout)
+
+
+async def _consume_sse_response(response) -> list[dict]:  # noqa: ANN001
+    """按既有 inflight 用例的形状把 ASGI 响应跑完，回解析后的帧列表 [{id, data}]。"""
+    sent: list[dict] = []
+
+    async def send(message):  # noqa: ANN001
+        sent.append(message)
+
+    async def receive():  # noqa: ANN202
+        await asyncio.sleep(3600)
+        return {"type": "http.disconnect"}  # pragma: no cover
+
+    await asyncio.wait_for(
+        response({"type": "http", "path": "/api/chat", "headers": []}, receive, send),
+        timeout=15,
+    )
+    body = b"".join(m.get("body", b"") for m in sent if m["type"] == "http.response.body")
+    frames: list[dict] = []
+    current: dict = {}
+    for line in body.decode("utf-8").replace("\r\n", "\n").split("\n"):
+        if line == "":
+            if current:
+                frames.append(current)
+                current = {}
+        elif line.startswith("id:"):
+            current["id"] = line[3:].strip()
+        elif line.startswith("data:"):
+            current.setdefault("data", []).append(line[5:].lstrip())
+    return frames
+
+
+def _frame_types(frames: list[dict]) -> list[str]:
+    return [json.loads(frame["data"][0])["type"] for frame in frames]
+
+
+# ---------------------------------------------------------------------
+# detached 执行：断开后继续、状态机、seq 连续
+# ---------------------------------------------------------------------
+async def test_detached_segment_continues_after_viewer_disconnects(db_factory, monkeypatch):
+    """核心解耦：初始观看者中途摘掉（模拟关页断开），segment 仍跑完且事件全在日志里。
+
+    没有 detached 任务时这里的后半段事件会随连接一起消失——这正是本批要修的语义差。
+    """
+    user_id = uuid.uuid4()
+    await _seed_user(db_factory, user_id)
+    gate = asyncio.Event()
+
+    async def make_gen(kwargs) -> AsyncIterator:  # noqa: ANN001
+        yield ContentDelta(delta="第一段")
+        await gate.wait()
+        yield ContentDelta(delta="第二段")
+        yield Done()
+
+    _install_fake_stream(monkeypatch, make_gen)
+    row = await runs.create_run_row(
+        user_id=user_id, conversation_id="sess_run_test", model_key="test/model", client_message_id=None
+    )
+    queue = runs.subscribe_run(row.run_id)
+    started = await runs.start_segment(
+        row.run_id,
+        snapshot=SimpleNamespace(key="test/model"),
+        request=_request(),
+        user_id=user_id,
+        from_state="queued",
+        segment_no=1,
+        initial_seq=0,
+        deadline_at=row.deadline_at,
+    )
+    assert started.state == "running"
+
+    first_seq, first_payload = await asyncio.wait_for(queue.get(), timeout=5)
+    assert first_seq == 1 and json.loads(first_payload)["type"] == "content"
+
+    # 观看者在这里「关页断开」：只摘队列，不动任务。
+    runs.unsubscribe_run(row.run_id, queue)
+    gate.set()
+
+    assert await _wait_segment(row.run_id) == "completed"
+    snapshot = await runs.get_owned_run(row.run_id, user_id)
+    assert snapshot.state == "completed"
+    assert snapshot.last_seq == 3
+    assert snapshot.finished_at is not None
+
+    stored = await runs.read_events_after(row.run_id, 0)
+    assert [seq for seq, _ in stored] == [1, 2, 3]
+    assert [json.loads(payload)["type"] for _, payload in stored] == ["content", "content", "done"]
+    # TTL 已在 append 时顺带设上（活跃期到 deadline+保留期）
+    assert 0 < await get_redis().ttl(runs.events_key(row.run_id)) <= 3600 + 86400
+
+
+async def test_scopes_survive_into_detached_task(db_factory, monkeypatch):
+    """ContextVar 在 `create_task` 时复制创建时刻的上下文——但沙箱/审计作用域的注入点在
+    `stream_chat_events` 生成器内部而非请求处理器，所以 detached 任务里必须依然齐备。
+    假源按真源同样的开法（cache/sandbox/tool_audit 三作用域）钉住这一点。"""
+    user_id = uuid.uuid4()
+    await _seed_user(db_factory, user_id)
+    seen: list = []
+
+    async def make_gen(kwargs) -> AsyncIterator:  # noqa: ANN001
+        with (
+            cache_scope(str(user_id)),
+            sandbox_scope(user_id, "sess_run_test"),
+            tool_audit_scope(user_id, "sess_run_test"),
+        ):
+            seen.append(resolve_audit_identity())
+            seen.append(current_sandbox_scope())
+            yield ContentDelta(delta="x")
+            yield Done()
+
+    _install_fake_stream(monkeypatch, make_gen)
+    row = await runs.create_run_row(
+        user_id=user_id, conversation_id="sess_run_test", model_key="test/model", client_message_id=None
+    )
+    await runs.start_segment(
+        row.run_id,
+        snapshot=SimpleNamespace(key="test/model"),
+        request=_request(),
+        user_id=user_id,
+        from_state="queued",
+        segment_no=1,
+        initial_seq=0,
+        deadline_at=row.deadline_at,
+    )
+    assert await _wait_segment(row.run_id) == "completed"
+    assert seen[0] == (user_id, "sess_run_test")
+    assert seen[1] is not None and seen[1].user_id == user_id and seen[1].session_id == "sess_run_test"
+
+    # 直接锁 create_task 的复制语义本体：创建时刻有作用域，新任务里读得到
+    async def read_scope():  # noqa: ANN202
+        return current_sandbox_scope()
+
+    with sandbox_scope(user_id, "sess_copy"):
+        copied = await asyncio.create_task(read_scope())
+    assert copied is not None and copied.session_id == "sess_copy"
+
+
+async def test_segment_budget_param_uses_run_remaining_time(db_factory, monkeypatch):
+    """设计 §5.2：传进 `stream_chat_events` 的预算是 run 剩余时限，不是模块常量的 600。"""
+    user_id = uuid.uuid4()
+    await _seed_user(db_factory, user_id)
+
+    async def make_gen(kwargs) -> AsyncIterator:  # noqa: ANN001
+        yield Done()
+
+    calls = _install_fake_stream(monkeypatch, make_gen)
+    created = await runs.create_and_start_segment(
+        user_id=user_id,
+        snapshot=SimpleNamespace(key="test/model"),
+        request=_request(),
+    )
+    assert await _wait_segment(created.run_id) == "completed"
+    assert calls and 3500 < calls[0]["total_budget_seconds"] <= 3600
+
+
+async def test_deadline_abort_marks_timeout(db_factory, monkeypatch):
+    """executor 的分片检查点到点：取消等待中的下一事件、补超时 error 事件、判 failed/timeout。"""
+    user_id = uuid.uuid4()
+    await _seed_user(db_factory, user_id)
+
+    async def gen() -> AsyncIterator:  # noqa: ANN202
+        yield ContentDelta(delta="一半")
+        await asyncio.sleep(30)
+        yield Done()  # pragma: no cover - deadline 先到
+
+    row = await runs.create_run_row(
+        user_id=user_id, conversation_id="sess_run_test", model_key="test/model", client_message_id=None
+    )
+    won = await runs._transition(row.run_id, from_state="queued", to_state="running", values={})
+    assert won
+    result = await asyncio.wait_for(
+        runs.execute_segment(
+            row.run_id,
+            user_id=user_id,
+            event_source=gen(),
+            deadline_at=runs._now(),
+            initial_seq=0,
+            check_interval=0.05,
+        ),
+        timeout=10,
+    )
+    assert result == "failed"
+    snapshot = await runs.get_owned_run(row.run_id, user_id)
+    assert snapshot.state == "failed" and snapshot.error_code == "timeout"
+    stored = await runs.read_events_after(row.run_id, 0)
+    assert [json.loads(p)["type"] for _, p in stored] == ["content", "error"]
+
+
+async def test_event_store_failure_fails_closed(db_factory, monkeypatch):
+    """Redis 写不进事件：整段中止、run 判 failed + `event_store_unavailable`（设计 §6.4）。
+
+    不降级继续生成——降级后跨进程续看全盲，比失败更坏。"""
+    user_id = uuid.uuid4()
+    await _seed_user(db_factory, user_id)
+
+    class BrokenRedis:
+        async def rpush(self, key, value):  # noqa: ANN001, ANN202
+            raise ConnectionError("redis down")
+
+        async def expire(self, key, ttl):  # noqa: ANN001, ANN202
+            raise ConnectionError("redis down")
+
+    monkeypatch.setattr(runs, "get_redis", lambda: BrokenRedis())
+
+    async def gen() -> AsyncIterator:  # noqa: ANN202
+        yield ContentDelta(delta="x")
+        yield Done()
+
+    row = await runs.create_run_row(
+        user_id=user_id, conversation_id="sess_run_test", model_key="test/model", client_message_id=None
+    )
+    await runs._transition(row.run_id, from_state="queued", to_state="running", values={})
+    result = await runs.execute_segment(
+        row.run_id,
+        user_id=user_id,
+        event_source=gen(),
+        deadline_at=runs._now(),
+        initial_seq=0,
+    )
+    assert result == "failed"
+    snapshot = await runs.get_owned_run(row.run_id, user_id)
+    assert snapshot.state == "failed"
+    assert snapshot.error_code == "event_store_unavailable"
+
+
+async def test_event_volume_cap_fails_run_without_truncating(db_factory, monkeypatch):
+    """条数触顶不截断头部（seq=下标+1 截断即整体移位）：日志留满的那几条，run 判失败。"""
+    monkeypatch.setattr(settings, "chat_background_run_max_events", 2)
+    user_id = uuid.uuid4()
+    await _seed_user(db_factory, user_id)
+
+    async def make_gen(kwargs) -> AsyncIterator:  # noqa: ANN001
+        yield ContentDelta(delta="1")
+        yield ContentDelta(delta="2")
+        yield ContentDelta(delta="3")
+        yield Done()
+
+    _install_fake_stream(monkeypatch, make_gen)
+    created = await runs.create_and_start_segment(
+        user_id=user_id, snapshot=SimpleNamespace(key="test/model"), request=_request()
+    )
+    assert await _wait_segment(created.run_id) == "failed"
+    snapshot = await runs.get_owned_run(created.run_id, user_id)
+    assert snapshot.error_code == "event_log_full"
+    assert await runs.events_length(created.run_id) == 2
+    assert snapshot.last_seq == 2
+
+
+# ---------------------------------------------------------------------
+# 每用户一个在途 run（唯一索引）与归属
+# ---------------------------------------------------------------------
+async def test_second_active_run_rejected_by_unique_index(db_factory):
+    """第一个 run 还在途时建第二个：被部分唯一索引顶回来，端点口径是 409 + 在途快照。
+
+    sqlite 共享单连接下并发双写会串行化到同一条连接上测不出「同时」——这里顺序建两行，
+    撞的是同一条索引谓词；真库并发由 PG 的索引仲裁保证（见回报的未验证声明）。"""
+    user_id = uuid.uuid4()
+    await _seed_user(db_factory, user_id)
+    first = await runs.create_run_row(
+        user_id=user_id, conversation_id="sess_a", model_key="test/model", client_message_id=None
+    )
+    with pytest.raises(runs.ActiveRunConflictError) as exc_info:
+        await runs.create_run_row(
+            user_id=user_id, conversation_id="sess_b", model_key="test/model", client_message_id=None
+        )
+    assert exc_info.value.active is not None
+    assert exc_info.value.active.run_id == first.run_id
+
+    # 另一个用户不受影响
+    other_id = uuid.uuid4()
+    await _seed_user(db_factory, other_id)
+    other = await runs.create_run_row(
+        user_id=other_id, conversation_id="sess_c", model_key="test/model", client_message_id=None
+    )
+    assert other.run_id != first.run_id
+
+
+async def test_owned_run_double_check_uniform_for_other_user(db_factory):
+    """不属于与不存在同一口径：服务层都抛 RunNotFoundError，端点层都 404（设计 §9）。"""
+    owner_id, stranger_id = uuid.uuid4(), uuid.uuid4()
+    await _seed_user(db_factory, owner_id)
+    row = await runs.create_run_row(
+        user_id=owner_id, conversation_id="sess_a", model_key="test/model", client_message_id=None
+    )
+    with pytest.raises(runs.RunNotFoundError):
+        await runs.get_owned_run(row.run_id, stranger_id)
+    with pytest.raises(runs.RunNotFoundError):
+        await runs.get_owned_run("run_00000000000000000000000000000000", owner_id)
+
+    with pytest.raises(HTTPException) as other_exc:
+        await chat_runs_api.get_run(row.run_id, user=_user(stranger_id))
+    with pytest.raises(HTTPException) as missing_exc:
+        await chat_runs_api.get_run("run_00000000000000000000000000000000", user=_user(owner_id))
+    assert other_exc.value.status_code == missing_exc.value.status_code == 404
+    assert other_exc.value.detail == missing_exc.value.detail
+
+
+# ---------------------------------------------------------------------
+# 审批分段：等待态、续跑衔接、验签失败回等待、过期转 paused
+# ---------------------------------------------------------------------
+def _approval_event() -> ApprovalRequiredEvent:
+    return ApprovalRequiredEvent(
+        tool_calls=[ApprovalToolCall(tool_call_id="c1", tool_name="sandbox_exec", args='{"command": "rm x"}')],
+        approval_token="tok",
+    )
+
+
+async def _make_waiting_run(db_factory, monkeypatch, user_id) -> runs.RunSnapshot:  # noqa: ANN001
+    """第一段撞到审批：run 落 waiting_approval，事件含 usage-free 的 approval_required。"""
+
+    async def make_gen(kwargs) -> AsyncIterator:  # noqa: ANN001
+        yield _approval_event()
+
+    _install_fake_stream(monkeypatch, make_gen)
+    created = await runs.create_and_start_segment(
+        user_id=user_id, snapshot=SimpleNamespace(key="test/model"), request=_request()
+    )
+    assert await _wait_segment(created.run_id) == "waiting_approval"
+    return await runs.get_owned_run(created.run_id, user_id)
+
+
+async def test_approval_segment_then_resume_continues_seq(db_factory, monkeypatch):
+    """两段式在同一 run 里续跑：seq 跨 segment 连续（不重置）、segment_no +1、终态 completed。"""
+    user_id = uuid.uuid4()
+    await _seed_user(db_factory, user_id)
+    waiting = await _make_waiting_run(db_factory, monkeypatch, user_id)
+    assert waiting.state == "waiting_approval"
+    assert waiting.segment_no == 1
+    assert waiting.last_seq == 1
+
+    async def make_gen(kwargs) -> AsyncIterator:  # noqa: ANN001
+        assert kwargs["approvals"] == {"c1": True}
+        yield ContentDelta(delta="已执行")
+        yield Done()
+
+    _install_fake_stream(monkeypatch, make_gen)
+    resumed = await runs.resume_approval_segment(
+        run_id=waiting.run_id,
+        user_id=user_id,
+        snapshot=SimpleNamespace(key="test/model"),
+        request=_approval_request(waiting.run_id),
+    )
+    assert resumed.state == "running" and resumed.segment_no == 2
+    assert await _wait_segment(waiting.run_id) == "completed"
+
+    final = await runs.get_owned_run(waiting.run_id, user_id)
+    assert final.state == "completed" and final.segment_no == 2 and final.last_seq == 3
+    stored = await runs.read_events_after(waiting.run_id, 0)
+    assert [json.loads(p)["type"] for _, p in stored] == ["approval_required", "content", "done"]
+    tail = await runs.read_events_after(waiting.run_id, 1)
+    assert [seq for seq, _ in tail] == [2, 3]
+
+
+async def test_approval_verify_failure_returns_run_to_waiting(db_factory, monkeypatch):
+    """回执失效：段内验签失败的 error 事件不判终态，run 回 `waiting_approval` 带 approval_expired。"""
+    user_id = uuid.uuid4()
+    await _seed_user(db_factory, user_id)
+    waiting = await _make_waiting_run(db_factory, monkeypatch, user_id)
+
+    async def make_gen(kwargs) -> AsyncIterator:  # noqa: ANN001
+        yield StreamError(
+            message="审批信息已失效或已被使用，请重新发起这一轮对话并重新审批",
+            retryable=True,
+        )
+
+    _install_fake_stream(monkeypatch, make_gen)
+    await runs.resume_approval_segment(
+        run_id=waiting.run_id,
+        user_id=user_id,
+        snapshot=SimpleNamespace(key="test/model"),
+        request=_approval_request(waiting.run_id),
+    )
+    assert await _wait_segment(waiting.run_id) == "waiting_approval"
+    snapshot = await runs.get_owned_run(waiting.run_id, user_id)
+    assert snapshot.state == "waiting_approval"
+    assert snapshot.error_code == "approval_expired"
+
+
+async def test_resume_conflict_when_other_device_already_resumed(db_factory, monkeypatch):
+    """CAS 抢一把：第一个续跑已把 run 从 waiting 变成 running 后，第二个续跑得到 409 口径的冲突。"""
+    user_id = uuid.uuid4()
+    await _seed_user(db_factory, user_id)
+    waiting = await _make_waiting_run(db_factory, monkeypatch, user_id)
+
+    async def make_gen(kwargs) -> AsyncIterator:  # noqa: ANN001
+        await asyncio.sleep(30)
+        yield Done()  # pragma: no cover
+
+    _install_fake_stream(monkeypatch, make_gen)
+    await runs.resume_approval_segment(
+        run_id=waiting.run_id,
+        user_id=user_id,
+        snapshot=SimpleNamespace(key="test/model"),
+        request=_approval_request(waiting.run_id),
+    )
+    with pytest.raises(runs.RunStateConflictError) as exc_info:
+        await runs.resume_approval_segment(
+            run_id=waiting.run_id,
+            user_id=user_id,
+            snapshot=SimpleNamespace(key="test/model"),
+            request=_approval_request(waiting.run_id),
+        )
+    assert exc_info.value.current.state == "running"
+
+
+async def test_waiting_run_expires_to_paused_on_read(db_factory, monkeypatch):
+    """机会式过期（无常驻清扫）：超过回执窗的 waiting 行在快照读时转 paused。"""
+    monkeypatch.setattr(settings, "approval_token_ttl_seconds", 60)
+    user_id = uuid.uuid4()
+    await _seed_user(db_factory, user_id)
+    waiting = await _make_waiting_run(db_factory, monkeypatch, user_id)
+
+    # 把 updated_at 回拨到过期窗外（真实路径上它记的就是转入 waiting 的时刻）
+    async with db_factory() as session:
+        from sqlalchemy import update
+
+        await session.execute(
+            update(ChatRun)
+            .where(ChatRun.id == waiting.run_id)
+            .values(updated_at=runs._now() - runs.timedelta(seconds=120))
+        )
+        await session.commit()
+
+    snapshot = await runs.get_owned_run(waiting.run_id, user_id)
+    assert snapshot.state == "paused"
+    assert snapshot.error_code == "approval_expired"
+
+
+async def test_find_resume_target_fallback_to_sole_waiting_run(db_factory, monkeypatch):
+    """续跑不带 run_id（老客户端）：唯一在途且 waiting 的行就是绑定目标；带错 id 则不降级。"""
+    user_id = uuid.uuid4()
+    await _seed_user(db_factory, user_id)
+    waiting = await _make_waiting_run(db_factory, monkeypatch, user_id)
+
+    found = await runs.find_resume_target(user_id, None)
+    assert found is not None and found.run_id == waiting.run_id
+
+    with pytest.raises(runs.RunNotFoundError):
+        await runs.find_resume_target(user_id, "run_11111111111111111111111111111111")
+
+
+# ---------------------------------------------------------------------
+# 续看端点：回放 + 跟随 + 终态结束、410、连接数上限
+# ---------------------------------------------------------------------
+async def test_follow_replays_then_ends_at_terminal(db_factory, monkeypatch):
+    """终态 run 的续看：after_seq=0 全量回放到 done 就结束；after_seq 居中只回后半段。"""
+    user_id = uuid.uuid4()
+    await _seed_user(db_factory, user_id)
+
+    async def make_gen(kwargs) -> AsyncIterator:  # noqa: ANN001
+        yield ContentDelta(delta="a")
+        yield ContentDelta(delta="b")
+        yield Done()
+
+    _install_fake_stream(monkeypatch, make_gen)
+    created = await runs.create_and_start_segment(
+        user_id=user_id, snapshot=SimpleNamespace(key="test/model"), request=_request()
+    )
+    assert await _wait_segment(created.run_id) == "completed"
+
+    response = await chat_runs_api.follow_run_events(created.run_id, after_seq=0, user=_user(user_id))
+    frames = await _consume_sse_response(response)
+    assert _frame_types(frames) == ["content", "content", "done"]
+    assert [frame["id"] for frame in frames] == ["1", "2", "3"]
+
+    response2 = await chat_runs_api.follow_run_events(created.run_id, after_seq=2, user=_user(user_id))
+    frames2 = await _consume_sse_response(response2)
+    assert _frame_types(frames2) == ["done"]
+    assert frames2[0]["id"] == "3"
+
+
+async def test_follow_live_then_resume_segment_appends(db_factory, monkeypatch):
+    """活着的 run 上开续看：先回放已发生的、再等新事件；段停在审批时连接结束，
+    续跑后的事件续写同一序列，再开一条续看能从游标处接着看。"""
+    user_id = uuid.uuid4()
+    await _seed_user(db_factory, user_id)
+    gate = asyncio.Event()
+
+    async def make_gen(kwargs) -> AsyncIterator:  # noqa: ANN001
+        if kwargs.get("approvals"):
+            yield ContentDelta(delta="后续")
+            yield Done()
+            return
+        yield ContentDelta(delta="先行")
+        await gate.wait()
+        yield _approval_event()
+
+    _install_fake_stream(monkeypatch, make_gen)
+    created = await runs.create_and_start_segment(
+        user_id=user_id, snapshot=SimpleNamespace(key="test/model"), request=_request()
+    )
+    # 等第一条事件进日志，再开续看
+    for _ in range(100):
+        if await runs.events_length(created.run_id) >= 1:
+            break
+        await asyncio.sleep(0.02)
+
+    response = await chat_runs_api.follow_run_events(created.run_id, after_seq=0, user=_user(user_id))
+    consume_task = asyncio.create_task(_consume_sse_response(response))
+    await asyncio.sleep(0.3)  # 给回放发生的时间：此时只能看到第一条
+    gate.set()
+    frames = await asyncio.wait_for(consume_task, timeout=10)
+    assert _frame_types(frames) == ["content", "approval_required"]
+    assert (await runs.get_owned_run(created.run_id, user_id)).state == "waiting_approval"
+
+    # 续跑第二段后，用旧游标重连续看：只应看到新段的事件
+    await runs.resume_approval_segment(
+        run_id=created.run_id,
+        user_id=user_id,
+        snapshot=SimpleNamespace(key="test/model"),
+        request=_approval_request(created.run_id),
+    )
+    assert await _wait_segment(created.run_id) == "completed"
+    response2 = await chat_runs_api.follow_run_events(created.run_id, after_seq=2, user=_user(user_id))
+    frames2 = await _consume_sse_response(response2)
+    assert _frame_types(frames2) == ["content", "done"]
+    assert [f["id"] for f in frames2] == ["3", "4"]
+
+
+async def test_follow_after_seq_beyond_log_returns_410(db_factory, monkeypatch):
+    """游标大于日志长度（保留期已过/被淘汰）回 410 + code，不静默当空流（设计 §4.2）。"""
+    user_id = uuid.uuid4()
+    await _seed_user(db_factory, user_id)
+
+    async def make_gen(kwargs) -> AsyncIterator:  # noqa: ANN001
+        yield Done()
+
+    _install_fake_stream(monkeypatch, make_gen)
+    created = await runs.create_and_start_segment(
+        user_id=user_id, snapshot=SimpleNamespace(key="test/model"), request=_request()
+    )
+    assert await _wait_segment(created.run_id) == "completed"
+
+    response = await chat_runs_api.follow_run_events(created.run_id, after_seq=99, user=_user(user_id))
+    assert response.status_code == 410
+    assert json.loads(response.body)["code"] == "run_events_expired"
+
+    # 日志被整个淘汰（键消失）但行上 last_seq=1：终态 + 空日志同样 410
+    await get_redis().delete(runs.events_key(created.run_id))
+    response2 = await chat_runs_api.follow_run_events(created.run_id, after_seq=0, user=_user(user_id))
+    assert response2.status_code == 410
+
+
+async def test_follow_connection_cap(db_factory, monkeypatch):
+    """单 run 续看连接数上限：占满后再开一条回 429（设计 §5.1，先此口径）。"""
+    monkeypatch.setattr(settings, "chat_background_run_max_followers", 2)
+    user_id = uuid.uuid4()
+    await _seed_user(db_factory, user_id)
+    row = await runs.create_run_row(
+        user_id=user_id, conversation_id="sess_a", model_key="test/model", client_message_id=None
+    )
+    assert await runs.acquire_follower(row.run_id)
+    assert await runs.acquire_follower(row.run_id)
+    assert not await runs.acquire_follower(row.run_id)
+
+    with pytest.raises(HTTPException) as exc_info:
+        await chat_runs_api.follow_run_events(row.run_id, after_seq=0, user=_user(user_id))
+    assert exc_info.value.status_code == 429
+
+    await runs.release_follower(row.run_id)
+    assert await runs.acquire_follower(row.run_id)
+
+
+# ---------------------------------------------------------------------
+# API 层：开关开时 /api/chat 走后台路径、开关关时端点 404
+# ---------------------------------------------------------------------
+def _install_fake_resolve(monkeypatch):
+    async def fake_resolve(model, *, role="user"):  # noqa: ANN001, ANN202
+        return SimpleNamespace(key="test/model", reasoning_levels=frozenset())
+
+    # api/chat 与 api/chat_runs 各持有自己 import 的名字，两处都要换
+    monkeypatch.setattr(chat_api, "resolve_request_model", fake_resolve)
+    monkeypatch.setattr(chat_runs_api, "resolve_request_model", fake_resolve)
+
+
+async def test_chat_stream_enabled_streams_and_marks_run(db_factory, monkeypatch):
+    """开关开：`POST /api/chat` 建 run 并流式观看，响应头带 run_id，结束后行终态 completed。"""
+    user_id = uuid.uuid4()
+    await _seed_user(db_factory, user_id)
+    _install_fake_resolve(monkeypatch)
+
+    async def make_gen(kwargs) -> AsyncIterator:  # noqa: ANN001
+        yield ContentDelta(delta="你好")
+        yield Done()
+
+    _install_fake_stream(monkeypatch, make_gen)
+    response = await chat_api.chat_stream(_request(), user=_user(user_id))
+    run_id = response.headers.get(chat_api.CHAT_RUN_ID_HEADER)
+    assert run_id and run_id.startswith("run_")
+    frames = await _consume_sse_response(response)
+    assert _frame_types(frames) == ["content", "done"]
+
+    snapshot = await runs.get_owned_run(run_id, user_id)
+    assert snapshot.state == "completed" and snapshot.last_seq == 2
+
+
+async def test_chat_stream_enabled_second_run_conflicts_while_first_active(db_factory, monkeypatch):
+    """同一用户已有在途 run 时再发一轮：409（不是又开一个并发流）；
+    第一段在审批处停下后，带 run_id 的续跑请求绑回同一行并跑完第二段。"""
+    user_id = uuid.uuid4()
+    await _seed_user(db_factory, user_id)
+    _install_fake_resolve(monkeypatch)
+    gate = asyncio.Event()
+
+    async def make_gen(kwargs) -> AsyncIterator:  # noqa: ANN001
+        if kwargs.get("approvals"):
+            yield ContentDelta(delta="完成")
+            yield Done()
+            return
+        await gate.wait()
+        yield _approval_event()
+
+    _install_fake_stream(monkeypatch, make_gen)
+    first_response = await chat_api.chat_stream(_request(), user=_user(user_id))
+    run_id = first_response.headers.get(chat_api.CHAT_RUN_ID_HEADER)
+    assert run_id
+
+    with pytest.raises(HTTPException) as exc_info:
+        await chat_api.chat_stream(_request(), user=_user(user_id))
+    assert exc_info.value.status_code == 409
+
+    gate.set()
+    frames = await _consume_sse_response(first_response)
+    assert _frame_types(frames) == ["approval_required"]
+    waiting = await runs.get_owned_run(run_id, user_id)
+    assert waiting.state == "waiting_approval"
+
+    resume_response = await chat_api.chat_stream(_approval_request(run_id), user=_user(user_id))
+    assert resume_response.headers.get(chat_api.CHAT_RUN_ID_HEADER) == run_id
+    frames2 = await _consume_sse_response(resume_response)
+    assert _frame_types(frames2) == ["content", "done"]
+
+    final = await runs.get_owned_run(run_id, user_id)
+    assert final.state == "completed" and final.segment_no == 2 and final.last_seq == 3
+
+
+async def test_chat_stream_resume_without_run_id_binds_sole_waiting(db_factory, monkeypatch):
+    """老客户端不带 run_id 的审批续跑：回退绑该用户唯一的 waiting 行，行为与现行两段式同形。"""
+    user_id = uuid.uuid4()
+    await _seed_user(db_factory, user_id)
+    _install_fake_resolve(monkeypatch)
+
+    async def make_gen(kwargs) -> AsyncIterator:  # noqa: ANN001
+        if kwargs.get("approvals"):
+            yield Done()
+            return
+        yield _approval_event()
+
+    _install_fake_stream(monkeypatch, make_gen)
+    first = await chat_api.chat_stream(_request(), user=_user(user_id))
+    run_id = first.headers.get(chat_api.CHAT_RUN_ID_HEADER)
+    assert await _consume_sse_response(first) is not None
+    assert (await runs.get_owned_run(run_id, user_id)).state == "waiting_approval"
+
+    resumed = await chat_api.chat_stream(_approval_request(None), user=_user(user_id))
+    assert resumed.headers.get(chat_api.CHAT_RUN_ID_HEADER) == run_id
+    assert _frame_types(await _consume_sse_response(resumed)) == ["done"]
+    assert (await runs.get_owned_run(run_id, user_id)).state == "completed"
+
+
+async def test_runs_endpoints_404_when_switch_off(monkeypatch):
+    """开关关（默认）：runs 端点整体不存在——灰度关闭不该留半套口子。"""
+    monkeypatch.setattr(settings, "chat_background_runs_enabled", False)
+    user = _user(uuid.uuid4())
+    with pytest.raises(HTTPException) as exc_info:
+        await chat_runs_api.get_run("run_00000000000000000000000000000000", user=user)
+    assert exc_info.value.status_code == 404
+    with pytest.raises(HTTPException) as exc_info2:
+        await chat_runs_api.create_run(_request(), user=user)
+    assert exc_info2.value.status_code == 404
+
+
+async def test_create_endpoint_returns_202_snapshot(db_factory, monkeypatch):
+    """POST /api/chat/runs：202 + 快照（run 已 running、last_seq=0），审批形状的 body 在这里 422。"""
+    user_id = uuid.uuid4()
+    await _seed_user(db_factory, user_id)
+    _install_fake_resolve(monkeypatch)
+
+    async def make_gen(kwargs) -> AsyncIterator:  # noqa: ANN001
+        yield Done()
+
+    _install_fake_stream(monkeypatch, make_gen)
+    created = await chat_runs_api.create_run(_request(), user=_user(user_id))
+    assert created.state == "running"
+    assert created.last_seq == 0
+    assert await _wait_segment(created.run_id) == "completed"
+
+    with pytest.raises(HTTPException) as exc_info:
+        await chat_runs_api.create_run(_approval_request(created.run_id), user=_user(user_id))
+    assert exc_info.value.status_code == 422
+
+
+# ---------------------------------------------------------------------
+# 形状：状态集、索引谓词、迁移文件（与 init.sql 的目标形状对齐）
+# ---------------------------------------------------------------------
+def test_chat_run_states_match_design_and_index_predicate():
+    """状态集与设计 §3.2 逐字一致，部分唯一索引谓词含全部在途态——少一个都会静默放行并发。"""
+    assert CHAT_RUN_ACTIVE_STATES == ("queued", "running", "waiting_approval", "paused")
+    indexes = {index.name: index for index in ChatRun.__table__.indexes}
+    unique_index = indexes["ux_chat_run_one_active_per_user"]
+    assert unique_index.unique
+    predicate = str(unique_index.dialect_options["postgresql"]["where"])
+    for state in CHAT_RUN_ACTIVE_STATES:
+        assert f"'{state}'" in predicate
+    assert "ix_chat_run_user_created" in indexes
+
+
+def test_init_sql_and_migration_define_same_chat_run_shape():
+    """init.sql 目标形状与 002 迁移同形（守卫的离线替身）：表名、CHECK 与版本基线都在。"""
+    from pathlib import Path
+
+    init_sql = Path("sql/init.sql").read_text(encoding="utf-8")
+    migration = Path("sql/migrations/002_chat_run.sql").read_text(encoding="utf-8")
+    for text in (init_sql, migration):
+        assert "CREATE TABLE IF NOT EXISTS chat_run" in text
+        assert "ck_chat_run_state" in text
+        assert "ux_chat_run_one_active_per_user" in text
+        for state in CHAT_RUN_ACTIVE_STATES + ("completed", "failed", "cancelled"):
+            assert f"'{state}'" in text
+    assert "'schema_version', '2'" in init_sql

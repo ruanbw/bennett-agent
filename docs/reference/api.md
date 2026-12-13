@@ -129,8 +129,13 @@ X-RateLimit-Reset: 12
 | POST | `/api/chat/title` | Cookie | 账号桶 | `TitleGenerateRequest` → `TitleGenerateResponse` | 由首条提示词生成极简会话标题 |
 | POST | `/api/chat/suggestions` | Cookie | 账号桶 | `StartSuggestionsRequest` → `StartSuggestionsResponse` | 按最近会话生成起步建议；没有历史或生成失败时返回空列表，前端用内置示例兜底 |
 | POST | `/api/chat` | Cookie | 账号桶 | `ChatRequest` → SSE 流 | `text/event-stream`；模型不在白名单 400，一个模型都没启用 503；模型存在但当前角色无权使用时以 `error` 事件拒绝（「当前角色无权使用该模型」），主模型明确不支持图片且本轮带图时同样以 `error` 事件预检拒绝 |
+| POST | `/api/chat/runs` | Cookie（灰度开启时） | 账号桶 | `ChatRequest` → 202 `RunSnapshotResponse` | 后台 run 发起端点（设计 §4.1）：与 `/api/chat` 同校验同前置检查、回 202 快照不流式，客户端拿 `run_id` 后开 events 端点跟随；已有在途 run 时 409（浏览器/客户端带 `Retry-After` 为在途 run 的预计剩余秒数）；审批续跑形状的 body 在这里回 422（走 approvals 端点）。灰度开关关闭时本组端点一律 404 |
+| GET | `/api/chat/runs?state=active`（同义：`/api/chat/runs/active`） | Cookie（灰度开启时） | 无 | 可选 `conversation_id` → `RunSnapshotResponse[]` | 只回自己的在途 run（`queued`/`running`/`waiting_approval`/`paused`），刷新恢复的发现面；`state` 传别的值 422 |
+| GET | `/api/chat/runs/{run_id}` | Cookie（灰度开启时，owner） | 无 | — → `RunSnapshotResponse` | 状态快照：按 `(id, user_id)` 双查，不属于与不存在统一 404 |
+| GET | `/api/chat/runs/{run_id}/events?after_seq=N` | Cookie（灰度开启时，owner） | 跟随连接数上限 429 | `after_seq`（默认 0）→ SSE 流（帧带 `id: <seq>`） | 先回放 `seq > N` 的存量再轮询续看（250ms 一轮）；回放到段尾且 run 离开 `running` 即结束本条连接；游标过期（大于日志长度/日志已淘汰）回 410 + `code=run_events_expired`，客户端改读快照 + sync 消息。取消端点是二期，本表暂无 |
+| POST | `/api/chat/runs/{run_id}/approvals` | Cookie（灰度开启时，owner） | 账号桶 | `ChatRequest`（须带 approvals）→ 202 `RunSnapshotResponse` | 审批续跑（设计 §4.4）：条件迁移 `waiting_approval → running` 抢生产者，抢不到 409；段内回执验签仍走既有两段式，验签失败时 run 回 `waiting_approval`（快照 `error_code=approval_expired`）而不判终态 |
 
-`POST /api/chat` 的响应头固定带 `Content-Type: text/event-stream`、`Cache-Control: no-store`、`X-Accel-Buffering: no`，并显式去掉 `Connection: keep-alive`（HTTP/2 禁止该标头，网关会重置流）。
+`POST /api/chat` 的响应头固定带 `Content-Type: text/event-stream`、`Cache-Control: no-store`、`X-Accel-Buffering: no`，并显式去掉 `Connection: keep-alive`（HTTP/2 禁止该标头，网关会重置流）。灰度开关 `CHAT_BACKGROUND_RUNS_ENABLED` 开启时，`POST /api/chat` 改走后台 run 路径：行为差异是客户端断开不再终止本轮（生成在服务端的 detached 任务里继续、事件落 Redis List 可续看），且响应头多一个 `X-Chat-Run-Id`（前端据此存 run 标识做刷新恢复）；已有在途 run 时新一轮回 409。开关关闭（默认）时本段逐字不变。
 每帧是一个 JSON 对象，`type` 作判别键，事件清单见 [API 与 SSE 契约](../design/api.md)。
 
 ### `ChatRequest`
@@ -145,6 +150,8 @@ X-RateLimit-Reset: 12
 | `permissions` | str[]（≤32） | 否 | 本会话授予的权限键；`null`/缺失用服务端默认（`read` + `network`），`[]` 表示不预授权。未知键 422 |
 | `approvals` | `{tool_call_id: bool}`（≤50 条） | 否 | 待审批工具调用的决定；id 必须在历史里出现过，缺失的一律按拒绝处理 |
 | `approval_reasons` | `{tool_call_id: str}` | 否 | 拒绝理由；仅对 `approvals` 为拒绝（false）的条目生效，批准条目与未知 id 一律忽略，单条服务端截断至 500 字符（不报错）、trim 后为空的条目丢弃；不进 `approval_token` 签名、不落 `tool_audit` |
+| `run_id` | str（`run_...`，≤64） | 否 | 续跑审批时绑定的后台 run 标识；仅灰度开关开启且带 approvals 时服务端据此找 `waiting_approval` 行，找不到回 404。未带时（老客户端）回退绑该用户唯一的在途行 |
+| `client_message_id` | str（≤64） | 否 | 客户端助手消息 id：建 run 时落 `chat_run.client_message_id` 作落库对齐键，服务端只存不用做寻址、不校验真伪 |
 
 历史总长度上限 `MAX_HISTORY_CHARS` = 400000 字符（`content` 与 `thinking` 之和）。
 

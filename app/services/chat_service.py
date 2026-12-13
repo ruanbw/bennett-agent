@@ -370,12 +370,17 @@ async def stream_chat_events(
     permissions: list[str] | None = None,
     approval_token: str | None = None,
     approval_reasons: dict[str, str] | None = None,
+    total_budget_seconds: float | None = None,
 ) -> AsyncGenerator[ChatEvent, None]:
     """产出本轮对话的聊天事件流，必以 `Done` 或 `StreamError` 收尾。
 
     `snapshot` 由调用方（`app/api/chat.py`）解析后传入：白名单、目标与窗口上限共用同一次读库结果。
     `permissions` 是本会话已授予的权限键（`None` 表示客户端未指定，使用默认授权）。
     超预算以 `context_overflow` 收尾；上游瞬时失败只在还没向客户端产出任何事件时才重试。
+
+    `total_budget_seconds` 是本轮总时长预算：`None` 沿用模块常量 `TOTAL_STREAM_BUDGET_SECONDS`
+    （同步路径行为逐字不变）；后台 run 路径传「run 剩余时限」进来，否则一个 segment 内部还会
+    撞 600s 墙（设计 `docs/design/background-runs.md` §5.2 的 segment 内预算参数化）。
     """
     seen_clarification_ids: set[str] = set()
     model_name = snapshot.key
@@ -703,7 +708,11 @@ async def stream_chat_events(
         return
 
     loop = asyncio.get_running_loop()
-    deadline = loop.time() + TOTAL_STREAM_BUDGET_SECONDS
+    # 本轮生效的总预算：未传参就是模块常量，老路径一字不变；后台 run 传剩余时限（见 docstring）。
+    effective_budget_seconds: float = (
+        TOTAL_STREAM_BUDGET_SECONDS if total_budget_seconds is None else max(float(total_budget_seconds), 0.0)
+    )
+    deadline = loop.time() + effective_budget_seconds
     attempt = 0
     # 首字节耗时是用户感知「卡不卡」的来源，起点在 `deadline` 之前
     stream_started_at = loop.time()
@@ -781,7 +790,7 @@ async def stream_chat_events(
                 try:
                     remaining = deadline - loop.time()
                     if remaining <= 0:
-                        raise StreamTimeoutError(f"超出总时长预算 {TOTAL_STREAM_BUDGET_SECONDS}s")
+                        raise StreamTimeoutError(f"超出总时长预算 {effective_budget_seconds:g}s")
 
                     # 运行结果只从末尾的 `AgentRunResultEvent` 取，真实用量在里面。
                     run_result = None
@@ -879,7 +888,7 @@ async def stream_chat_events(
                     error_id = _new_error_id()
                     logger.warning(
                         "流式生成超出总时长预算 %ss，已中止 (error_id=%s, model=%s)",
-                        TOTAL_STREAM_BUDGET_SECONDS,
+                        effective_budget_seconds,
                         error_id,
                         model_name,
                     )

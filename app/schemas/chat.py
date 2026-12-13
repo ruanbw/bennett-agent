@@ -244,6 +244,22 @@ class ChatRequest(BaseModel):
         default=None,
         description="审批回执：原样带回上一轮 approval_required 事件里的 value",
     )
+    #: 后台 run 关联（设计 `docs/design/background-runs.md` §4.4 一期最小接法）：只在审批续跑时用。
+    #: 普通新请求带了它不改变语义（建新 run 时不认领旧行）；续跑时服务端据它找 `waiting_approval`
+    #: 的 run 行并 CAS 起新 segment。未带时（老客户端）服务端回退到「该用户唯一的在途 run」。
+    run_id: str | None = Field(
+        default=None,
+        max_length=64,
+        pattern=r"^run_[A-Za-z0-9_-]{1,59}$",
+        description="续跑审批时绑定的后台 run 标识（run_<uuid4 hex>）；仅灰度开关开启时生效",
+    )
+    #: 客户端那条助手消息的 id：建 run 时落进 `chat_run.client_message_id`，只存不用做寻址
+    #: （设计 §3.1）。服务端不校验它与历史的对应关系——它是客户端落库行的对齐键，不是凭据。
+    client_message_id: str | None = Field(
+        default=None,
+        max_length=64,
+        description="客户端助手消息 id（落库对齐用，服务端只存不用）",
+    )
 
     _strip_model = field_validator("model", mode="before")(_strip_optional_model)
 

@@ -33,6 +33,7 @@ from app.db.maintenance import (
 )
 from app.db.models.attachment import Attachment
 from app.db.models.audit import AdminAudit
+from app.db.models.chat_run import ChatRun  # noqa: F401 - 状态面权威表，见 app/db/models/chat_run.py
 from app.db.models.provider import AppSetting, ModelProvider, ProviderModel
 from app.db.models.sandbox import SandboxCommand, SandboxLease  # noqa: F401
 from app.db.models.sync import Conversation, Message, SyncCounter
@@ -56,6 +57,7 @@ __all__ = [
     "DATABASE_URL",
     "AccessToken",
     "AdminAudit",
+    "ChatRun",
     "AppSetting",
     "Attachment",
     "Base",

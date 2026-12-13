@@ -6,6 +6,7 @@ import {
   flushAllRunsNow,
   registerLifecycleFlush,
   requestSessionMessagesReload,
+  resumePersistedServerRun,
   startChatRun,
 } from './chat-runs'
 
@@ -18,6 +19,8 @@ const mocks = vi.hoisted(() => ({
   update: vi.fn(async (_id: string, _changes: Record<string, unknown>) => 1),
   sessionUpdate: vi.fn(async (_id: string, _changes: Record<string, unknown>) => 1),
   streamChat: vi.fn(),
+  streamRunEvents: vi.fn(),
+  fetchChatRunSnapshot: vi.fn(),
   /** loadSessionMessages 读回的记录（真实实现按 seq 优先、createdAt 兜底排序）。 */
   records: [] as MessageRecord[],
   /** `db.messages.get`：审批续跑清空前的快照来源。 */
@@ -43,7 +46,11 @@ vi.mock('../db', () => ({
   },
 }))
 
-vi.mock('./chat-transport', () => ({ streamChat: mocks.streamChat }))
+vi.mock('./chat-transport', () => ({
+  streamChat: mocks.streamChat,
+  streamRunEvents: mocks.streamRunEvents,
+  fetchChatRunSnapshot: mocks.fetchChatRunSnapshot,
+}))
 
 /** 吐完预设事件后一直挂着：模拟「仍在生成」。 */
 function pendingStream(...events: ChatEvent[]): void {
@@ -69,6 +76,8 @@ beforeEach(() => {
   mocks.update.mockReset().mockResolvedValue(1)
   mocks.sessionUpdate.mockReset().mockResolvedValue(1)
   mocks.streamChat.mockReset()
+  mocks.streamRunEvents.mockReset()
+  mocks.fetchChatRunSnapshot.mockReset().mockResolvedValue(null)
   mocks.records.length = 0
   mocks.record = null
   mocks.get.mockReset().mockImplementation(async () => mocks.record)
@@ -643,5 +652,73 @@ describe('忽略审批（dismissApproval）', () => {
     mocks.update.mockClear()
     expect(() => dismissApproval('')).not.toThrow()
     expect(mocks.update).not.toHaveBeenCalled()
+  })
+})
+
+describe('resumePersistedServerRun（刷新恢复）', () => {
+  const halfRecord = (overrides: Partial<MessageRecord> = {}): MessageRecord =>
+    ({
+      id: 'm_a',
+      sessionId: 'a',
+      role: 'assistant',
+      content: '半截',
+      createdAt: 1,
+      incomplete: true,
+      serverRunId: 'run_resume1',
+      lastSeq: 1,
+      ...overrides,
+    }) as MessageRecord
+
+  it('快照在途、记录带游标：按 lastSeq 续看并把终态落库', async () => {
+    mocks.fetchChatRunSnapshot.mockResolvedValue({
+      run_id: 'run_resume1',
+      state: 'running',
+      segment_no: 1,
+      last_seq: 3,
+    })
+    mocks.streamRunEvents.mockImplementation(async function* (
+      _runId: string,
+      _afterSeq: number,
+      params: { onSeq?: (seq: number) => void },
+    ) {
+      params.onSeq?.(2)
+      yield { type: 'content', delta: '后续' } as ChatEvent
+      params.onSeq?.(3)
+      yield { type: 'done' } as ChatEvent
+    })
+
+    await resumePersistedServerRun('a', [halfRecord()])
+
+    await vi.waitFor(() => expect(getRun('a')?.finished).toBe(true))
+    expect(mocks.streamRunEvents).toHaveBeenCalledWith('run_resume1', 1, expect.anything())
+    expect(mocks.update).toHaveBeenCalledWith(
+      'm_a',
+      expect.objectContaining({ content: '半截后续', serverRunId: 'run_resume1', lastSeq: 3, incomplete: false }),
+    )
+  })
+
+  it('快照读不到（开关关闭/不存在）：不续看、不建内存 run', async () => {
+    mocks.fetchChatRunSnapshot.mockResolvedValue(null)
+
+    await resumePersistedServerRun('a', [halfRecord({ serverRunId: 'run_resume2' })])
+
+    expect(mocks.streamRunEvents).not.toHaveBeenCalled()
+    expect(getRun('a')).toBeFalsy()
+  })
+
+  it('记录没有 serverRunId（老路径）：连快照请求都不发', async () => {
+    await resumePersistedServerRun('a', [halfRecord({ serverRunId: null })])
+
+    expect(mocks.fetchChatRunSnapshot).not.toHaveBeenCalled()
+    expect(mocks.streamRunEvents).not.toHaveBeenCalled()
+  })
+
+  it('同一 run 只尝试一次：重复回读不重复发请求', async () => {
+    mocks.fetchChatRunSnapshot.mockResolvedValue(null)
+
+    await resumePersistedServerRun('a', [halfRecord({ serverRunId: 'run_resume3' })])
+    await resumePersistedServerRun('a', [halfRecord({ serverRunId: 'run_resume3' })])
+
+    expect(mocks.fetchChatRunSnapshot).toHaveBeenCalledTimes(1)
   })
 })

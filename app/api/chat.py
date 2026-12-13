@@ -3,6 +3,7 @@
 """
 
 from contextlib import AsyncExitStack
+from datetime import datetime, timezone
 from typing import Any
 
 import anyio
@@ -22,6 +23,7 @@ from app.schemas.chat import (
 )
 from app.schemas.events import ChatEvent
 from app.schemas.suggestions import StartSuggestionsRequest, StartSuggestionsResponse
+from app.services import chat_run_service
 from app.services.agent_factory import normalize_reasoning_effort
 from app.services.auth import current_active_user
 from app.services.chat_service import generate_start_suggestions, generate_title_from_prompt, stream_chat_events
@@ -36,6 +38,10 @@ SSE_HEADERS = {
     "Cache-Control": "no-store",
     "X-Accel-Buffering": "no",
 }
+
+#: 后台 run 灰度路径下本轮 run 的标识回传头：前端从响应头取 `run_id` 存进会话状态，
+#: 刷新/重连时用它调续看端点（设计 §7）。老路径没有这个头，前端按缺席处理即可。
+CHAT_RUN_ID_HEADER = "X-Chat-Run-Id"
 
 #: 单次 ASGI send 超时：半开连接下 `await send` 会无限阻塞（库默认不设超时），一直占着上游额度。
 SSE_SEND_TIMEOUT_SECONDS = 30.0
@@ -213,6 +219,119 @@ def validate_reasoning_effort(snapshot: ChatModelSnapshot, reasoning_effort: str
         )
 
 
+def _background_run_conflict_http(exc: chat_run_service.ActiveRunConflictError) -> HTTPException:
+    """在途 run 已存在 → 409，Retry-After 给在途 run 的预计剩余（设计 §5.1）。"""
+    retry_after = 5
+    detail = "当前已有进行中的后台任务，请等它结束后再发起"
+    if exc.active is not None:
+        retry_after = max(1, int((exc.active.deadline_at - datetime.now(timezone.utc)).total_seconds()))
+        detail = f"当前已有进行中的后台任务（{exc.active.run_id}），请等它结束后再发起"
+    return HTTPException(status_code=409, detail=detail, headers={"Retry-After": str(retry_after)})
+
+
+def _background_run_response(run_id: str):
+    """初始观看流：先订阅队列、调用方再起任务（顺序保证不丢开头几条事件）。
+
+    生成与观看解耦在这里落地：这条 SSE 只是 executor 的一个观看者，客户端断开时生成器收尾只
+    做 `unsubscribe`（见 `_run_viewer_generator` 的 finally），detached 任务继续跑并继续往
+    事件日志里写。返回 `(响应, 队列)` 以便起任务失败时先摘队列再回错。
+    """
+    queue = chat_run_service.subscribe_run(run_id)
+
+    async def viewer_generator():
+        try:
+            while True:
+                item = await queue.get()
+                if item is None:
+                    break
+                seq, payload = item
+                yield ServerSentEvent(data=payload, id=str(seq))
+        finally:
+            chat_run_service.unsubscribe_run(run_id, queue)
+
+    response = ChatEventSourceResponse(
+        viewer_generator(),
+        media_type="text/event-stream",
+        headers={**SSE_HEADERS, CHAT_RUN_ID_HEADER: run_id},
+    )
+    return response, queue
+
+
+async def _try_background_chat(request: ChatRequest, user: User):
+    """灰度开关开时 `POST /api/chat` 的后台路径；返回 None 表示走下面逐字不变的老同步路径。
+
+    老路径的触发条件：本请求是审批续跑形状、却找不到 `waiting_approval` 的 run 行
+    （例如轮次是开关打开之前在老路径跑的）——找不到就该按老行为跑完，而不是替它编一行。
+    其余情况（新建一轮、或明确绑到了等待中的 run）都在这里建行/续行并起 detached 任务。
+
+    名额口径按设计 §5.1：run **不占**在途流名额（限流靠部分唯一索引「每用户一个在途」，
+    占名额只会让「发了 run 然后关页」把交互流名额锁死）；月度预算只在新建一轮时查一次，
+    续跑的后续 segment 不复查（§5.4）。预算落账仍随 usage 事件在生成器既有路径发生。
+    """
+    if request.is_resuming_approval:
+        try:
+            target = await chat_run_service.find_resume_target(user.id, request.run_id)
+        except chat_run_service.RunNotFoundError:
+            raise HTTPException(status_code=404, detail="后台任务不存在") from None
+        if target is None:
+            return None
+        if target.state != "waiting_approval":
+            raise HTTPException(
+                status_code=409,
+                detail=f"后台任务当前状态为 {target.state}，无法续跑审批",
+            )
+        snapshot = await resolve_request_model(request.model or target.model, role=user.role)
+        validate_reasoning_effort(snapshot, request.reasoning_effort)
+        response, queue = _background_run_response(target.run_id)
+        try:
+            await chat_run_service.resume_approval_segment(
+                run_id=target.run_id,
+                user_id=user.id,
+                snapshot=snapshot,
+                request=request,
+            )
+        except chat_run_service.RunStateConflictError as exc:
+            chat_run_service.unsubscribe_run(target.run_id, queue)
+            raise HTTPException(
+                status_code=409,
+                detail=f"后台任务当前状态为 {exc.current.state}，无法续跑审批",
+            ) from None
+        return response
+
+    # 新建一轮：与老路径同一前置顺序（预算 → 模型解析），然后建行、订阅、起任务。
+    await enforce_monthly_token_budget(user)
+    snapshot = await resolve_request_model(request.model, role=user.role)
+    validate_reasoning_effort(snapshot, request.reasoning_effort)
+    try:
+        row = await chat_run_service.create_run_row(
+            user_id=user.id,
+            conversation_id=request.session_id,
+            model_key=snapshot.key or None,
+            client_message_id=request.client_message_id,
+        )
+    except chat_run_service.ActiveRunConflictError as exc:
+        raise _background_run_conflict_http(exc) from None
+    response, queue = _background_run_response(row.run_id)
+    try:
+        await chat_run_service.start_segment(
+            row.run_id,
+            snapshot=snapshot,
+            request=request,
+            user_id=user.id,
+            from_state="queued",
+            segment_no=1,
+            initial_seq=0,
+            deadline_at=row.deadline_at,
+        )
+    except chat_run_service.RunStateConflictError as exc:
+        chat_run_service.unsubscribe_run(row.run_id, queue)
+        raise HTTPException(
+            status_code=409,
+            detail=f"后台任务当前状态为 {exc.current.state}，无法启动",
+        ) from None
+    return response
+
+
 @router.get(
     "/models",
     response_model=ModelListResponse,
@@ -278,6 +397,13 @@ async def generate_suggestions(
 )
 async def chat_stream(request: ChatRequest, user: User = Depends(current_active_user)):  # noqa: B008
     """逐字返回思考过程、工具调用与生成内容；客户端无状态上传完整历史，服务端不留会话状态。"""
+    # 灰度开关开时先走后台 run 路径（建行 + detached 任务 + 初始观看流，见 `_try_background_chat`）；
+    # 找不到可绑的 run（续跑形状但无在途行）时返回 None 落回下面逐字不变的老同步路径。
+    # 开关关（默认）时这一段整段跳过，老路径行为不变。
+    if settings.chat_background_runs_enabled:
+        background_response = await _try_background_chat(request, user)
+        if background_response is not None:
+            return background_response
     # 月度预算在解析模型/开流之前拦（限流依赖已在上面先跑）：已超限时连一次模型解析
     # 都不做。前置拒绝走 HTTPException，与下面 resolve_request_model 的 400/503 同一形状。
     await enforce_monthly_token_budget(user)

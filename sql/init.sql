@@ -270,6 +270,43 @@ CREATE INDEX IF NOT EXISTS ix_usage_ledger_user_created ON usage_ledger (user_id
 -- 管理端按月汇总的形状：created_at 定窗口、model 做分组键（见 app/api/admin.py）
 CREATE INDEX IF NOT EXISTS ix_usage_ledger_created_model ON usage_ledger (created_at, model);
 
+-- 后台 run：一轮对话被解绑为可断开续看的后台任务后的一行服务端记录（设计
+-- docs/design/background-runs.md §3）。事件正文住 Redis List（热存、按保留期自然过期），
+-- 本表只存状态面：状态迁移走条件 UPDATE，last_seq 是事件日志的已落游标（seq 从 1 起等于
+-- List 下标 +1）。请求原文刻意不进本表。列与约束与 app/db/models/chat_run.py 逐字一致。
+-- state 取值见 CHAT_RUN_STATES（queued/running/waiting_approval/paused/completed/failed/
+-- cancelled；cancelled 与 running→paused 一期不产生迁移，先把取值放进 CHECK，见设计 §3.2 注）。
+CREATE TABLE IF NOT EXISTS chat_run (
+    id                  VARCHAR(64) NOT NULL PRIMARY KEY,
+    user_id             UUID        NOT NULL REFERENCES "user" (id) ON DELETE CASCADE,
+    -- 客户端会话标识 sess_<...>；不带会话的请求可空，run 照样跑（设计 §3.1）。
+    conversation_id     VARCHAR(64),
+    state               VARCHAR(16) NOT NULL,
+    segment_no          INTEGER     NOT NULL DEFAULT 1,
+    last_seq            BIGINT      NOT NULL DEFAULT 0,
+    -- 启动时解析出的模型路由键快照（只存键名，不存目标/密钥）；解析残缺时可空。
+    model               VARCHAR(255),
+    client_message_id   VARCHAR(64),
+    deadline_at         TIMESTAMPTZ NOT NULL,
+    cancel_requested_at TIMESTAMPTZ,
+    worker_id           VARCHAR(64),
+    -- 终态失败类别短语，只存类别不存原文（与 StreamError.code 同纪律，设计 §3.1）。
+    error_code          VARCHAR(32),
+    created_at          TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at          TIMESTAMPTZ NOT NULL DEFAULT now(),
+    finished_at         TIMESTAMPTZ,
+    CONSTRAINT ck_chat_run_state CHECK (
+        state IN ('queued', 'running', 'waiting_approval', 'paused', 'completed', 'failed', 'cancelled')
+    )
+);
+-- 每用户至多一个在途 run：一用户一台沙箱一个 workspace，并发上限靠库层谓词兜底（设计 §5.1），
+-- 谓词须与 app/db/models/chat_run.py:CHAT_RUN_ACTIVE_STATES 一致。
+CREATE UNIQUE INDEX IF NOT EXISTS ux_chat_run_one_active_per_user
+    ON chat_run (user_id)
+    WHERE state IN ('queued', 'running', 'waiting_approval', 'paused');
+-- 「我的在途 run」列表形状：WHERE user_id=? AND state 在在途集 ORDER BY created_at DESC。
+CREATE INDEX IF NOT EXISTS ix_chat_run_user_created ON chat_run (user_id, created_at DESC);
+
 -- 管理动作的结构化审计：只记 who/what/when 与字段名，绝不记值——延续 provider_write
 -- 文本日志「值不进日志」的契约，否则密钥/配置原文会进这张可查询的表。
 -- actor_user_id 可空（环境变量引导/脚本等无 actor 的写入也要留痕）；ON DELETE SET NULL
@@ -321,5 +358,5 @@ ON CONFLICT (email) DO NOTHING;
 -- 应用启动时会跳过这一行（留作缺失），让运行器按版本 0 起补齐全部迁移后自行置位。
 -- bump 流程见文件头注释。
 INSERT INTO app_setting (key, value, updated_at)
-VALUES ('schema_version', '1', now())
+VALUES ('schema_version', '2', now())
 ON CONFLICT (key) DO NOTHING;

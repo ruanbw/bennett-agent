@@ -154,6 +154,11 @@ Redis 故障时的行为由限流那两个字段决定（见下一节），缓�
 | --- | --- | --- | --- |
 | `CHAT_RATE_LIMIT_PER_MINUTE` | int | `30` | 单个**账号**每分钟的对话/标题请求数（≥0，0 = 不限流）。 |
 | `USAGE_MONTHLY_TOKEN_BUDGET_PER_USER` | int | `0` | 单个用户每个自然月（UTC）的 token 预算（≥0，0 = 不限制）。口径是账本 `prompt_tokens + completion_tokens`（计费口径），`cache_read_tokens` 是 prompt 子集不重复计。全局一个数、不按角色分级，`superadmin` 豁免；只在对话入口的下一轮开始前拦截（在飞轮次可冲过预算，不做流中途掐断），标题/建议等内部调用不拦。后端「系统配置」里可改，改完对新请求立刻生效。 |
+| `CHAT_BACKGROUND_RUNS_ENABLED` | bool | `False` | 后台 run 灰度开关（设计 [后台运行与长任务](../design/background-runs.md) §4.1/§8 一期）。关（默认）时对话主链路逐字不变、`/api/chat/runs*` 一律 404；开后生成与 HTTP 解耦（断开不终止本轮、事件落 Redis List 可续看、`POST /api/chat` 响应头带 `X-Chat-Run-Id`）。 |
+| `CHAT_BACKGROUND_RUN_MAX_SECONDS` | int | `3600` | 单个后台 run 的总时限（秒，≥60），启动时写入 `deadline_at` 后只被沙箱硬 TTL 收窄。默认值是设计建议值（§5.2/§10 Q1 未决，待二期指标校准）。 |
+| `CHAT_BACKGROUND_RUN_EVENT_RETENTION_SECONDS` | int | `86400` | run 事件日志（Redis List）在终态后的保留秒数（≥60）。这就是事件原文在服务端的存活期，事件面只对 run 主人开放（设计 §9）。数值未决（§10 Q5）。 |
+| `CHAT_BACKGROUND_RUN_MAX_EVENTS` | int | `100000` | 单 run 事件条数上限（≥1000）：seq 等于 List 下标 +1，截断头部会破坏游标，故超限整 run 判失败（`error_code=event_log_full`）而不截断。 |
+| `CHAT_BACKGROUND_RUN_MAX_FOLLOWERS` | int | `3` | 单个 run 同时允许的续看（events SSE）连接数（≥1），超限 429。仅统计续看端点。 |
 | `AUTH_RATE_LIMIT_PER_MINUTE` | int | `10` | 单个**来源 IP** 每分钟的登录 / 注册请求数（≥0）。登录与注册各自一个桶（桶名取路径末段，`app/api/rate_limit.py:401`）。 |
 | `CHANGE_PASSWORD_RATE_LIMIT_PER_MINUTE` | int | `5` | 单个**账号**每分钟的改密请求数（≥0）。每次校验当前密码都是一次 Argon2 计算（`app/api/auth.py:147`）。 |
 | `ACCOUNT_LOGIN_FAILURE_LIMIT_PER_HOUR` | int | `20` | 单个**账号**每小时允许的登录失败次数（≥0，0 = 不限）。按 IP 的桶换个出口就能绕过，分布式凭据填充只能按账号拦（ASVS 2.2.1 的上限是每小时 100 次，这里更严）。只在失败分支累加，所以正确密码永远能登录，被锁住的只是「继续猜」；超限返回 429 带 `Retry-After`。 |

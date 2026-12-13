@@ -296,6 +296,11 @@ async def find_destroyable(
 ) -> list[DestroyCandidate]:
     """回收候选集：`ready`/`paused`/`destroy_failed`/`destroying` 中到期或空闲过久的租约。
     只给候选，不是「该杀的」：心跳在 Redis，调用方必须逐个用 `heartbeat_alive` 复核后再销毁。
+
+    TODO（二期，设计 `docs/design/background-runs.md` §5.3/§8）：排除 `user_id` 在 `chat_run`
+    有 `queued/running/waiting_approval` 行的租约出空闲回收候选集（硬 TTL 除外）——后台 run
+    期间用户关了页就没有心跳、审批等待期必然超过空闲阈值，没这道排除开关打开时沙箱会被
+    中途回收、run 里的工具随即走既有降级。一期只在这里留标记，不改候选语义。
     """
     now = now or datetime.now(timezone.utc)
     idle = settings.sandbox_idle_seconds if idle_seconds is None else idle_seconds

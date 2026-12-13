@@ -38,6 +38,10 @@ function runFields(run: Run): MessageChanges {
     // 才知道「上一次到底要调用什么」。不落库的话刷新一次审批框就永久消失，
     // 那一轮被拦下的调用再也无法执行。
     approval: run.approval ?? null,
+    // 后台 run 游标：与本轮内容同一个写点落库（saveProgress/saveFinal 共用 runFields），
+    // 保证「内容到哪、seq 到哪」是配对快照——刷新后按 lastSeq 续看时不会重复已落库部分。
+    serverRunId: run.serverRunId ?? null,
+    lastSeq: run.lastSeq ?? 0,
   };
 }
 

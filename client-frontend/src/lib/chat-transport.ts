@@ -137,6 +137,18 @@ export interface StreamChatParams {
   approvalReasons?: Record<string, string> | null;
   /** 审批回执：原样带回 `approval_required` 事件里的 `approval_token`。 */
   approvalToken?: string | null;
+  /**
+   * 续跑绑定的服务端 run 标识：只在带着审批决定时才上行（灰度路径据此找等待中的行）；
+   * 不带时服务端回退到该用户唯一的在途行（老客户端未发版期间的兼容口径）。
+   */
+  runId?: string | null;
+  /**
+   * 响应头 `X-Chat-Run-Id` 的回调：灰度路径每轮都会带，调用方据此把 run 标识写进会话状态，
+   * 刷新后凭它续看。开关关闭时老服务端没有这个头，回调不触发。
+   */
+  onRunId?: (runId: string) => void;
+  /** 每帧 `id: <seq>` 的回调：游标推进的唯一信号（持续化层据此落 lastSeq）。无 id 的老帧不触发。 */
+  onSeq?: (seq: number) => void;
   signal: AbortSignal;
 }
 
@@ -241,6 +253,7 @@ function takeLines(buffer: string): { lines: string[]; rest: string } {
 async function* parseEventStream(
   body: ReadableStream<Uint8Array>,
   onParseError: ParseErrorHandler,
+  onFrameId?: (id: string) => void,
 ): AsyncGenerator<ChatEvent> {
   const reader = body.getReader();
   const decoder = new TextDecoder('utf-8');
@@ -303,6 +316,10 @@ async function* parseEventStream(
 
         // 空行 = 一帧结束（WHATWG：空行就是两个连续的行终止符，随便哪种组合）
         if (frameLines.length > 0) {
+          // SSE 的 `id:` 行是续看游标的信号（后台 run 路径每帧都带）：在 yield 本帧事件之前
+          // 先报给调用方，保证「事件已应用」与「游标已推进」不会被拆到两轮回调里乱序。
+          const idLine = frameLines.find((line) => line.startsWith('id:'));
+          if (idLine && onFrameId) onFrameId(idLine.slice('id:'.length).trim());
           const event = parseFrame(frameLines.join('\n'), onParseError);
           frameLines = [];
           frameChars = 0;
@@ -325,6 +342,8 @@ async function* parseEventStream(
       // 攒了一半的行要接上残片一起解析：残片里可能只有那个被扣下的孤立 CR，
       // 直接丢掉就把这一帧的最后一行连同整帧一起丢了。
       const tailText = frameLines.length > 0 ? `${frameLines.join('\n')}\n${buffer}` : buffer;
+      const tailIdLine = tailText.split(LINE_SEPARATOR).find((line) => line.startsWith('id:'));
+      if (tailIdLine && onFrameId) onFrameId(tailIdLine.slice('id:'.length).trim());
       const tail = parseFrame(tailText, onParseError);
       if (tail !== undefined) yield tail;
     }
@@ -385,6 +404,9 @@ export async function* streamChat({
   approvals = null,
   approvalReasons = null,
   approvalToken = null,
+  runId = null,
+  onRunId,
+  onSeq,
   signal,
 }: StreamChatParams): AsyncGenerator<ChatEvent> {
   // 走 apiFetch：带上 cookie，并在会话过期（401）时通知全局退回登录页。
@@ -425,6 +447,8 @@ export async function* streamChat({
         : {}),
       // 只有带审批决定时才需要回执：普通请求带上它没有意义
       ...(approvals && Object.keys(approvals).length > 0 && approvalToken ? { approval_token: approvalToken } : {}),
+      // run 绑定只在续跑时上行：普通新请求带旧 run_id 没有语义（服务端建新行时不认领）
+      ...(approvals && Object.keys(approvals).length > 0 && runId ? { run_id: runId } : {}),
     }),
     signal,
     timeoutMs: PRE_HEADER_TIMEOUT_MS,
@@ -438,14 +462,31 @@ export async function* streamChat({
   }
   await assertEventStreamContentType(response);
 
+  // 后台 run 标识走响应头（灰度路径）：拿到就立刻回填给编排层，之后落库都带上它。
+  // 开关关闭时老服务端没有这个头，回调不触发、行为与从前一致。必须在读第一帧之前报，
+  // 保证 saveProgress 写下的记录里 run_id 与首批内容配对。
+  const headerRunId = response.headers.get('x-chat-run-id');
+  if (headerRunId) onRunId?.(headerRunId);
+
   let sawTerminal = false;
   let damaged = false;
 
-  for await (const event of parseEventStream(response.body, (error, payload) => {
-    // 丢掉一帧意味着用户会看到一段内容缺口，必须留下可诊断的痕迹
-    damaged = true;
-    console.error('SSE JSON 解析错误:', error, '原始数据:', payload);
-  })) {
+  for await (const event of parseEventStream(
+    response.body,
+    (error, payload) => {
+      // 丢掉一帧意味着用户会看到一段内容缺口，必须留下可诊断的痕迹
+      damaged = true;
+      console.error('SSE JSON 解析错误:', error, '原始数据:', payload);
+    },
+    // 帧 id（seq）转发：灰度路径每帧都带，老服务端没有 id 行时不触发。游标只进不退
+    // 由调用方（store）保证，这里只做数值化。
+    onSeq
+      ? (id) => {
+          const seq = Number(id);
+          if (Number.isFinite(seq)) onSeq(seq);
+        }
+      : undefined,
+  )) {
     // `done` 与 `error` 都是契约里的合法终止事件
     if (event.type === 'done' || event.type === 'error') sawTerminal = true;
     yield event;
@@ -456,5 +497,89 @@ export async function* streamChat({
   if (!sawTerminal || damaged) {
     const incomplete: TransportIncompleteEvent = { type: TRANSPORT_INCOMPLETE, damaged };
     yield incomplete;
+  }
+}
+
+// ---------------------------------------------------------------------
+// 后台 run 续看（灰度路径）：快照 + 跟随流
+// ---------------------------------------------------------------------
+
+/** run 快照里前端需要的最小投影（完整形状在后端 `RunSnapshotResponse`）。 */
+export interface ChatRunSnapshot {
+  run_id: string;
+  state: string;
+  segment_no: number;
+  last_seq: number;
+}
+
+/**
+ * 取 run 快照：404（开关关闭 / 不属于当前账号 / 不存在）与任何读失败都回 null——
+ * 续看是「能续则续」的增强路径，失败时保持现行半截显示口径，不把恢复尝试变成新错误。
+ */
+export async function fetchChatRunSnapshot(runId: string, signal?: AbortSignal): Promise<ChatRunSnapshot | null> {
+  try {
+    const response = await apiFetch(`/api/chat/runs/${encodeURIComponent(runId)}`, { signal });
+    if (!response.ok) return null;
+    return (await response.json()) as ChatRunSnapshot;
+  } catch {
+    return null;
+  }
+}
+
+export interface StreamRunEventsParams {
+  signal: AbortSignal;
+  /** 每接受一帧（seq 大于已见游标）时报一次，调用方据此推进并落库游标。 */
+  onSeq?: (seq: number) => void;
+}
+
+/**
+ * 跟随一条后台 run 的事件流：先回放 `afterSeq` 之后的存量、再续看，直到服务端收尾
+ * （终态回放完，或停在审批等待段尾）才正常返回。与 `streamChat` 的分工：
+ *
+ * - 不合成 `transport_incomplete`：段尾停在 `waiting_approval` 是合法收尾，合成它会把
+ *   「等审批」误报成「不完整」；真丢帧靠解析错误日志与 seq 跳变由调用方判断；
+ * - 按帧 `id`（seq）去重：服务端保证不重，但重连时调用方若给小了游标会重放已见区间，
+ *   增量型事件（content delta）不幂等，必须在入口按 `seq <= 已见` 直接丢弃（设计 §4.2）；
+ * - 游标过期（410）抛 `ChatRequestError` 由调用方处理（放弃回放、保持已落库内容）。
+ */
+export async function* streamRunEvents(
+  runId: string,
+  afterSeq: number,
+  { signal, onSeq }: StreamRunEventsParams,
+): AsyncGenerator<ChatEvent> {
+  const response = await apiFetch(`/api/chat/runs/${encodeURIComponent(runId)}/events?after_seq=${afterSeq}`, {
+    signal,
+    timeoutMs: PRE_HEADER_TIMEOUT_MS,
+  });
+
+  if (!response.ok) {
+    throw await requestError(response);
+  }
+  if (!response.body) {
+    throw new Error('响应没有可读的流式主体');
+  }
+  await assertEventStreamContentType(response);
+
+  let lastSeen = afterSeq;
+  let frameSeq: number | null = null;
+
+  for await (const event of parseEventStream(
+    response.body,
+    (error, payload) => {
+      console.error('run 事件流 JSON 解析错误:', error, '原始数据:', payload);
+    },
+    (id) => {
+      const seq = Number(id);
+      frameSeq = Number.isFinite(seq) ? seq : null;
+    },
+  )) {
+    if (frameSeq !== null) {
+      const seq = frameSeq;
+      frameSeq = null;
+      if (seq <= lastSeen) continue;
+      lastSeen = seq;
+      onSeq?.(seq);
+    }
+    yield event;
   }
 }

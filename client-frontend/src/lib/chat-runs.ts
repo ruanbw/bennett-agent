@@ -46,7 +46,7 @@ import {
   settleRunningToolCalls,
 } from './chat-store';
 import { ChatRequestError } from './chat-request-error';
-import { streamChat } from './chat-transport';
+import { fetchChatRunSnapshot, streamChat, streamRunEvents } from './chat-transport';
 import { describeConnectionFailure } from './connection-failure';
 import { notify } from './toast';
 import { acquireRunLock, notifySessionsChanged as broadcastToOtherTabs } from './multi-tab';
@@ -175,6 +175,12 @@ export interface StartChatRunParams {
   /** 审批回执：服务端签发的 HMAC，续跑时必须原样带回（见 `types.ApprovalState.token`）。 */
   approvalToken?: string | null;
   /**
+   * 续跑要绑的服务端 run 标识（灰度路径）：上行 `run_id` 让服务端找到等待中的那一行。
+   * 调用方没给时服务端回退到该用户唯一的在途行——那是兼容口径，不是主路；
+   * 调用方给错时服务端回 404 而不是悄悄绑别的行。
+   */
+  serverRunId?: string | null;
+  /**
    * 续跑时要回放的待审批调用（**从内存/库里取好的快照**）。
    *
    * 刻意由调用方显式传入，而不是让 `loadContextMessages` 从库里读 `approval`：
@@ -263,6 +269,119 @@ export async function requestSessionMessagesReload(sessionId: string): Promise<v
   if (finished) finished.incomplete = Boolean(target.incomplete);
 }
 
+/**
+ * 已试过自动续看的 run 标识：同一 run 在同一页面生命周期里只尝试一次。
+ * loadMessages 会在多种场合回读整表（初次加载、生成结束回读、跨标签重读），
+ * 没有这道闸每次回读都会对同一条未终态记录重复发快照请求并可能重复起跟随。
+ */
+const attemptedServerRunResumes = new Set<string>();
+
+/**
+ * 页面刷新/重进会话后的后台 run 恢复入口（设计 §7.2 的最小切片）：
+ * 回读到一条 `incomplete` 且带 `serverRunId` 的助手消息时，先问服务端快照，本页没有
+ * 活 run 内存态就造一个同 id 的内存 run 把记录播种进去，再按落库的 `lastSeq` 续看——
+ * 已见区间不重放（服务端按游标回放、transport 按 seq 去重），新事件与实时流走同一条
+ * `applyEvent` 路径，收尾与正常一轮完全一致（saveFinal + finishRun）。
+ *
+ * 能力边界（写明，不假装全覆盖）：
+ * - 只对「本页那条记录就是发起设备写的」成立：记录上的游标与服务端 seq 是同一对配对快照。
+ * - 另一台设备已在同一 run 上批过审批（服务端 segment_no 大于 1 且本页记录还带着旧审批卡）
+ *   时直接放弃：那条记录的内容口径与新段不一致，拼接错误比不拼更糟，留给用户在审批卡上操作。
+ * - 事件日志过期（410）或快照读不到（开关关了）：保持现行半截显示，不报错、不清记录。
+ */
+export async function resumePersistedServerRun(
+  sessionId: string,
+  records: readonly MessageRecord[],
+): Promise<void> {
+  if (getRun(sessionId)) return;
+  const target = findLastAssistantRecord(records);
+  const runId = target?.serverRunId;
+  if (!target || !runId || target.incomplete !== true) return;
+  if (attemptedServerRunResumes.has(runId)) return;
+  attemptedServerRunResumes.add(runId);
+
+  const snapshot = await fetchChatRunSnapshot(runId);
+  if (!snapshot) return;
+  if (target.approval && snapshot.segment_no > 1) return;
+  if (getRun(sessionId)) return;
+
+  const run = createRun({
+    sessionId,
+    assistantMsgId: target.id,
+    model: target.model ?? null,
+    reasoningEffort: null,
+  });
+  if (!run) return;
+
+  // 播种与 requestSessionMessagesReload 同一套字段（漏 approval/error 界面会闪断），
+  // 再把游标写回内存态：此后 saveProgress/saveFinal 都会带着同一对值续写。
+  run.content = target.content ?? '';
+  run.thinking = target.thinking ?? '';
+  run.thinkingMs = target.thinkingMs ?? 0;
+  run.toolCalls = target.toolCalls ?? [];
+  run.partOrder = target.partOrder ?? [];
+  run.clarification = target.clarification ?? null;
+  run.approval = target.approval ?? null;
+  run.error = target.error ?? null;
+  run.fallback = target.fallback ?? null;
+  run.compaction = target.compaction ?? null;
+  run.usage = target.usage ?? null;
+  run.model = target.model ?? null;
+  run.serverRunId = runId;
+  run.lastSeq = target.lastSeq ?? 0;
+
+  // 与 executeRun 同一把跨标签锁：另一页已在跟随同一 run 时本页不重复消费事件
+  // （服务端事件可重复读，但两页同时 applyEvent + 落库只会互相覆盖）。
+  const lock = await acquireRunLock(sessionId);
+  if (lock.kind === 'busy') {
+    finishRun(sessionId, { stopped: true });
+    return;
+  }
+
+  let lastFlushAt = 0;
+  const flushPartial = (): void => {
+    const now = Date.now();
+    if (now - lastFlushAt < PARTIAL_FLUSH_INTERVAL_MS) return;
+    lastFlushAt = now;
+    saveProgress(run.assistantMsgId, run).catch((err: unknown) => console.warn('续看进度落库失败:', err));
+  };
+
+  let stopped = false;
+  try {
+    for await (const event of streamRunEvents(runId, run.lastSeq ?? 0, {
+      signal: run.controller.signal,
+      onSeq: (seq) => {
+        run.lastSeq = seq;
+      },
+    })) {
+      if (applyEvent(sessionId, event)) flushPartial();
+    }
+  } catch (err) {
+    if (err instanceof Error && err.name === 'AbortError') {
+      stopped = true;
+    } else {
+      // 410（日志过期）等：已播种的内容留在内存与库里照常显示，错误只进日志——
+      // 恢复失败不该比「半截显示」更糟（设计 §7.2 的过期口径）。
+      console.warn('后台 run 续看失败，保持已落库内容:', err);
+    }
+  } finally {
+    run.stopped = stopped;
+    settleRunningToolCalls(run);
+    try {
+      await saveFinal(run.assistantMsgId, run);
+      await touchSession(sessionId);
+    } catch (err) {
+      if (markRunPersistFailed(sessionId)) {
+        console.error('续看终态落库失败，已保留内存态:', err);
+      }
+    }
+    broadcastToOtherTabs(sessionId);
+    notifySessionsChanged();
+    finishRun(sessionId, { stopped });
+    if (lock.kind === 'held') lock.release();
+  }
+}
+
 function findLastAssistantRecord(records: readonly MessageRecord[]): MessageRecord | null {
   for (let i = records.length - 1; i >= 0; i -= 1) {
     const record = records[i];
@@ -279,6 +398,8 @@ function findLastAssistantRecord(records: readonly MessageRecord[]): MessageReco
 export function startChatRun(params: StartChatRunParams): RunState | null {
   const run = createRun(params);
   if (!run) return null;
+  // 续跑绑定的 run 标识在起跑前就写进内存态：首个 saveProgress 落库时即与本轮内容配对。
+  if (params.serverRunId) run.serverRunId = params.serverRunId;
 
   // 故意不 await：调用方（onNew / onReload）不需要等整段流结束
   void executeRun(
@@ -419,6 +540,15 @@ async function executeRun(
       approvals: resuming ? approvals : null,
       approvalReasons: resuming ? approvalReasons : null,
       approvalToken: resuming ? approvalToken : null,
+      // 后台 run（灰度）：续跑时带上行内已知的 run_id 绑定同一行；响应头回来的新 id 与每帧 seq
+      // 都写回内存态，随 saveProgress/saveFinal 一起落库（开关关闭时两者永不触发、保持初值）。
+      runId: resuming ? run.serverRunId : null,
+      onRunId: (id) => {
+        run.serverRunId = id;
+      },
+      onSeq: (seq) => {
+        if (seq > (run.lastSeq ?? 0)) run.lastSeq = seq;
+      },
       signal: controller.signal,
     })) {
       if (applyEvent(sessionId, event)) flushPartial();
@@ -553,6 +683,7 @@ export async function resumeApprovalRun({
   permissions,
   approvalToken,
   approvalReasons,
+  serverRunId,
 }: {
   sessionId: string;
   assistantMsgId: string;
@@ -568,6 +699,8 @@ export async function resumeApprovalRun({
   approvalToken?: string | null;
   /** 拒绝理由（`tool_call_id` → 理由）；只随被拒决定发，批准条目的理由不在这里。 */
   approvalReasons?: Record<string, string> | null;
+  /** 本轮对应的服务端 run 标识（灰度路径，见 `StartChatRunParams.serverRunId`）。 */
+  serverRunId?: string | null;
 }): Promise<boolean> {
   if (Object.keys(decisions).length === 0) return false;
   // 槽位被占：一行都不动（清空不可逆，用户还能再点一次）。真正的清空已经挪到
@@ -585,6 +718,7 @@ export async function resumeApprovalRun({
       permissions,
       approvalToken,
       approvalReasons,
+      serverRunId,
       // 起跑成功（且拿到了跨标签锁）之后才清空旧内容与待审批标记
       resetAssistantRecord: true,
     }) !== null

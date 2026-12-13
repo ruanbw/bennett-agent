@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { TRANSPORT_INCOMPLETE, type ChatEvent } from '../types'
 import { CONNECT_TIMEOUT_MESSAGE } from './api'
 import { API_BASE_URL } from './constants'
-import { IDLE_TIMEOUT_MS, MAX_FRAME_CHARS, PRE_HEADER_TIMEOUT_MS, streamChat } from './chat-transport'
+import { IDLE_TIMEOUT_MS, MAX_FRAME_CHARS, PRE_HEADER_TIMEOUT_MS, streamChat, streamRunEvents } from './chat-transport'
 import { describeConnectionFailure } from './connection-failure'
 
 const encoder = new TextEncoder()
@@ -849,5 +849,122 @@ describe('内容类型与帧长度上限', () => {
     const incomplete = events.at(-1)
     expect(incomplete?.type).toBe(TRANSPORT_INCOMPLETE)
     expect(incomplete?.damaged).toBe(true)
+  })
+})
+
+describe('后台 run 灰度路径（响应头 run_id / 帧 seq / 续看）', () => {
+  const frameWithId = (id: number, payload: object) => `id: ${id}\r\ndata: ${JSON.stringify(payload)}\r\n\r\n`
+
+  it('响应头带 run_id 时立刻回调，帧 id 逐个上报为 seq', async () => {
+    const fetchMock = stubFetch({
+      body: bodyFrom([frameWithId(1, { type: 'content', delta: 'a' }), frameWithId(2, { type: 'done' })]),
+      headers: { 'content-type': 'text/event-stream', 'x-chat-run-id': 'run_header1' },
+    })
+    const runIds: string[] = []
+    const seqs: number[] = []
+    for await (const _ of streamChat({
+      sessionId: SESSION_ID,
+      model: null,
+      reasoningEffort: null,
+      messages: [],
+      onRunId: (id) => runIds.push(id),
+      onSeq: (seq) => seqs.push(seq),
+      signal: NO_SIGNAL,
+    })) {
+      // 只关心回调
+    }
+    expect(runIds).toEqual(['run_header1'])
+    expect(seqs).toEqual([1, 2])
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+  })
+
+  it('没有该响应头时回调不触发（老服务端路径逐字不变）', async () => {
+    stubFetch({ body: bodyFrom([frame({ type: 'done' })]) })
+    const runIds: string[] = []
+    for await (const _ of streamChat({
+      sessionId: SESSION_ID,
+      model: null,
+      reasoningEffort: null,
+      messages: [],
+      onRunId: (id) => runIds.push(id),
+      signal: NO_SIGNAL,
+    })) {
+      // 只关心回调
+    }
+    expect(runIds).toEqual([])
+  })
+
+  it('续跑带 approvals 时上行 run_id；普通请求不带', async () => {
+    const fetchMock = stubFetch({ body: bodyFrom([frame({ type: 'done' })]) })
+    const bodies: Array<Record<string, unknown>> = []
+    fetchMock.mockImplementation(async (_url: string, init: StubFetchInit) => {
+      bodies.push(JSON.parse(init.body) as Record<string, unknown>)
+      return {
+        ok: true,
+        status: 200,
+        body: bodyFrom([frame({ type: 'done' })]),
+        headers: { get: (name: string) => (name === 'content-type' ? 'text/event-stream' : '') },
+        json: async () => ({}),
+      }
+    })
+
+    for await (const _ of streamChat({
+      sessionId: SESSION_ID,
+      model: null,
+      reasoningEffort: null,
+      messages: [],
+      approvals: { c1: true },
+      approvalToken: 'tok',
+      runId: 'run_bind1',
+      signal: NO_SIGNAL,
+    })) {
+      // 只关心请求体
+    }
+    for await (const _ of streamChat({
+      sessionId: SESSION_ID,
+      model: null,
+      reasoningEffort: null,
+      messages: [],
+      runId: 'run_bind1',
+      signal: NO_SIGNAL,
+    })) {
+      // 只关心请求体
+    }
+    expect(bodies[0]).toMatchObject({ run_id: 'run_bind1' })
+    expect(bodies[1]).not.toHaveProperty('run_id')
+  })
+
+  it('streamRunEvents 按 seq 去重并按 after_seq 请求：重复帧不下发', async () => {
+    const fetchMock = stubFetch({
+      body: bodyFrom([
+        frameWithId(2, { type: 'content', delta: 'a' }),
+        frameWithId(2, { type: 'content', delta: 'a-重复' }),
+        frameWithId(3, { type: 'done' }),
+      ]),
+      headers: { 'content-type': 'text/event-stream' },
+    })
+    const seqs: number[] = []
+    const types: string[] = []
+    for await (const event of streamRunEvents('run_follow1', 1, {
+      signal: NO_SIGNAL,
+      onSeq: (seq) => seqs.push(seq),
+    })) {
+      types.push(event.type)
+    }
+    expect(types).toEqual(['content', 'done'])
+    expect(seqs).toEqual([2, 3])
+    expect(String(fetchMock.mock.calls[0]?.[0])).toContain('/api/chat/runs/run_follow1/events?after_seq=1')
+  })
+
+  it('streamRunEvents 段尾停在审批（无 done）时干净结束、不合成 transport_incomplete', async () => {
+    stubFetch({
+      body: bodyFrom([frameWithId(1, { type: 'approval_required', tool_calls: [], approval_token: 'tok' })]),
+      headers: { 'content-type': 'text/event-stream' },
+    })
+    const types: string[] = []
+    for await (const event of streamRunEvents('run_follow2', 0, { signal: NO_SIGNAL })) {
+      types.push(event.type)
+    }
+    expect(types).toEqual(['approval_required'])
   })
 })
