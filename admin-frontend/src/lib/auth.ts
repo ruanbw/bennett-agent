@@ -68,13 +68,13 @@ export type AuthResult = { ok: true } | { ok: false; message: string };
  * 没有超时的话：启动探测挂在半路会让登录页永远停在 loading，登录请求挂起会让按钮
  * 永远禁用（连重试的入口都没有）。15s 够慢网络下的表单提交，又不至于像卡死。
  */
-export const AUTH_TIMEOUT_MS = 15_000;
+const AUTH_TIMEOUT_MS = 15_000;
 
 /** 服务器不可达（网络故障、5xx、超时）时的统一提示：与「未登录」是两回事。 */
-export const SERVER_UNREACHABLE_MESSAGE = '无法连接服务器，请检查网络后重试';
+const SERVER_UNREACHABLE_MESSAGE = '无法连接服务器，请检查网络后重试';
 
 /** 请求超时（AbortSignal.timeout 触发）时的提示。 */
-export const REQUEST_TIMEOUT_MESSAGE = '请求超时，请检查网络后重试';
+const REQUEST_TIMEOUT_MESSAGE = '请求超时，请检查网络后重试';
 
 /** 判断一个错误是不是「中断/超时」：AbortSignal.timeout 抛的 name 是 TimeoutError。 */
 function isAbortError(err: unknown): boolean {
@@ -98,7 +98,7 @@ export function describeConnectionError(err: unknown): string {
  * 管理后台只会碰到登录相关的一小撮码；全量映射在用户端 `client-frontend/src/lib/auth.ts`。
  * 中文 detail（后端的 reason 字段）原样透出，其余兜底保留原文便于诊断。
  */
-export function describeAuthError(detail: string, status?: number): string {
+function describeAuthError(detail: string, status?: number): string {
   if (!detail) return status ? `请求失败（HTTP ${status}）` : '请求失败，请稍后重试';
   if (detail === 'LOGIN_BAD_CREDENTIALS') return '邮箱或密码错误';
   if (/[\u4e00-\u9fff]/.test(detail)) return detail;

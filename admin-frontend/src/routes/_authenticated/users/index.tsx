@@ -9,14 +9,12 @@ import { Accounts } from '@/features/accounts'
  * 分页放在 URL 而不是组件 state 里：用户量可以上万，翻页等于换 query key，
  * 刷新/分享链接也要能回到同一页。
  */
-export const usersSearchSchema = z.object({
+const usersSearchSchema = z.object({
   query: z.string().optional().catch(''),
   status: z.enum(['all', 'active', 'banned']).optional().catch('all'),
   page: z.coerce.number().int().min(1).optional().catch(1),
   pageSize: z.coerce.number().int().min(1).max(200).optional().catch(20),
 })
-
-export type UsersSearch = z.infer<typeof usersSearchSchema>
 
 export const Route = createFileRoute('/_authenticated/users/')({
   validateSearch: usersSearchSchema,

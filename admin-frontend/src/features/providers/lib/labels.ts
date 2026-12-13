@@ -21,7 +21,7 @@ export function describeAuthStyle(authStyle: string): string {
 }
 
 /** 预设分组在界面上的顺序与标题；未知分组兜底到最后。 */
-export const PRESET_GROUP_ORDER = ['overseas', 'cn', 'local'] as const
+const PRESET_GROUP_ORDER = ['overseas', 'cn', 'local'] as const
 
 const PRESET_GROUP_LABELS: Record<string, string> = {
   overseas: '海外厂商',

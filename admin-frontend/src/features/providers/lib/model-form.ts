@@ -22,7 +22,7 @@ import { MAX_MODEL_DISPLAY_NAME_CHARS, modelDraftSchema, type ModelFormValues } 
 export type ModelFormSchema = z.ZodType<ModelFormValues, ModelFormValues>
 
 /** 新增模式的草稿：除展示名可留空外，其余规则与编辑完全一致。 */
-export const createModelDraftSchema: ModelFormSchema = modelDraftSchema.extend({
+const createModelDraftSchema: ModelFormSchema = modelDraftSchema.extend({
   displayName: z
     .string()
     .trim()

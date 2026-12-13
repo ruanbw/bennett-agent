@@ -10,8 +10,6 @@
 
 import { apiFetch, readErrorDetail } from './api';
 
-export { MAX_MODEL_DISPLAY_NAME_CHARS } from './schemas';
-
 // ---------------------------------------------------------------------
 // 线上契约（snake_case 与后端一致）
 // ---------------------------------------------------------------------
@@ -205,12 +203,12 @@ export interface AdminTokenTotals {
 }
 
 /** 按模型的拆分；`model` 是路由键（answered_by），不是上游真实模型 id。 */
-export interface AdminModelUsageBreakdown extends AdminTokenTotals {
+interface AdminModelUsageBreakdown extends AdminTokenTotals {
   model: string;
 }
 
 /** 按用户的拆分（汇总用，本批只展示全站合计，不做用户排行）。 */
-export interface AdminUserUsageBreakdown extends AdminTokenTotals {
+interface AdminUserUsageBreakdown extends AdminTokenTotals {
   user_id: string;
 }
 
@@ -243,10 +241,10 @@ export interface ProviderTestResult {
  * 只回掩码（`value_hint`），编辑必须走「弹窗输入新值」的独立流程。当成普通字符串渲染时
  * 输入框是空的，管理员会以为密钥丢了，然后在「保存」里把密钥清空。
  */
-export type SystemConfigKind = 'int' | 'float' | 'bool' | 'enum' | 'str' | 'secret' | 'csv';
+type SystemConfigKind = 'int' | 'float' | 'bool' | 'enum' | 'str' | 'secret' | 'csv';
 
 /** `caution` 的项保存前必须二次确认；风险说明按项在前端给（见 `configRiskNote`）。 */
-export type SystemConfigRisk = 'normal' | 'caution';
+type SystemConfigRisk = 'normal' | 'caution';
 
 /**
  * 单个配置项。字段与后端 snake_case 一致，不在这里改名——归一化成驼峰只会多一层
@@ -497,8 +495,6 @@ export interface ModelPayload {
   min_role?: string;
   supports_vision?: boolean | null;
 }
-
-export type ModelDraftField = 'displayName' | 'contextWindow' | 'maxOutputTokens';
 
 /** 模型可用角色的三档；与后端 `app.roles.ALL_ROLES` 一致（`min_role` 的合法取值）。 */
 export type ModelRole = 'user' | 'admin' | 'superadmin';

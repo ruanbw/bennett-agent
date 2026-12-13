@@ -8,7 +8,7 @@ import { ToolAudit } from '@/features/audit/tool-audit'
  * `approvalSource` 用枚举锁住四个后端合法取值（空串 = 不筛选）：在入口拦下拼错的
  * 来源，与后端 pattern 返回 422 是同一意图，但少一次无谓往返。
  */
-export const toolAuditSearchSchema = z.object({
+const toolAuditSearchSchema = z.object({
   userId: z.string().optional().catch(''),
   toolName: z.string().optional().catch(''),
   approvalSource: z
@@ -20,8 +20,6 @@ export const toolAuditSearchSchema = z.object({
   page: z.coerce.number().int().min(1).optional().catch(1),
   pageSize: z.coerce.number().int().min(1).max(200).optional().catch(20),
 })
-
-export type ToolAuditSearch = z.infer<typeof toolAuditSearchSchema>
 
 export const Route = createFileRoute('/_authenticated/tool-audit')({
   validateSearch: toolAuditSearchSchema,

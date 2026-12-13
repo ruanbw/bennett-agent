@@ -19,7 +19,7 @@ export function isSelf(user: AdminUser, currentUserEmail: string | null): boolea
  * - `superadmin` 只能经运维通道调整，HTTP 接口改不动它；
  * - 同级管理员不能互相封禁：管理员只能管理普通用户，只有超级管理员能管理管理员。
  */
-export function blockedReason(user: AdminUser, canManageRoles: boolean): string | null {
+function blockedReason(user: AdminUser, canManageRoles: boolean): string | null {
   if (user.role === 'superadmin') return '超级管理员只能经运维通道调整'
   if (!canManageRoles && user.role !== 'user') return '只有超级管理员可以管理管理员账号'
   return null

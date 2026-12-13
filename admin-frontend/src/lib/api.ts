@@ -8,7 +8,7 @@
  */
 
 /** 后端 API 基址，来自 `admin-frontend/.env` 的 `VITE_API_BASE_URL`（见 `.env.example`）。 */
-export const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL ?? '').replace(/\/+$/, '')
+const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL ?? '').replace(/\/+$/, '')
 
 export interface ApiFetchOptions extends RequestInit {
   /**

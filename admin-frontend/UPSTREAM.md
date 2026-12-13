@@ -75,6 +75,10 @@ npm run build
 - `src/routes/(auth)/{forgot-password,otp,sign-in-2,sign-up}.tsx`
 - `src/routes/(errors)/**`、`src/routes/_authenticated/{apps,chats,errors,help-center,settings,tasks}/**`
 - 上游的浏览器组件测试（仓库 CI 不安装 Playwright 浏览器）
+- `src/assets/brand-icons/**`、`src/assets/custom/**` — 无引用（custom 仅被已删的 `config-drawer` 引用）
+- `src/components/{coming-soon,config-drawer,date-picker,long-text,select-dropdown}.tsx`、`src/components/data-table/**`、`src/components/layout/{sidebar-sponsors,team-switcher,top-nav}.tsx`、`src/hooks/use-table-url-state.ts`、`src/lib/show-submitted-data.tsx` — 无引用
+- `src/features/errors/{forbidden,maintenance-error,unauthorized-error}.tsx` — 只有 `general-error` / `not-found-error` 在用（`routes/__root.tsx`）
+- `src/test-utils/tanstack-table.ts` — 上游浏览器组件测试的 mock，随那些测试一并删除
 
 ## 合并冲突的处理原则
 

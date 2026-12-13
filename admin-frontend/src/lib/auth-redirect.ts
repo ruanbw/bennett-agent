@@ -10,7 +10,7 @@
  * 控制字符一并拒绝：URL 解析器会把 TAB/LF/CR 从地址里剔掉，`/\t/evil.com` 同样
  * 会变成 `//evil.com`。
  */
-export const REDIRECT_FALLBACK_PATH = '/overview'
+const REDIRECT_FALLBACK_PATH = '/overview'
 
 export function safeRedirectPath(from: unknown): string {
   if (typeof from !== 'string') return REDIRECT_FALLBACK_PATH
