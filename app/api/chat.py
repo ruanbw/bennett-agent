@@ -309,6 +309,8 @@ async def chat_stream(request: ChatRequest, user: User = Depends(current_active_
                 approvals=request.approvals,
                 # 审批回执：服务端凭它确认「这些 id 是我发出去的」（见 approval_token.py）
                 approval_token=request.approval_token,
+                # 拒绝理由：只随被拒条目进回灌文案，不进回执签名（见 approval_flow.py）
+                approval_reasons=request.approval_reasons,
                 # 本会话授予的权限；`None` 表示客户端未指定，由服务层使用默认授权。
                 permissions=request.permissions,
             ):

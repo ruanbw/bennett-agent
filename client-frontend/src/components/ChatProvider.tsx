@@ -431,7 +431,11 @@ export function ChatProvider({
    * 模型会以为存在这么一次追问。见 `lib/chat-runs.ts:resumeApprovalRun`。
    */
   const submitApproval = useCallback(
-    async (decisions: Record<string, boolean>, grants: string[] = []): Promise<boolean> => {
+    async (
+      decisions: Record<string, boolean>,
+      grants: string[] = [],
+      reasons?: Record<string, string>,
+    ): Promise<boolean> => {
       if (!activeApproval || !currentSessionId) return false;
       const ok = await resumeApprovalWithPermissions({
         storage: sessionPermissionStorage(),
@@ -441,7 +445,7 @@ export function ChatProvider({
         presets: permissionPresetOptions,
         defaults: permissionDefaults,
         resume: (permissions) => {
-          const plan = buildApprovalResumeParams(activeApproval, decisions, permissions);
+          const plan = buildApprovalResumeParams(activeApproval, decisions, permissions, reasons);
           return resumeApprovalRun({
             sessionId: currentSessionId,
             assistantMsgId: activeApproval.messageId,
@@ -452,6 +456,8 @@ export function ChatProvider({
             permissions: plan.permissions,
             // 服务端凭它确认这些 tool_call_id 确实是它发出去的；老状态里没有就是 null
             approvalToken: plan.approvalToken,
+            // 拒绝理由：组装时已过滤为「被拒且非空」；不进回执签名，只进回灌文案
+            approvalReasons: plan.approvalReasons,
           });
         },
       });

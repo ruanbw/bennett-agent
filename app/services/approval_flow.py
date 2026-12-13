@@ -22,6 +22,7 @@ from pydantic_ai.messages import ModelMessage, ModelResponse, ToolCallPart
 from app.runtime.approval import DENIED_RESULT, all_deferred_ids
 from app.runtime.catalog import ToolCatalog, get_catalog
 from app.runtime.permissions import configured_ceiling, missing_permissions, permission_label
+from app.schemas.chat import MAX_APPROVAL_REASON_CHARS
 from app.schemas.events import ApprovalRequiredEvent, ApprovalToolCall
 from app.services.approval_token import CallClaim, sign_approvals
 from app.services.event_translation import _serialize_tool_args
@@ -156,14 +157,60 @@ def approval_claims(history: list[ModelMessage]) -> list[CallClaim]:
     return claims
 
 
+#: 拒绝理由进回灌文案时的头尾定界符。与摘要的 `DIGEST_HEADER`/`DIGEST_FOOTER`
+#: （`app/services/context_compaction.py`）同一套纪律：用户自由文本必须圈起来，
+#: 模型要先知道「这段是拒绝原因」而不是一条新指令或系统消息。
+DENIED_REASON_HEADER = "【用户拒绝理由开始】"
+DENIED_REASON_FOOTER = "【用户拒绝理由结束】"
+
+#: 理由正文里自带本模块定界符（或外部内容定界符）时替换成的占位串：保留
+#: 「这里本来是定界符」的信息，同时不让它继续扮演边界（与
+#: `app/tools/mcp_client.py` 的中和占位同一思路）。
+_NEUTRALIZED_REASON_MARKER = "【定界标记已中和】"
+
+
+def _denied_result_text(reason: str | None) -> str:
+    """拒绝回灌文案：无理由时原样返回 `DENIED_RESULT`；有理由时在定界块里附上。
+
+    理由是用户自由文本，按外部内容定界处理：先截断到单条上限（schema 已截一遍，
+    这里再截是防直调 `build_resume_results_for` 的调用方绕过 schema），再中和正文
+    自带的定界符——本模块的头尾标记与 Tavily/MCP 共用的外部内容定界符都要中和，
+    否则理由可以自己「关掉」定界块、伪造后面的可信文字。
+    """
+    cleaned = (reason or "").strip()[:MAX_APPROVAL_REASON_CHARS]
+    if not cleaned:
+        return DENIED_RESULT
+    # 函数内 import：与 `app/runtime/catalog.py` 处理 MCP 说明同一模式，
+    # 避免 services → tools 的顶层环（mcp_client 反向依赖 runtime）。
+    from app.tools.mcp_client import neutralize_untrusted_markers
+
+    cleaned = neutralize_untrusted_markers(cleaned, source="approval_reason")
+    cleaned = cleaned.replace(DENIED_REASON_HEADER, _NEUTRALIZED_REASON_MARKER)
+    cleaned = cleaned.replace(DENIED_REASON_FOOTER, _NEUTRALIZED_REASON_MARKER)
+    return (
+        f"{DENIED_RESULT}"
+        "用户拒绝这次调用并给出了理由，请按下面定界块里的理由调整后续做法，"
+        "不要换个说法重试同一件事："
+        f"{DENIED_REASON_HEADER}\n{cleaned}\n{DENIED_REASON_FOOTER}"
+    )
+
+
 def build_resume_results_for(
     approvals: dict[str, bool],
     history: list[ModelMessage],
+    approval_reasons: dict[str, str] | None = None,
 ) -> DeferredToolResults | None:
     """把客户端的审批决定变成 pydantic-ai 的续跑结果；不是续跑时返回 `None`。
 
     `DeferredToolResults` 必须覆盖每个待审批调用，缺失的按拒绝处理：没回应等于拒绝，否则关页面就是批准删除。
     拒绝也要显式给 `ToolDenied`：给了结果模型才会改走别的路，悬空的调用会让它再发一次。
+
+    `approval_reasons` 只对拒绝条目生效：批准条目的 reason 在这里根本不读（强制忽略，
+    防「批准理由」被谁塞进文案后误读成条件批准），未知 id 的 reason 同样从不被取
+    （循环只走历史里的悬空调用）。reason 不进 `approval_token` 签名——回执签的是
+    `(id, 工具名, 入参)`，reason 是续跑请求中新一轮的附带信息，不改变被批调用的
+    身份；也不落 `tool_audit`（拒绝审计只存参数哈希与键名，见
+    `record_denied_tool_audits`）。
     """
     pending_ids = all_deferred_ids(history)
     if not pending_ids:
@@ -171,10 +218,13 @@ def build_resume_results_for(
         logger.warning("请求带了审批决定，但历史里没有对应的待审批调用，按普通请求处理")
         return None
 
+    reasons = approval_reasons or {}
     results = DeferredToolResults()
     for call_id in pending_ids:
         approved = approvals.get(call_id, False)
-        results.approvals[call_id] = ToolApproved() if approved else ToolDenied(DENIED_RESULT)
+        results.approvals[call_id] = (
+            ToolApproved() if approved else ToolDenied(_denied_result_text(reasons.get(call_id)))
+        )
         if not approved:
             logger.info("用户拒绝执行工具调用 (tool_call_id=%s)", call_id)
     return results

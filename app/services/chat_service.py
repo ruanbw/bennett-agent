@@ -369,6 +369,7 @@ async def stream_chat_events(
     approvals: dict[str, bool] | None = None,
     permissions: list[str] | None = None,
     approval_token: str | None = None,
+    approval_reasons: dict[str, str] | None = None,
 ) -> AsyncGenerator[ChatEvent, None]:
     """产出本轮对话的聊天事件流，必以 `Done` 或 `StreamError` 收尾。
 
@@ -658,7 +659,9 @@ async def stream_chat_events(
         return
 
     # 续跑结果必须在历史转换之后算：要用重建出的 pydantic-ai 消息判断哪些调用还没有结果。
-    resume_results = build_resume_results_for(approvals or {}, history) if resuming else None
+    # `approval_reasons` 只影响被拒条目的回灌文案：不进上面的回执验签（验签对象仍是
+    # 历史里的 id/工具名/入参），也不落下面的拒绝审计（只存参数哈希）。
+    resume_results = build_resume_results_for(approvals or {}, history, approval_reasons) if resuming else None
 
     # 拒绝的决定在消费点落审计：被拒绝的工具从不执行、永远到不了执行包装点，
     # 不在这里记就只剩一行日志。回执验签已过（上面）才记——验签失败的续跑整轮被拒，

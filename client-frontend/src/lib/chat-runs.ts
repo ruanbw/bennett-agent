@@ -170,6 +170,8 @@ export interface StartChatRunParams {
    * 并且把决定发回服务端。其余情况为 undefined。
    */
   approvals?: Record<string, boolean> | null;
+  /** 拒绝理由（`tool_call_id` → 理由）：续跑时随被拒决定一并带上，只对拒绝条目生效。 */
+  approvalReasons?: Record<string, string> | null;
   /** 审批回执：服务端签发的 HMAC，续跑时必须原样带回（见 `types.ApprovalState.token`）。 */
   approvalToken?: string | null;
   /**
@@ -286,6 +288,7 @@ export function startChatRun(params: StartChatRunParams): RunState | null {
     params.permissions ?? null,
     params.approvalToken ?? null,
     params.resetAssistantRecord === true,
+    params.approvalReasons ?? null,
   );
   return run;
 }
@@ -297,6 +300,7 @@ async function executeRun(
   permissions: string[] | null,
   approvalToken: string | null,
   resetAssistantRecord: boolean,
+  approvalReasons: Record<string, string> | null = null,
 ): Promise<void> {
   const { sessionId, assistantMsgId, model, reasoningEffort, controller } = run;
 
@@ -413,6 +417,7 @@ async function executeRun(
       // 本轮授权集合：审批闸门据此跳过已授权的工具、拦下未授权的调用。
       permissions,
       approvals: resuming ? approvals : null,
+      approvalReasons: resuming ? approvalReasons : null,
       approvalToken: resuming ? approvalToken : null,
       signal: controller.signal,
     })) {
@@ -547,6 +552,7 @@ export async function resumeApprovalRun({
   reasoningEffort,
   permissions,
   approvalToken,
+  approvalReasons,
 }: {
   sessionId: string;
   assistantMsgId: string;
@@ -560,6 +566,8 @@ export async function resumeApprovalRun({
   permissions?: string[] | null;
   /** 服务端签发的审批回执；缺了它服务端会拒绝续跑（失败关闭）。 */
   approvalToken?: string | null;
+  /** 拒绝理由（`tool_call_id` → 理由）；只随被拒决定发，批准条目的理由不在这里。 */
+  approvalReasons?: Record<string, string> | null;
 }): Promise<boolean> {
   if (Object.keys(decisions).length === 0) return false;
   // 槽位被占：一行都不动（清空不可逆，用户还能再点一次）。真正的清空已经挪到
@@ -576,6 +584,7 @@ export async function resumeApprovalRun({
       resumeToolCalls: toolCalls,
       permissions,
       approvalToken,
+      approvalReasons,
       // 起跑成功（且拿到了跨标签锁）之后才清空旧内容与待审批标记
       resetAssistantRecord: true,
     }) !== null

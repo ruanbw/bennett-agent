@@ -130,6 +130,11 @@ export interface StreamChatParams {
    * 缺失的决定由服务端按**拒绝**处理——所以这里只发用户真的点过的那些。
    */
   approvals?: Record<string, boolean> | null;
+  /**
+   * 拒绝理由（`tool_call_id` → 理由）。只在续跑且确有被拒理由时带上，线上字段名
+   * `approval_reasons`；只服务于被拒条目（组装时已过滤，见 `approval-resume.ts`）。
+   */
+  approvalReasons?: Record<string, string> | null;
   /** 审批回执：原样带回 `approval_required` 事件里的 `approval_token`。 */
   approvalToken?: string | null;
   signal: AbortSignal;
@@ -378,6 +383,7 @@ export async function* streamChat({
   contextAnchor = null,
   permissions = null,
   approvals = null,
+  approvalReasons = null,
   approvalToken = null,
   signal,
 }: StreamChatParams): AsyncGenerator<ChatEvent> {
@@ -409,6 +415,14 @@ export async function* streamChat({
       // 审批续跑：只有真的带着决定时才出现这个字段。空对象也要省掉——
       // 服务端会把它当成「有审批决定」，进而去找对应的工具调用。
       ...(approvals && Object.keys(approvals).length > 0 ? { approvals } : {}),
+      // 拒绝理由只随续跑走，且确实有条目时才出现：空对象没有意义，
+      // 服务端那边也只会对被拒条目取用（批准条目的 reason 一律忽略）
+      ...(approvals &&
+      Object.keys(approvals).length > 0 &&
+      approvalReasons &&
+      Object.keys(approvalReasons).length > 0
+        ? { approval_reasons: approvalReasons }
+        : {}),
       // 只有带审批决定时才需要回执：普通请求带上它没有意义
       ...(approvals && Object.keys(approvals).length > 0 && approvalToken ? { approval_token: approvalToken } : {}),
     }),

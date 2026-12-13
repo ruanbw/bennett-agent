@@ -10,7 +10,11 @@ import {
   writeSessionPermissions,
   type PermissionStorage,
 } from './permissions';
-import { buildApprovalResumeParams, resumeApprovalWithPermissions } from './approval-resume';
+import {
+  buildApprovalReasons,
+  buildApprovalResumeParams,
+  resumeApprovalWithPermissions,
+} from './approval-resume';
 
 /**
  * 审批续跑的两条一致性保证：
@@ -75,6 +79,34 @@ describe('buildApprovalResumeParams', () => {
 
     expect(plan.approvalToken).toBeNull();
     expect(plan.decisions).toEqual({ t1: false });
+  });
+
+  it('拒绝理由只带被拒条目：批准的理由与 trim 后为空的一律不发', () => {
+    const plan = buildApprovalResumeParams(
+      approval,
+      { t1: false, t2: true, t3: false },
+      [],
+      { t1: '  换个文件再试  ', t2: '批准时写的理由', t3: '   ' },
+    );
+
+    expect(plan.approvalReasons).toEqual({ t1: '换个文件再试' });
+  });
+
+  it('不给理由时 approvalReasons 是空对象（不编条目）', () => {
+    const plan = buildApprovalResumeParams(approval, { t1: false }, []);
+
+    expect(plan.approvalReasons).toEqual({});
+  });
+});
+
+describe('buildApprovalReasons', () => {
+  it('没有理由映射时返回空对象', () => {
+    expect(buildApprovalReasons({ t1: false }, undefined)).toEqual({});
+    expect(buildApprovalReasons({ t1: false }, null)).toEqual({});
+  });
+
+  it('决定缺失的条目不发理由：没表态不等于拒绝（理由是拒绝的附带信息）', () => {
+    expect(buildApprovalReasons({}, { t1: '理由' })).toEqual({});
   });
 });
 

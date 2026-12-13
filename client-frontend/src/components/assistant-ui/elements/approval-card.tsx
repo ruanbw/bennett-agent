@@ -1,7 +1,9 @@
 import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { AlertTriangle, Check, ShieldAlert, ShieldCheck, X } from 'lucide-react';
 import { Button } from '@/components/ui/button';
+import { buildApprovalReasons } from '@/lib/approval-resume';
 import type { ApprovedToolCallRecord } from '@/types';
+import { describeApprovalArgs } from './approval-args';
 import {
   approvalAnnouncement,
   approvalBatchSignature,
@@ -39,10 +41,15 @@ export interface ApprovalCardProps {
   toolCalls: ApprovedToolCallRecord[];
   /**
    * 提交决定。`grants` 是所有选择「本次会话允许」的调用所需权限的并集，调用方
-   * 先写回会话权限再续跑。返回 `false` 表示没能起跑（槽位被占等），卡片据此取消
+   * 先写回会话权限再续跑。`reasons` 只带逐条拒绝时填写的理由（已过滤为被拒且
+   * 非空的条目）。返回 `false` 表示没能起跑（槽位被占等），卡片据此取消
    * loading 并允许重试。
    */
-  onSubmit: (decisions: Record<string, boolean>, grants: string[]) => Promise<boolean>;
+  onSubmit: (
+    decisions: Record<string, boolean>,
+    grants: string[],
+    reasons?: Record<string, string>,
+  ) => Promise<boolean>;
   onDismiss?: () => void;
   /**
    * 只读：这张卡来自另一台设备，审批回执只留在原设备，提交必然被服务端拒绝。
@@ -81,21 +88,13 @@ function describeRisk(riskLevel: string): {
   }
 }
 
-/** 参数展示：美化过的 JSON 优先，解析不了就原样给出（它是模型生成的原始产物）。 */
-function prettyArgs(argsText: string): string {
-  const trimmed = argsText.trim();
-  if (!trimmed || trimmed === '{}') return '（无参数）';
-  try {
-    return JSON.stringify(JSON.parse(trimmed), null, 2);
-  } catch {
-    return trimmed;
-  }
-}
-
 export function ApprovalCard({ toolCalls, onSubmit, onDismiss, readOnly = false }: ApprovalCardProps) {
   const titleId = useId();
   const announcementId = useId();
   const [decisions, setDecisions] = useState<Decisions>({});
+  // 逐条拒绝理由（自由文本）。只在对应条目选了「拒绝」时展开输入框；切回批准时
+  // 输入框收起、提交时也不发该条（见 submit 里的过滤）。换一批调用时与决定一并清。
+  const [reasons, setReasons] = useState<Record<string, string>>({});
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [confirmingDangerous, setConfirmingDangerous] = useState(false);
@@ -115,6 +114,7 @@ export function ApprovalCard({ toolCalls, onSubmit, onDismiss, readOnly = false 
   if (prevSignature !== signature) {
     setPrevSignature(signature);
     setDecisions({});
+    setReasons({});
     setError(null);
     setSubmitting(false);
     setConfirmingDangerous(false);
@@ -163,6 +163,10 @@ export function ApprovalCard({ toolCalls, onSubmit, onDismiss, readOnly = false 
 
   const setAll = (decision: Decision) => {
     setDecisions(Object.fromEntries(toolCalls.map((call) => [call.toolCallId, decision])));
+    // 「全部拒绝」不带理由（已核定取舍）：拒绝理由只随逐条拒绝走，批量拒绝若
+    // 含糊是否带上理由会让用户以为模型收到了他没写的话。所以点全部按钮时把已填的
+    // 逐条理由一并清掉；之后仍可逐条改回拒绝再填。
+    setReasons({});
     setError(null);
   };
 
@@ -185,7 +189,10 @@ export function ApprovalCard({ toolCalls, onSubmit, onDismiss, readOnly = false 
           decisions[call.toolCallId] === 'approve' || decisions[call.toolCallId] === 'approve_always',
         ]),
       );
-      const ok = await onSubmit(payload, grants);
+      // 理由只发被拒条目的：切回批准的条目留在 state 里的旧理由在这一层被过滤掉，
+      // 服务端也会对批准条目强制忽略——两层都拦，任一层改错都不会把话送给模型。
+      const denyReasons = buildApprovalReasons(payload, reasons);
+      const ok = await onSubmit(payload, grants, denyReasons);
       if (!ok) {
         setError('未能开始执行，已有回复正在生成，请稍后重试');
         submittingRef.current = false;
@@ -285,10 +292,46 @@ export function ApprovalCard({ toolCalls, onSubmit, onDismiss, readOnly = false 
                   ))}
                 </p>
               )}
-              {/* 参数是这一层的核心内容：工具名不足以判断后果 */}
-              <pre className="max-h-32 overflow-auto rounded bg-muted/50 p-1.5 font-mono text-[10.5px] leading-relaxed text-foreground">
-                {prettyArgs(call.argsText)}
-              </pre>
+              {/* 参数是这一层的核心内容：工具名不足以判断后果。
+                  展示分支在 `approval-args.ts`：命令单独成块、写文件显示路径与
+                  内容摘要，其余工具维持美化 JSON（形状对不上时一律回落 JSON）。 */}
+              {(() => {
+                const argsView = describeApprovalArgs(call.toolName, call.argsText);
+                const preClassName =
+                  'max-h-32 overflow-auto rounded bg-muted/50 p-1.5 font-mono text-[10.5px] leading-relaxed text-foreground';
+                if (argsView.kind === 'command') {
+                  return (
+                    <>
+                      <pre className={preClassName}>{argsView.command}</pre>
+                      {argsView.truncated && (
+                        <p className="text-[10px] leading-relaxed text-muted-foreground">
+                          …（命令过长，已省略 {argsView.omittedChars.toLocaleString()} 个字符）
+                        </p>
+                      )}
+                      {argsView.extraText && <pre className={preClassName}>{argsView.extraText}</pre>}
+                    </>
+                  );
+                }
+                if (argsView.kind === 'write_file') {
+                  return (
+                    <>
+                      <p className="break-all font-mono text-[11px] font-medium text-foreground">
+                        {argsView.path}
+                      </p>
+                      <pre className={preClassName}>
+                        {argsView.firstLine || '（空）'}
+                        <span className="text-muted-foreground">
+                          {' '}
+                          · 共 {argsView.contentChars.toLocaleString()} 字符
+                          {argsView.hasMore ? '（仅显示首行）' : ''}
+                        </span>
+                      </pre>
+                      {argsView.extraText && <pre className={preClassName}>{argsView.extraText}</pre>}
+                    </>
+                  );
+                }
+                return <pre className={preClassName}>{argsView.text}</pre>;
+              })()}
               {!readOnly && (
               <div className="flex flex-wrap gap-1.5">
                 <button
@@ -337,6 +380,22 @@ export function ApprovalCard({ toolCalls, onSubmit, onDismiss, readOnly = false 
                   拒绝
                 </button>
               </div>
+              )}
+              {/* 拒绝理由：只在这一条选了「拒绝」时展开；切回批准即收起且不发送。
+                  maxlength 对齐服务端单条上限（超长由服务端截断，这里先挡住输入）。 */}
+              {!readOnly && decision === 'deny' && (
+                <input
+                  type="text"
+                  value={reasons[call.toolCallId] ?? ''}
+                  disabled={submitting}
+                  maxLength={500}
+                  onChange={(event) =>
+                    setReasons((prev) => ({ ...prev, [call.toolCallId]: event.target.value }))
+                  }
+                  placeholder="可选：告诉模型为什么拒绝（例如换个文件再试）"
+                  aria-label={`拒绝理由（${call.toolName}）`}
+                  className="w-full rounded-md border border-border/70 bg-background px-2 py-1 text-[11px] text-foreground placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring/60 disabled:opacity-50"
+                />
               )}
             </li>
           );

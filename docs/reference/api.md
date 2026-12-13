@@ -143,6 +143,7 @@ X-RateLimit-Reset: 12
 | `session_id` | str \| null（`sess_...`，≤64） | 否 | 客户端生成的会话标识，供沙箱按会话分配机器；不是身份 |
 | `permissions` | str[]（≤32） | 否 | 本会话授予的权限键；`null`/缺失用服务端默认（`read` + `network`），`[]` 表示不预授权。未知键 422 |
 | `approvals` | `{tool_call_id: bool}`（≤50 条） | 否 | 待审批工具调用的决定；id 必须在历史里出现过，缺失的一律按拒绝处理 |
+| `approval_reasons` | `{tool_call_id: str}` | 否 | 拒绝理由；仅对 `approvals` 为拒绝（false）的条目生效，批准条目与未知 id 一律忽略，单条服务端截断至 500 字符（不报错）、trim 后为空的条目丢弃；不进 `approval_token` 签名、不落 `tool_audit` |
 
 历史总长度上限 `MAX_HISTORY_CHARS` = 400000 字符（`content` 与 `thinking` 之和）。
 

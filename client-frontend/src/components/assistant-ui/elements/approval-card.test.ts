@@ -44,6 +44,19 @@ const execCall = {
   permissionLabels: ['执行命令'],
 };
 
+const writeFileCall = {
+  toolCallId: 'c9',
+  toolName: 'sandbox_write_file',
+  argsText: JSON.stringify({
+    path: '/home/sandbox/workspace/notes.md',
+    content: '第一行\n第二行是正文里一段很长的内容',
+  }),
+  description: '把文本写入文件',
+  riskLevel: 'safe_write',
+  permissions: ['write'],
+  permissionLabels: ['写入文件'],
+};
+
 function render(toolCalls = [dangerousCall]) {
   return renderToStaticMarkup(
     createElement(ApprovalCard, { toolCalls, onSubmit: vi.fn(async () => true) }),
@@ -145,6 +158,30 @@ describe('ApprovalCard', () => {
     const html = render([{ ...readOnlyCall, argsText: '{broken' }]);
 
     expect(html).toContain('broken');
+  });
+
+  it('sandbox_exec 的命令单独成块显示，不再埋在一整段 JSON 里', () => {
+    const html = render([execCall]);
+
+    expect(html).toContain('ls -la');
+    // 命令是审批的核心信息：还要让用户自己在 JSON 里找 `"command"` 就等于没给
+    expect(html).not.toContain('&quot;command&quot;');
+    expect(html).not.toContain('"command"');
+  });
+
+  it('sandbox_write_file 只显示路径与内容摘要，不把后文铺上卡片', () => {
+    const html = render([writeFileCall]);
+    const content = '第一行\n第二行是正文里一段很长的内容';
+
+    expect(html).toContain('/home/sandbox/workspace/notes.md');
+    expect(html).toContain('第一行');
+    expect(html).toContain(`${content.length} 字符`);
+    expect(html).not.toContain('第二行是正文里一段很长的内容');
+  });
+
+  it('未选择「拒绝」时不渲染理由输入框（展开只随逐条拒绝）', () => {
+    expect(render()).not.toContain('告诉模型为什么拒绝');
+    expect(render([execCall])).not.toContain('告诉模型为什么拒绝');
   });
 
   it('提供忽略入口', () => {

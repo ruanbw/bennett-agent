@@ -152,6 +152,32 @@ describe('请求体里的审批决定', () => {
     expect(JSON.parse(bodies[0]).approvals).toEqual({ c1: true, c2: false });
   });
 
+  it('带拒绝理由时按 approval_reasons 发出去', async () => {
+    const { streamChat } = await import('./chat-transport');
+    const bodies: string[] = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (_url: string, init: RequestInit) => {
+        bodies.push(String(init.body));
+        return new Response('', { status: 200, headers: { 'content-type': 'text/event-stream' } });
+      }),
+    );
+
+    for await (const _ of streamChat({
+      sessionId: SESSION_ID,
+      model: 'm',
+      reasoningEffort: null,
+      messages: [{ role: 'user', content: 'hi' }],
+      approvals: { c1: false, c2: true },
+      approvalReasons: { c1: '换个文件再试' },
+      signal: new AbortController().signal,
+    })) {
+      void _;
+    }
+
+    expect(JSON.parse(bodies[0]).approval_reasons).toEqual({ c1: '换个文件再试' });
+  });
+
   it('没有决定时不带 approvals 字段', async () => {
     const { streamChat } = await import('./chat-transport');
     const bodies: string[] = [];
@@ -175,6 +201,7 @@ describe('请求体里的审批决定', () => {
 
     // 空对象也必须省掉：服务端会把「有 approvals」当成续跑信号
     expect('approvals' in JSON.parse(bodies[0])).toBe(false);
+    expect('approval_reasons' in JSON.parse(bodies[0])).toBe(false);
   });
 });
 

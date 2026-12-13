@@ -78,6 +78,12 @@ MAX_TOOL_ARGS_CHARS = 64_000
 #: 单个工具调用 id 的字符上限。上游生成的 id 通常几十字符，长的是 base64 变体。
 MAX_TOOL_CALL_ID_CHARS = 200
 
+#: 单条拒绝理由的字符上限。理由是用户自由文本，只随拒绝决定进回灌文案、不进历史
+#: 消息 payload，故不计入 `MAX_HISTORY_CHARS`；超长在服务端截断而不是 422——
+#: 用户打到一半被截断可接受，整轮续跑被拒不可接受（与 `args` 的 64k 同一取舍，
+#: 只是理由用不着那么长）。
+MAX_APPROVAL_REASON_CHARS = 500
+
 
 class ReplayedToolCall(BaseModel):
     """客户端回放的一次工具调用：审批是无状态续跑，第二次请求只能从历史里知道要调什么。
@@ -223,6 +229,15 @@ class ChatRequest(BaseModel):
         default_factory=dict,
         description="待审批工具调用的决定（tool_call_id → 是否批准）；缺失的一律按拒绝处理",
     )
+    #: 拒绝理由：`tool_call_id` → 用户填写的拒绝原因。只对 `approvals` 为拒绝（false）
+    #: 的条目有意义；批准条目的 reason 由服务端强制忽略，未知 id 的 reason 同样忽略
+    #: （消费点只按历史里悬空的调用逐条取，见 `build_resume_results_for`）。
+    #: 它**不**进 `approval_token` 签名（reason 不改变被批调用的身份），也**不**落
+    #: `tool_audit`（审计只存参数哈希，见 `docs/design/security.md`）。
+    approval_reasons: dict[str, str] = Field(
+        default_factory=dict,
+        description="拒绝理由（tool_call_id → 理由字符串）；仅拒绝条目生效，单条截断至 500 字符",
+    )
     #: 上一轮 `approval_required` 事件带回的审批回执。**非空 `approvals` 必须同时带上它**：
     #: 服务端据此确认这些 `tool_call_id` 确实是它发出去的（见 `app/services/approval_token.py`）。
     approval_token: str | None = Field(
@@ -231,6 +246,22 @@ class ChatRequest(BaseModel):
     )
 
     _strip_model = field_validator("model", mode="before")(_strip_optional_model)
+
+    @field_validator("approval_reasons", mode="after")
+    @classmethod
+    def _normalize_approval_reasons(cls, value: dict[str, str]) -> dict[str, str]:
+        """拒绝理由归一：去首尾空白、单条截断到上限、空白条目直接丢弃。
+
+        截断不报错（见 `MAX_APPROVAL_REASON_CHARS`）；丢弃空白条目让「带了空理由」
+        与「没带理由」落成同一个形状，下游只判「有没有非空理由」即可。非字符串值
+        由 `dict[str, str]` 在本校验之前拒绝（422），不在这里猜类型。
+        """
+        normalized: dict[str, str] = {}
+        for call_id, reason in value.items():
+            cleaned = reason.strip()[:MAX_APPROVAL_REASON_CHARS]
+            if cleaned:
+                normalized[call_id] = cleaned
+        return normalized
 
     @field_validator("permissions")
     @classmethod

@@ -9,6 +9,7 @@ import pytest
 from pydantic import ValidationError
 
 from app.schemas.chat import (
+    MAX_APPROVAL_REASON_CHARS,
     MAX_HISTORY_CHARS,
     MAX_HISTORY_MESSAGES,
     MAX_MESSAGE_CHARS,
@@ -262,6 +263,63 @@ def test_approvals_covering_the_final_assistant_message_are_accepted():
 
     assert request.pending_approval_ids == {"c1", "c2"}
     assert request.is_resuming_approval is True
+
+
+def _resuming_messages():
+    return [
+        user("删掉退款政策"),
+        assistant("", tool_calls=[{"tool_call_id": "c1", "tool_name": "delete_doc", "args": "{}"}]),
+    ]
+
+
+def test_approval_reasons_are_stripped_and_blank_entries_dropped():
+    """空白理由与没带理由必须落成同一个形状，下游只判「有没有非空理由」。"""
+    request = ChatRequest(
+        messages=_resuming_messages(),
+        approvals={"c1": False},
+        approval_reasons={"c1": "  换个文件再试  ", "ghost": "   "},
+    )
+
+    assert request.approval_reasons == {"c1": "换个文件再试"}
+
+
+def test_approval_reasons_over_limit_are_truncated_not_rejected():
+    """超长截断不报错：用户在输入框里打超了不该让整轮续跑被 422 拒掉。"""
+    request = ChatRequest(
+        messages=_resuming_messages(),
+        approvals={"c1": False},
+        approval_reasons={"c1": "x" * (MAX_APPROVAL_REASON_CHARS + 100)},
+    )
+
+    assert request.approval_reasons == {"c1": "x" * MAX_APPROVAL_REASON_CHARS}
+
+
+def test_approval_reasons_reject_non_string_values():
+    """值必须是字符串：数字理由没有语义，猜类型（str(123)）只会把垃圾送进文案。"""
+    assert (
+        reject(
+            ChatRequest,
+            messages=_resuming_messages(),
+            approvals={"c1": False},
+            approval_reasons={"c1": 123},
+        )
+        == "string_type"
+    )
+
+
+def test_approval_reason_for_unknown_call_is_accepted_then_ignored_downstream():
+    """未知 id 的 reason 在 schema 层不报错——它在消费点（只按悬空调用取）被忽略。
+
+    与 `approvals` 里未知 id 直接 422 不同：决定本身错了会让 pydantic-ai 抛内部
+    错误；理由只是附带信息，丢弃即可，不值得为它拒掉一整轮续跑。
+    """
+    request = ChatRequest(
+        messages=_resuming_messages(),
+        approvals={"c1": False},
+        approval_reasons={"ghost": "历史里没有这条调用"},
+    )
+
+    assert request.approval_reasons == {"ghost": "历史里没有这条调用"}
 
 
 # ---------------------------------------------------------------------

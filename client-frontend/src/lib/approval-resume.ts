@@ -24,10 +24,37 @@ import {
 /** 续跑一次审批请求需要的全部请求侧参数。 */
 export interface ApprovalResumeParams {
   decisions: Record<string, boolean>;
+  /**
+   * 拒绝理由（`tool_call_id` → 理由）。只带被拒且 trim 后非空的条目；
+   * 批准条目与空理由一律不发（服务端还会再强制忽略一遍，双保险）。
+   */
+  approvalReasons: Record<string, string>;
   toolCalls: ContextToolCall[];
   permissions: string[];
   /** 服务端签发的回执；老状态里没有就是 null（服务端会失败关闭）。 */
   approvalToken: string | null;
+}
+
+/**
+ * 从卡片上的逐条理由里挑出真正要发的那部分：只留决定为拒绝（false）的条目，
+ * trim 后为空的不带。
+ *
+ * 「全部拒绝」走的是另一条路（卡片的 `setAll` 会清掉已填理由），所以能走进
+ * 这里的拒绝理由永远来自逐条拒绝时填的那一个输入框——这是已核定的取舍：
+ * 批量拒绝不逐条收集理由。
+ */
+export function buildApprovalReasons(
+  decisions: Record<string, boolean>,
+  reasons: Record<string, string> | null | undefined,
+): Record<string, string> {
+  if (!reasons) return {};
+  const picked: Record<string, string> = {};
+  for (const [toolCallId, reason] of Object.entries(reasons)) {
+    if (decisions[toolCallId] !== false) continue;
+    const trimmed = reason.trim();
+    if (trimmed) picked[toolCallId] = trimmed;
+  }
+  return picked;
 }
 
 /**
@@ -41,9 +68,11 @@ export function buildApprovalResumeParams(
   approval: Pick<PendingApproval, 'toolCalls' | 'token'>,
   decisions: Record<string, boolean>,
   permissions: readonly string[],
+  reasons?: Record<string, string> | null,
 ): ApprovalResumeParams {
   return {
     decisions,
+    approvalReasons: buildApprovalReasons(decisions, reasons),
     toolCalls: approval.toolCalls.map((call) => ({
       tool_call_id: call.toolCallId,
       tool_name: call.toolName,
