@@ -553,10 +553,7 @@ async def stream_chat_events(
                 if ref.id not in referenced_ids:
                     referenced_ids.add(ref.id)
                     referenced_rows.append(row)
-        if (
-            total_bytes > settings.attachment_max_request_bytes
-            or text_bytes > settings.attachment_max_text_total_bytes
-        ):
+        if total_bytes > settings.attachment_max_request_bytes or text_bytes > settings.attachment_max_text_total_bytes:
             _record_rejected_stream("invalid_history")
             yield StreamError(
                 message="本次对话引用的附件总量过大，请新建会话后重试",

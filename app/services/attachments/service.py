@@ -265,9 +265,7 @@ async def _delete_object_quietly(key: str) -> None:
 
 async def get_attachment(session: AsyncSession, user_id: uuid.UUID, attachment_id: uuid.UUID) -> Attachment | None:
     """按 `(id, user_id)` 取元数据。双条件是硬性的：只按 id 查会让拿到别人 id 的人读到文件。"""
-    return await session.scalar(
-        select(Attachment).where(Attachment.id == attachment_id, Attachment.user_id == user_id)
-    )
+    return await session.scalar(select(Attachment).where(Attachment.id == attachment_id, Attachment.user_id == user_id))
 
 
 async def resolve_attachment_rows(
@@ -287,9 +285,7 @@ async def resolve_attachment_rows(
     # FOR UPDATE 与回收循环的 `DELETE ... WHERE used_at IS NULL` 串行：否则回收可以先按
     # 「未使用」选中这一行、删掉对象，再让本次 UPDATE 落空，用户刚发送的附件就永久读不到。
     # 锁只覆盖这次短事务；读对象存储在 commit 之后，不在锁内。
-    rows = list(
-        (await session.scalars(select(Attachment).where(Attachment.id.in_(ids)).with_for_update())).all()
-    )
+    rows = list((await session.scalars(select(Attachment).where(Attachment.id.in_(ids)).with_for_update())).all())
     owned = {row.id: row for row in rows if row.user_id == user_id}
     if len(owned) != len(ids):
         missing = len(ids) - len(owned)

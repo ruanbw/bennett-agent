@@ -176,9 +176,7 @@ async def download_attachment(
         # 不区分「不存在」与「不是你的」：两种都返回 404，避免用 id 探测别人的附件。
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="附件不存在")
 
-    max_bytes = (
-        settings.attachment_max_bytes if record.kind == KIND_IMAGE else settings.attachment_max_text_bytes
-    )
+    max_bytes = settings.attachment_max_bytes if record.kind == KIND_IMAGE else settings.attachment_max_text_bytes
     try:
         data = await get_object_store().get_bytes(record.storage_key, max_bytes=max_bytes)
     except ObjectNotFound as exc:

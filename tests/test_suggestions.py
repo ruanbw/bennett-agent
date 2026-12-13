@@ -93,9 +93,7 @@ def test_parse_unknown_icon_falls_back_to_concept_instead_of_dropping_the_item()
 
 def test_parse_accepts_chinese_colon_only_when_the_prefix_is_a_known_icon():
     """`解释：…` 里的「解释」不是图标名，整句必须保留，不能被拆成图标 + 正文。"""
-    items = suggestion_service.parse_suggestion_lines(
-        "search：查 React 最新版本\n解释：什么是消息队列"
-    )
+    items = suggestion_service.parse_suggestion_lines("search：查 React 最新版本\n解释：什么是消息队列")
 
     assert [(item.icon, item.text) for item in items] == [
         ("search", "查 React 最新版本"),
@@ -110,13 +108,7 @@ def test_parse_accepts_plain_lines_without_icon_prefix():
 
 
 def test_parse_skips_blank_fence_and_overlong_lines():
-    raw = (
-        "```text\n"
-        "\n"
-        "search|搜索 React 最新版本与破坏性变更\n"
-        "search|" + "很长的建议" * 30 + "\n"
-        "```\n"
-    )
+    raw = "```text\n\nsearch|搜索 React 最新版本与破坏性变更\nsearch|" + "很长的建议" * 30 + "\n```\n"
 
     items = suggestion_service.parse_suggestion_lines(raw)
 

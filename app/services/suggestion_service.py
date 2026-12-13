@@ -102,8 +102,7 @@ def build_suggestion_prompt(
 ) -> str:
     """拼出一次生成的完整 user prompt：样本 + 能力 + 上一批建议，全部是数据。"""
     capabilities = (
-        f"联网搜索：{'可用' if web_search else '不可用'}；"
-        f"我的电脑（隔离执行环境）：{'可用' if sandbox else '不可用'}"
+        f"联网搜索：{'可用' if web_search else '不可用'}；我的电脑（隔离执行环境）：{'可用' if sandbox else '不可用'}"
     )
     sections = [
         "以下是该用户最近的几段对话（按时间从新到旧）与当前可用能力。",
