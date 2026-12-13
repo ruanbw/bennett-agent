@@ -33,6 +33,11 @@ async def test_api_responses_get_security_headers_and_no_store():
     assert headers["x-content-type-options"] == "nosniff"
     assert headers["x-frame-options"] == "DENY"
     assert headers["referrer-policy"] == "no-referrer"
+    assert headers["content-security-policy-report-only"] == (
+        "default-src 'none'; frame-ancestors 'none'; base-uri 'none'"
+    )
+    # 只上 Report-Only 起步：强制头不受控于同源部署形态，不能误伤后端发出的页面。
+    assert "content-security-policy" not in headers
     assert headers["cache-control"] == "no-store"
 
 
@@ -45,6 +50,18 @@ async def test_non_api_paths_do_not_get_no_store():
     headers = await _run("/docs")
     assert "cache-control" not in headers
     assert headers["x-content-type-options"] == "nosniff"
+    # 基线头作用于所有 HTTP 响应（与三件套一致），只有 Cache-Control 限定 /api/*。
+    assert headers["content-security-policy-report-only"] == (
+        "default-src 'none'; frame-ancestors 'none'; base-uri 'none'"
+    )
+
+
+async def test_existing_csp_report_only_is_not_overwritten():
+    headers = await _run(
+        "/api/chat",
+        [(b"content-security-policy-report-only", b"default-src 'self'")],
+    )
+    assert headers["content-security-policy-report-only"] == "default-src 'self'"
 
 
 async def test_hsts_is_added_when_cookies_are_secure():

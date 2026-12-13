@@ -334,6 +334,7 @@ Access-Control-Expose-Headers: Retry-After, X-RateLimit-Limit, X-RateLimit-Remai
 X-Content-Type-Options: nosniff
 X-Frame-Options: DENY
 Referrer-Policy: no-referrer
+Content-Security-Policy-Report-Only: default-src 'none'; frame-ancestors 'none'; base-uri 'none'
 Strict-Transport-Security: max-age=31536000   # 仅 AUTH_COOKIE_SECURE=true 时
 ```
 
@@ -420,8 +421,10 @@ Redis 不可用时的三种降级都会告警并计入 `redis_unavailable_total`
    断网会停在登录页。只有已加载的会话数据在本地可用。
 2. **提示词注入不能靠提示词解决**。系统提示词第 7 条把外部内容定义为数据，
    但模型仍可能误判。真正的边界是工具的输入校验与沙箱隔离，不是提示词。
-3. **没有 CSP**。当前只发 `nosniff` / `X-Frame-Options` / `Referrer-Policy`。
-   前后端同源部署时可以补，但同源前提本身依赖部署形态。
+3. **CSP 只有 report-only，没有强制策略**。所有 HTTP 响应都发
+   `Content-Security-Policy-Report-Only: default-src 'none'; frame-ancestors 'none'; base-uri 'none'`，
+   它只报告违规、不拦截请求；是否启用强制 `Content-Security-Policy`
+   仍依赖部署形态（前后端是否同源、后端是否发出页面）。
 4. **没有忘记密码与邮箱验证**。未配 SMTP，挂上路由却不发信比没有更糟；
    超管密码丢失只能 `scripts/seed_admin.py --force-reset`。
 5. **多 worker 部署会削弱同步唤醒**。长轮询唤醒表在进程内存里，

@@ -252,10 +252,14 @@ class OriginGuardMiddleware:
 
 #: 所有响应都带的基线头：`nosniff` 阻止浏览器把错误页/上游内容按 HTML 猜类型，
 #: `X-Frame-Options` 防点击劫持（`/docs` 这类页面也需要）。
+#: CSP 只发 Report-Only：策略按 API 响应语境取最保守的 `default-src 'none'` 起步，
+#: 但基线头作用于全部 HTTP 响应；强制版 `Content-Security-Policy` 会拦截请求，若后端
+#: 发出页面（如 `/docs`）或同源部署形态变化就可能误伤，先只收集违规报告、不拦截。
 _BASE_SECURITY_HEADERS: tuple[tuple[bytes, bytes], ...] = (
     (b"x-content-type-options", b"nosniff"),
     (b"x-frame-options", b"DENY"),
     (b"referrer-policy", b"no-referrer"),
+    (b"content-security-policy-report-only", b"default-src 'none'; frame-ancestors 'none'; base-uri 'none'"),
 )
 
 #: 只在 cookie 标了 Secure（即部署确实走 HTTPS）时追加。`max-age` 取一年：太短起不到
