@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from contextlib import AsyncExitStack
 from datetime import datetime, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -19,6 +20,7 @@ from sse_starlette.event import ServerSentEvent
 from app.api.chat import (
     SSE_HEADERS,
     ChatEventSourceResponse,
+    InflightSlotReleaser,
     enforce_chat_rate_limit,
     enforce_monthly_token_budget,
     resolve_request_model,
@@ -316,6 +318,19 @@ async def follow_run_events(
             headers={"Retry-After": "5"},
         )
 
+    # 名额是在返回响应之前占下的：客户端若在首个 `__anext__` 之前断开，生成器的 finally
+    # 一次都不会跑，名额要等计数键 TTL 过期才回来。归还挂到响应对象的 finally 上兜底。
+    capacity = AsyncExitStack()
+
+    async def _release_follower() -> None:
+        try:
+            await runs.release_follower(run_id)
+        except Exception:  # noqa: BLE001 - 归还失败靠计数键 TTL 兜底，不该把断开变成报错
+            warn_throttled("chat_run_event_store", f"run {run_id} 续看名额归还失败")
+
+    capacity.push_async_callback(_release_follower)
+    releaser = InflightSlotReleaser(capacity)
+
     async def follow_generator():
         cursor = after_seq
         # 读到终态后必须再读一次 List：`read_events_after` 与 `get_owned_run` 之间有两次
@@ -355,13 +370,12 @@ async def follow_run_events(
                 # 下次启动时跑；常驻判死循环仍是后续演进（设计 §5.5）。
                 await asyncio.sleep(runs.FOLLOW_POLL_INTERVAL_SECONDS)
         finally:
-            try:
-                await runs.release_follower(run_id)
-            except Exception:  # noqa: BLE001 - 归还失败靠计数键 TTL 兜底，不该把断开变成报错
-                warn_throttled("chat_run_event_store", f"run {run_id} 续看名额归还失败")
+            # 与响应的 finally 重复调用是安全的（幂等），常见路径仍就近归还。
+            await releaser.release()
 
     return ChatEventSourceResponse(
         follow_generator(),
         media_type="text/event-stream",
         headers=SSE_HEADERS,
+        capacity=releaser,
     )

@@ -51,11 +51,15 @@ _limiter: object | None = None
 
 
 class InflightSlotReleaser:
-    """在途流名额的释放器：响应生命周期与生成器 `finally` 都会调，必须幂等。
+    """响应级资源的释放器：在途流名额、本进程观看队列、续看 follower 计数都走这里。
+
+    名字是历史遗留（最早只为在途名额而写），实现只认一个 `AsyncExitStack`：调用方把要归还的
+    资源按同步/异步回调登记进去即可。响应生命周期与生成器 `finally` 都会调，必须幂等。
 
     为什么不能只靠生成器：客户端如果在首个 `__anext__` 之前断开，body iterator 一次都没启动，
-    `aclose()` 对未启动的异步生成器是空操作、GC 也不会去跑它的 `finally`，名额再也回不来——TTL
-    900s 内攒满 `CHAT_MAX_INFLIGHT_STREAMS` 次，该账号就永久 429。所以真正的兜底挂在响应对象上。
+    `aclose()` 对未启动的异步生成器是空操作、GC 也不会去跑它的 `finally`，返回响应之前占下的资源
+    再也回不来——名额 TTL 内攒满就永久 429、队列会被 `_fanout` 一直填、follower 计数占满后
+    同样的观看请求只能 429。所以真正的兜底挂在响应对象上。
     """
 
     __slots__ = ("_released", "_stack")
@@ -69,7 +73,7 @@ class InflightSlotReleaser:
         return self._released
 
     async def release(self) -> None:
-        """归还名额；重复调用是空操作（多还一次就是替别的流 DECR）。"""
+        """归还资源；重复调用是空操作（多还一次就是替别的流 DECR）。"""
         if self._released:
             return
         # 先置位再 await：两者之间没有检查点，并发走到这里也只会有一个真正执行 aclose。
@@ -84,8 +88,9 @@ class ChatEventSourceResponse(EventSourceResponse):
     """剥掉 sse-starlette 强制写入的 `Connection: keep-alive`（HTTP/2 禁止该标头，网关会重置流）。
     库在合并 headers 之后仍无条件写入（3.5.0 sse.py:317），只能从 `raw_headers` 删；改 `SSE_HEADERS` 拦不住。
 
-    另外把在途名额的释放挂到**响应对象**的生命周期上（`__call__` 的 finally）：生成器的 finally
-    只在「迭代已经开始」时才保证执行，而名额是在返回响应之前就占下的。
+    另外把响应作用域的资源释放挂到**响应对象**的生命周期上（`__call__` 的 finally）：
+    `capacity` 收的就是 `InflightSlotReleaser`（在途名额、观看队列、follower 计数同一套机制）。
+    生成器的 finally 只在「迭代已经开始」时才保证执行，而这些资源是在返回响应之前就占下的。
     """
 
     def __init__(self, *args: Any, capacity: InflightSlotReleaser | None = None, **kwargs: Any) -> None:  # noqa: ANN401
@@ -232,11 +237,18 @@ def _background_run_conflict_http(exc: chat_run_service.ActiveRunConflictError) 
 def _background_run_response(run_id: str):
     """初始观看流：先订阅队列、调用方再起任务（顺序保证不丢开头几条事件）。
 
-    生成与观看解耦在这里落地：这条 SSE 只是 executor 的一个观看者，客户端断开时生成器收尾只
-    做 `unsubscribe`（见 `_run_viewer_generator` 的 finally），detached 任务继续跑并继续往
-    事件日志里写。返回 `(响应, 队列)` 以便起任务失败时先摘队列再回错。
+    生成与观看解耦在这里落地：这条 SSE 只是 executor 的一个观看者，客户端断开时只摘队列
+    （见 `viewer_generator` 的 finally），detached 任务继续跑并继续往事件日志里写。
+    摘队列同时挂进响应级 releaser：客户端在首个 `__anext__` 之前断开时生成器不会启动，
+    只靠它的 finally 会让 `_fanout` 给这条已死连接一直填队列。
+    返回 `(响应, 队列)` 以便起任务失败时先摘队列再回错。
     """
     queue = chat_run_service.subscribe_run(run_id)
+
+    # `unsubscribe_run` 只摘进程内集合，不需要 await，用同步回调登记即可。
+    capacity = AsyncExitStack()
+    capacity.callback(chat_run_service.unsubscribe_run, run_id, queue)
+    releaser = InflightSlotReleaser(capacity)
 
     async def viewer_generator():
         try:
@@ -247,12 +259,14 @@ def _background_run_response(run_id: str):
                 seq, payload = item
                 yield ServerSentEvent(data=payload, id=str(seq))
         finally:
-            chat_run_service.unsubscribe_run(run_id, queue)
+            # 与响应的 finally 重复调用是安全的（幂等），常见路径仍就近收尾。
+            await releaser.release()
 
     response = ChatEventSourceResponse(
         viewer_generator(),
         media_type="text/event-stream",
         headers={**SSE_HEADERS, CHAT_RUN_ID_HEADER: run_id},
+        capacity=releaser,
     )
     return response, queue
 
@@ -296,6 +310,11 @@ async def _try_background_chat(request: ChatRequest, user: User):
                 status_code=409,
                 detail=f"后台任务当前状态为 {exc.current.state}，无法续跑审批",
             ) from None
+        except BaseException:
+            # 取消/其它失败发生在响应交给 ASGI 之前：响应对象的 finally 还没机会跑，
+            # 队列只能在这里摘，否则 `_fanout` 会一直给这条没人看的队列填事件。
+            chat_run_service.unsubscribe_run(target.run_id, queue)
+            raise
         return response
 
     # 新建一轮：与老路径同一前置顺序（预算 → 模型解析），然后建行、订阅、起任务。
@@ -329,6 +348,10 @@ async def _try_background_chat(request: ChatRequest, user: User):
             status_code=409,
             detail=f"后台任务当前状态为 {exc.current.state}，无法启动",
         ) from None
+    except BaseException:
+        # 同上：起 segment 被取消/失败时响应还没进 ASGI，只能在这里摘队列。
+        chat_run_service.unsubscribe_run(row.run_id, queue)
+        raise
     return response
 
 

@@ -936,6 +936,73 @@ async def test_follow_connection_acquire_repairs_legacy_key_without_ttl(db_facto
 
 
 # ---------------------------------------------------------------------
+# 响应生命周期：body iterator 一次都没启动就断开，返回前占下的资源也要归还
+# ---------------------------------------------------------------------
+async def _never_sleep() -> dict[str, str]:
+    """让响应内部的断开监听任务一直挂着：这些用例只关心资源的归还。"""
+    await asyncio.sleep(3600)
+    return {"type": "http.disconnect"}  # pragma: no cover - 睡不到这里
+
+
+class _ClientGone(Exception):
+    """模拟客户端在响应头之前断开（uvicorn 抛 ClientDisconnect / OSError）。"""
+
+
+async def _die_on_response_start(message):  # noqa: ANN001, ANN202
+    if message["type"] == "http.response.start":
+        raise _ClientGone
+
+
+async def test_background_run_response_unsubscribes_when_body_never_starts(db_factory):
+    """客户端在首个事件之前断开：观看队列也必须摘掉。
+
+    队列在返回响应之前就订阅了；只靠 `viewer_generator` 的 finally 时它一次都不会启动，
+    `_fanout` 会给这条已死连接一直填队列，直到整个 run 结束。
+    """
+    user_id = uuid.uuid4()
+    await _seed_user(db_factory, user_id)
+    run_id = await _seed_run_row(db_factory, user_id, "running")
+
+    response, queue = chat_api._background_run_response(run_id)
+    assert runs._subscribers[run_id] == {queue}
+
+    with pytest.raises(_ClientGone):
+        await response({"type": "http", "path": "/api/chat", "headers": []}, _never_sleep, _die_on_response_start)
+
+    assert run_id not in runs._subscribers, "队列必须摘掉，而且这是该 run 唯一一条订阅"
+
+
+async def test_follow_run_events_releases_follower_when_body_never_starts(db_factory, monkeypatch):
+    """没有开始迭代就断开：follower 计数也要立刻还回去，不能等计数键 TTL。
+
+    名额在返回响应之前占下（`acquire_follower`），只靠 `follow_generator` 的 finally 时
+    一次都不会跑，占满上限后同一 run 的续看会一直 429。
+    """
+    user_id = uuid.uuid4()
+    await _seed_user(db_factory, user_id)
+    run_id = await _seed_run_row(db_factory, user_id, "running")
+    key = runs._followers_key(run_id)
+
+    released: list[str] = []
+    real_release = runs.release_follower
+
+    async def counting_release(rid):  # noqa: ANN001, ANN202
+        released.append(rid)
+        await real_release(rid)
+
+    monkeypatch.setattr(runs, "release_follower", counting_release)
+
+    response = await chat_runs_api.follow_run_events(run_id, after_seq=0, user=_user(user_id))
+    assert int(await get_redis().get(key)) == 1
+
+    with pytest.raises(_ClientGone):
+        await response({"type": "http", "path": "/api/chat", "headers": []}, _never_sleep, _die_on_response_start)
+
+    assert released == [run_id], "名额必须归还，而且只归还一次"
+    assert await get_redis().get(key) is None
+
+
+# ---------------------------------------------------------------------
 # API 层：开关开时 /api/chat 走后台路径、开关关时端点 404
 # ---------------------------------------------------------------------
 def _install_fake_resolve(monkeypatch):
@@ -1030,6 +1097,49 @@ async def test_chat_stream_resume_without_run_id_binds_sole_waiting(db_factory, 
     assert resumed.headers.get(chat_api.CHAT_RUN_ID_HEADER) == run_id
     assert _frame_types(await _consume_sse_response(resumed)) == ["done"]
     assert (await runs.get_owned_run(run_id, user_id)).state == "completed"
+
+
+async def test_cancelled_start_segment_unsubscribes_viewer_queue(db_factory, monkeypatch):
+    """起 segment 被取消/失败发生在响应交给 ASGI 之前：队列不能留在 `_subscribers` 里。
+
+    此时响应对象的 `__call__` 还没被调用，响应级 releaser 兜不到；漏一次，`_fanout` 就会
+    给这条没人看的队列填满整个 run 的事件。
+    """
+    user_id = uuid.uuid4()
+    await _seed_user(db_factory, user_id)
+    _install_fake_resolve(monkeypatch)
+
+    async def cancelled_start(*args, **kwargs):  # noqa: ANN002, ANN003, ANN202
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(runs, "start_segment", cancelled_start)
+
+    with pytest.raises(asyncio.CancelledError):
+        await chat_api._try_background_chat(_request(), user=_user(user_id))
+
+    from sqlalchemy import select
+
+    async with db_factory() as session:
+        row = (await session.execute(select(ChatRun).where(ChatRun.user_id == user_id))).scalar_one()
+    assert row.id not in runs._subscribers
+
+
+async def test_cancelled_resume_segment_unsubscribes_viewer_queue(db_factory, monkeypatch):
+    """同上的续跑分支：`resume_approval_segment` 抛非冲突异常时同样要先摘队列。"""
+    user_id = uuid.uuid4()
+    await _seed_user(db_factory, user_id)
+    waiting = await _make_waiting_run(db_factory, monkeypatch, user_id)
+    _install_fake_resolve(monkeypatch)
+
+    async def cancelled_resume(*args, **kwargs):  # noqa: ANN002, ANN003, ANN202
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(runs, "resume_approval_segment", cancelled_resume)
+
+    with pytest.raises(asyncio.CancelledError):
+        await chat_api._try_background_chat(_approval_request(waiting.run_id), user=_user(user_id))
+
+    assert waiting.run_id not in runs._subscribers
 
 
 async def test_runs_endpoints_404_when_switch_off(monkeypatch):
