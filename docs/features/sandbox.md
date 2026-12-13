@@ -288,6 +288,8 @@ OpenSandbox 实现里有两个实测坑：
 
 对象存储未配置时导出静默跳过，只告警。
 
+**产物过期（可选，默认关）**：`SANDBOX_ARTIFACT_RETENTION_DAYS`（默认 `0` = 不下发任何规则，应用不改动既有桶策略）。设为 >0 时，启动期经 `ensure_bucket`（`app/services/storage/s3.py`）只对沙箱产物前缀（`S3_PREFIX/`，默认 `sandbox/`）下发一条固定 id `bennett-sandbox-artifacts` 的桶生命周期过期规则：该前缀下的 `workspace.tar.gz` 与 `manifest.txt` 在创建后 N 天由对象存储自动删除。规则按前缀圈定、绝不覆盖整桶——聊天附件在 `attachments/` 前缀下，不受任何影响；已有他方规则（其他前缀）合并保留，只替换本应用这一条（同前缀的他方过期规则会被取代，避免两条规则管同一批对象）。读不到已有规则（权限不足）或下发被存储拒绝时只记 warning、不阻断启动，本进程内不再重试，此时产物只是不会自动过期、照常留着。过期后 `sandbox_lease.artifact_uri` 行仍在、指向的对象已不存在，「我的电脑」按既有降级语义显示为空列表（`GET /api/sandbox/artifacts` 探测不到对象就跳过该条，不报错）。流程细节见设置表 `SANDBOX_ARTIFACT_RETENTION_DAYS` 一行。
+
 运行中的机器也可以手动触发同一路径：`POST /api/sandbox/export-now` 立即整包导出并落键（`set_artifact_uri` 同时接受活动租约落键，回收时仍是先落键再销毁），面板随即就能下载归档，不必等空闲回收。回收逻辑的导出时机不变，手动导出不改变机器状态。
 
 ## 不可用时的降级

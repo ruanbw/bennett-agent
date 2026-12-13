@@ -182,6 +182,7 @@ Redis 故障时的行为由限流那两个字段决定（见下一节），缓�
 | `SANDBOX_MAX_CONCURRENT` | int | `12` | 全局并发上限（≥1），节点池容量保护。 |
 | `SANDBOX_EGRESS` | `Literal["proxy","open"]` | `proxy` | 出站策略。**后端不读这个值**：当前没有消费它的代码，实际出站由 OpenSandbox server 侧配置（`docker/opensandbox.toml` 的 `[egress]`）决定。 |
 | `SANDBOX_ARTIFACT_MAX_BYTES` | int | `209715200` | 销毁前导出产物的体积上限（默认 200 MiB）。超限（或体积量不出来）只导文件清单，不打包归档（`app/services/sandbox/artifacts.py:44`）。归档本身超过读回预算时也退回清单，清单先于归档写出。 |
+| `SANDBOX_ARTIFACT_RETENTION_DAYS` | int | `0` | 沙箱产物的保留天数（0–3650，**0 = 不下发任何桶生命周期规则**，应用不改动既有桶策略）。>0 时启动期经 `ensure_bucket`（`app/services/storage/s3.py`）只对沙箱产物前缀（`S3_PREFIX/`，默认 `sandbox/`）下发一条固定 id `bennett-sandbox-artifacts` 的过期规则，N 天后由对象存储删除该前缀下的对象；绝不覆盖整桶，`attachments/` 前缀不受影响。读不到已有规则或下发被拒时只记 warning 不阻断启动，且不会盲发覆盖他方规则。改值需重启。 |
 | `SANDBOX_SERVER_URL` | str（可空） | `http://127.0.0.1:8080` | OpenSandbox server 地址。不可达时工具回「执行环境暂时不可用，请稍后再试。」（`app/tools/sandbox.py:40`），不影响对话其余部分。 |
 | `SANDBOX_SERVER_API_KEY` | str（可空） | `None` | 敏感。server 的 API key。为空时 OpenSandbox server 自身要求显式确认无鉴权（`OPENSANDBOX_INSECURE_SERVER=YES`），生产必须配。 |
 

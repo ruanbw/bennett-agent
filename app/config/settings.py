@@ -277,6 +277,18 @@ class Settings(BaseSettings):
             "但不能让一次 `dd` 出来的 20GB 把对象存储和回收循环一起拖死。"
         ),
     )
+    sandbox_artifact_retention_days: int = Field(
+        default=0,
+        ge=0,
+        le=3650,
+        description=(
+            "沙箱产物在对象存储里的保留天数。**默认 0 = 不下发任何桶生命周期规则**，应用不修改既有桶策略"
+            "（用外部托管桶的部署保持原样）；>0 时启动期（经 `ensure_bucket`，见 `app/services/storage/s3.py`）"
+            "只对沙箱产物前缀（`S3_PREFIX/`，默认 `sandbox/`）设置一条过期规则，N 天后由对象存储删除该前缀下对象。"
+            "规则绝不覆盖整桶：聊天附件在 `attachments/` 前缀下，整桶过期会删附件，属于事故级错误。"
+            "上限 3650 天（10 年）只挡手滑写成天文数字。改值需重启：规则在进程启动后下发一次。"
+        ),
+    )
     sandbox_server_url: str | None = Field(
         default="http://127.0.0.1:8080",
         description=(

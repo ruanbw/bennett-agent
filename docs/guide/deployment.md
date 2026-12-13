@@ -298,6 +298,8 @@ Redis 不需要备份：它存的是限流计数、缓存与会话热缓存，�
 
 对象存储的凭据要单独保管——丢了就无法恢复原件。
 
+若设了 `SANDBOX_ARTIFACT_RETENTION_DAYS > 0`，上线前必须在对象存储控制台核对一次桶生命周期规则真的生效：应有规则 `bennett-sandbox-artifacts`，前缀为沙箱产物前缀（`S3_PREFIX/`，默认 `sandbox/`）、状态 Enabled、过期天数等于所配值，且 `attachments/` 等其他前缀的既有规则未被抹掉。规则的下发未经真实桶验证，控制台实际内容为准，不要以应用启动日志代替核对。本地开发栈的 RustFS 对 S3 lifecycle 接口的兼容程度未知，compose 里也**没有**声明式生命周期配置：本地验证以启动日志为准——出现「已设置沙箱产物生命周期规则」为已接受；出现「设置沙箱产物生命周期规则失败」warning（权限不足、存储不支持或读不到已有规则时同理）表示本进程已放弃下发且不阻断启动，产物不会自动过期，应关掉该设置或先在控制台手动处理，不要因此断定生产用的 S3/MinIO 必然同样不接受，反之亦然。
+
 ## 健康检查
 
 | 端点 | 用途 | 语义 |
@@ -332,6 +334,7 @@ Redis 不需要备份：它存的是限流计数、缓存与会话热缓存，�
 - [ ] (`DATABASE_POOL_SIZE` + `DATABASE_MAX_OVERFLOW`) × 进程数 < Postgres `max_connections`
 - [ ] `REDIS_KEY_PREFIX` 与其它部署不冲突
 - [ ] Postgres 备份已配置（`scripts/backup.sh`）并**在隔离库实测过恢复**（见「备份」）
+- [ ] `SANDBOX_ARTIFACT_RETENTION_DAYS > 0` 时，已在对象存储控制台核对 `bennett-sandbox-artifacts` 规则生效（前缀只有沙箱产物前缀）
 - [ ] 前端静态产物已构建，`index.html` 不缓存，未知路径回落 `index.html`
 - [ ] `/health/ready` 返回 200，前端能登录并完成一轮对话
 

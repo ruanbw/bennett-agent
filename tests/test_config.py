@@ -857,3 +857,25 @@ def test_permission_ceiling_can_be_narrowed_to_nothing_grantable():
 
     blank = Settings(permission_ceiling="", _env_file=None)
     assert blank.permission_ceiling == "", "配置层不改写输入，空值的语义由 configured_ceiling 决定"
+
+
+# ---------------------------------------------------------------------
+# 沙箱产物保留天数：默认关是硬要求（不设规则 = 不动既有桶策略）
+# ---------------------------------------------------------------------
+def test_sandbox_artifact_retention_defaults_to_off():
+    """默认 0：应用不得在没人显式开启时给共用桶下发任何生命周期规则。"""
+    assert Settings(_env_file=None).sandbox_artifact_retention_days == 0
+
+
+@pytest.mark.parametrize("value", [-1, 3651])
+def test_sandbox_artifact_retention_range_is_bounded(value):
+    """负数没有语义；超过 10 年只可能是手滑多写了个 0，不该变成「改了等于没改」。"""
+    with pytest.raises(ValidationError) as exc:
+        Settings(sandbox_artifact_retention_days=value, _env_file=None)
+
+    assert "sandbox_artifact_retention_days" in str(exc.value)
+
+
+@pytest.mark.parametrize("value", [0, 30, 3650])
+def test_sandbox_artifact_retention_accepts_zero_and_reasonable_values(value):
+    assert Settings(sandbox_artifact_retention_days=value, _env_file=None).sandbox_artifact_retention_days == value

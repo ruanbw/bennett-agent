@@ -290,6 +290,10 @@ async def _ensure_object_storage() -> None:
 
     只有沙箱产物用它（见 `app/services/sandbox/artifacts.py`），导出是尽力而为，未开沙箱时整段跳过。
     `S3_CREATE_BUCKET=false` 时不建桶，但仍做一次可达性检查，让「端点填错」在启动日志里暴露。
+    `ensure_bucket` 无条件调用：它内部按 `S3_CREATE_BUCKET` 决定是否建桶（关时立刻返回），
+    而 `SANDBOX_ARTIFACT_RETENTION_DAYS>0` 的产物过期规则也经同一入口在启动期下发——
+    只在建桶开关开启时才调它，会让用外部托管桶的部署永远下发不了规则。
+    保留天数 = 0 时那条路径在任何存储请求前返回，行为与从前一致。
     """
     from app.services.storage import StorageNotConfigured, get_object_store
 
@@ -297,8 +301,7 @@ async def _ensure_object_storage() -> None:
         return
     store = get_object_store()
     try:
-        if settings.s3_create_bucket:
-            await store.ensure_bucket()
+        await store.ensure_bucket()
         ok, reason = await store.health()
         if not ok:
             logger.warning("对象存储不可用（沙箱产物导出会失败）: reason=%s", reason)
