@@ -14,16 +14,22 @@
 验证的解析与容错逻辑。
 """
 
+import json
 import logging
+import uuid
 
 import pytest
 
+from app.config import settings
+from app.services.model_service import gateway as gateway_module
+from app.services.model_service import provider_sync, upstream
 from app.services.model_service.gateway import (
     build_models_url,
     fallback_model_list,
     parse_gateway_models,
 )
 from app.services.model_service.upstream import (
+    UpstreamModel,
     next_page_cursor,
     parse_reasoning_levels,
     parse_upstream_models,
@@ -618,3 +624,351 @@ def test_upstream_display_name_fields_match_the_parser():
     assert set(UPSTREAM_DISPLAY_NAME_FIELDS) == set(upstream._DISPLAY_NAME_KEYS) | set(  # noqa: SLF001
         upstream._DISPLAY_FALLBACK_KEYS  # noqa: SLF001
     )
+
+
+# ---------------------------------------------------------------------
+# 上游模型列表无上限防护：字节 / 条目数 / 单条字段
+#
+# 阈值常量都 monkeypatch 成小值，不分配大对象。假客户端走 httpx 的 `client.stream`
+# 形状（`get_bounded_json` 的流式路径）；`consumed` 记录已吐出的块数，用来断言超限时
+# 在中途中止、没有把整包读完。
+# ---------------------------------------------------------------------
+
+
+class _FakeStreamResponse:
+    def __init__(self, chunks, *, status_code=200):  # noqa: ANN001, ANN202 - 替身不需要注解
+        self._chunks = list(chunks)
+        self.status_code = status_code
+        self.headers = {}
+        self.consumed = 0
+
+    async def aiter_bytes(self):  # noqa: ANN202
+        for chunk in self._chunks:
+            self.consumed += 1
+            yield chunk
+
+
+class _FakeStreamContext:
+    def __init__(self, response):  # noqa: ANN001 - 替身不需要注解
+        self._response = response
+
+    async def __aenter__(self):  # noqa: ANN202
+        return self._response
+
+    async def __aexit__(self, *_exc):  # noqa: ANN001, ANN202
+        return False
+
+
+class _FakeStreamingClient:
+    """按 httpx `AsyncClient.stream(...)` 的形状替身：每次调用取下一份预设响应。"""
+
+    def __init__(self, responses):  # noqa: ANN001 - 替身不需要注解
+        self._responses = list(responses)
+        self.calls = []
+
+    def stream(self, method, url, **kwargs):  # noqa: ANN001, ANN202 - 同上
+        self.calls.append((method, url, kwargs))
+        return _FakeStreamContext(self._responses.pop(0))
+
+
+def _stream_payload_response(payload, *, status_code=200):  # noqa: ANN001, ANN202
+    return _FakeStreamResponse([json.dumps(payload).encode("utf-8")], status_code=status_code)
+
+
+class _FakeSessionCtx:
+    """只当事务边界：计数进入/commit，用来断言「抛错时没有写库」。"""
+
+    def __init__(self) -> None:
+        self.entered = False
+        self.commits = 0
+
+    async def __aenter__(self):  # noqa: ANN202
+        self.entered = True
+        return self
+
+    async def __aexit__(self, *_exc):  # noqa: ANN001, ANN202
+        return False
+
+    async def commit(self) -> None:
+        self.commits += 1
+
+    async def rollback(self) -> None:
+        return None
+
+
+def _provider_stub():  # noqa: ANN202 - ProviderModel 替身不需要注解
+    from app.db import ModelProvider
+
+    return ModelProvider(
+        id=uuid.uuid4(),
+        name="上游网关",
+        slug="upstream",
+        base_url="https://upstream.example/v1",
+        api_key="sk-test",
+        auth_style="bearer",
+        extra_headers={},
+        enabled=True,
+    )
+
+
+def _bare_entry(model_id: str, **overrides) -> UpstreamModel:  # noqa: ANN003 - 替身不需要注解
+    """绕过解析层手工构造的条目：写库路径的最后一道上限就靠它验证。"""
+    fields = {
+        "model_id": model_id,
+        "display_name": None,
+        "description": None,
+        "owned_by": "vendor",
+        "reasoning": None,
+        "raw": {"id": model_id},
+    }
+    fields.update(overrides)
+    return UpstreamModel(**fields)  # noqa: ANN001 - 同上
+
+
+async def _noop_async(*_args, **_kwargs):  # noqa: ANN001, ANN202
+    return None
+
+
+async def test_sync_fetch_over_byte_limit_aborts_without_writing(monkeypatch, caplog):
+    """响应体超过字节上限 → 抛既有 `ProviderFetchError`、不重试、不写库。
+
+    上限 monkeypatch 成 32 字节：三块各 20 字节的正文在第二块就越界，`consumed=2` 证明是
+    流式中途中止而不是先整包读入再截断；调用次数为 1 证明响应过大不走网络错误的重试路径。
+    """
+    from app.services.model_service.errors import ProviderFetchError
+
+    monkeypatch.setattr(upstream, "MAX_UPSTREAM_RESPONSE_BYTES", 32)
+    provider = _provider_stub()
+    response = _FakeStreamResponse([b"x" * 20, b"y" * 20, b"z" * 20])
+    client = _FakeStreamingClient([response])
+    session = _FakeSessionCtx()
+    inserted: list[dict] = []
+
+    async def fake_insert(_session, **kwargs):  # noqa: ANN001, ANN202
+        inserted.append(kwargs)
+
+    monkeypatch.setattr(provider_sync, "get_http_client", lambda: client)
+    monkeypatch.setattr(provider_sync, "reject_private_target", _noop_async)
+    monkeypatch.setattr(provider_sync, "async_session_maker", lambda: session)
+    monkeypatch.setattr(provider_sync.provider_repo, "insert_model", fake_insert)
+
+    async def fake_get_provider(_provider_id):  # noqa: ANN001, ANN202
+        return provider
+
+    monkeypatch.setattr(provider_sync, "get_provider", fake_get_provider)
+
+    with (
+        caplog.at_level(logging.WARNING, logger="app.services.model_service"),
+        pytest.raises(ProviderFetchError) as excinfo,
+    ):
+        await provider_sync.sync_provider_models(provider.id)
+
+    assert "响应过大" in str(excinfo.value)
+    assert response.consumed == 2  # 第二块越界即中止，第三块没有被读入
+    assert len(client.calls) == 1  # 响应过大不重试
+    assert inserted == [] and session.entered is False and session.commits == 0
+    assert "响应过大" in caplog.text
+    assert "upstream.example" in caplog.text
+
+
+async def test_sync_fetch_small_streamed_response_is_unchanged(monkeypatch):
+    """正常小响应经流式路径解析：id、鉴权头与超时参数与改版前一致。"""
+    provider = _provider_stub()
+    client = _FakeStreamingClient(
+        [_stream_payload_response({"data": [{"id": "a/one"}, {"id": "b/two", "description": "二号"}]})]
+    )
+    monkeypatch.setattr(provider_sync, "get_http_client", lambda: client)
+    monkeypatch.setattr(provider_sync, "reject_private_target", _noop_async)
+
+    entries = await provider_sync._fetch_remote_models(provider)  # noqa: SLF001
+
+    assert [entry.model_id for entry in entries] == ["a/one", "b/two"]
+    assert entries[1].description == "二号"
+    method, url, kwargs = client.calls[0]
+    assert method == "GET"
+    assert url == "https://upstream.example/v1/models"
+    assert kwargs["headers"] == {"Authorization": "Bearer sk-test"}
+    assert kwargs["params"] is None
+    assert kwargs["timeout"] == provider_sync.PROVIDER_SYNC_TIMEOUT_SECONDS
+
+
+def test_entry_count_limit_stops_at_cap_and_keeps_collected(monkeypatch, caplog):
+    """条目数超上限 → 收集在上限处停住、已收集全部保留（不整批作废），`source` 进告警行。"""
+    monkeypatch.setattr(upstream, "MAX_UPSTREAM_MODEL_ENTRIES", 3)
+    payload = {"data": [{"id": f"v/m{i}"} for i in range(5)]}
+
+    with caplog.at_level(logging.WARNING, logger="app.services.model_service"):
+        entries = parse_upstream_models(payload, "x", source="provider_id=p1 url=https://up.example/v1/models")
+
+    assert [entry.model_id for entry in entries] == ["v/m0", "v/m1", "v/m2"]
+    assert "超过数量上限" in caplog.text
+    assert "provider_id=p1" in caplog.text
+    assert "已收集=3" in caplog.text
+
+
+async def test_sync_entry_count_limit_is_cumulative_across_pages(monkeypatch, caplog):
+    """跨页累计同样钉住：第二页在上限处截断并停止拉后续页，游标参数本身不改。"""
+    from app.services.model_service.provider_sync import _collect_upstream_entries
+
+    monkeypatch.setattr(upstream, "MAX_UPSTREAM_MODEL_ENTRIES", 3)
+    provider = _provider_stub()
+    client = _FakeStreamingClient(
+        [
+            _stream_payload_response(
+                {"data": [{"id": "a/one"}, {"id": "b/two"}], "has_more": True, "last_id": "b/two"}
+            ),
+            _stream_payload_response({"data": [{"id": "c/three"}, {"id": "d/four"}]}),
+        ]
+    )
+    monkeypatch.setattr(provider_sync, "get_http_client", lambda: client)
+
+    with caplog.at_level(logging.WARNING, logger="app.services.model_service"):
+        entries = await _collect_upstream_entries(provider, provider.base_url + "/models", {})
+
+    assert [entry.model_id for entry in entries] == ["a/one", "b/two", "c/three"]
+    assert len(client.calls) == 2
+    assert client.calls[1][2]["params"] == {"after_id": "b/two"}  # 分页游标形状不变
+    assert "累计超过数量上限" in caplog.text
+    assert "upstream.example" in caplog.text
+
+
+def test_long_description_is_truncated_and_entry_kept(monkeypatch, caplog):
+    """单条 `description` 超长 → 截断到上限长度，条目本身保留。"""
+    monkeypatch.setattr(upstream, "MAX_MODEL_DESCRIPTION_CHARS", 5)
+    payload = {"data": [{"id": "a/one", "description": "abcdefghij"}]}
+
+    with caplog.at_level(logging.WARNING, logger="app.services.model_service"):
+        entries = parse_upstream_models(payload, "x", source="provider_id=p1")
+
+    assert len(entries) == 1
+    assert entries[0].description == "abcde"
+    assert "截断超长模型描述" in caplog.text
+    assert "a/one" in caplog.text
+
+
+def test_raw_over_limit_skips_the_whole_entry(monkeypatch, caplog):
+    """`raw` 序列化超限 → 整条跳过（与超长 `model_id` 的先例一致），其余条目照常。"""
+    monkeypatch.setattr(upstream, "MAX_MODEL_RAW_BYTES", 20)
+    payload = {"data": [{"id": "a/one", "blob": "x" * 100}, {"id": "b/two"}]}
+
+    with caplog.at_level(logging.WARNING, logger="app.services.model_service"):
+        entries = parse_upstream_models(payload, "x", source="provider_id=p1")
+
+    assert [entry.model_id for entry in entries] == ["b/two"]
+    assert "raw 超过字节上限" in caplog.text
+    assert "a/one" in caplog.text
+
+
+def test_sync_merge_truncates_long_description_bypassing_the_parser(monkeypatch, caplog):
+    """合并写库路径过同一道描述上限：绕过解析层构造的条目也不能把超长描述灌进已有行。"""
+    from app.services.model_service.provider_sync import _merge_upstream_entry
+
+    monkeypatch.setattr(upstream, "MAX_MODEL_DESCRIPTION_CHARS", 5)
+    row = _manual_row()
+    entry = _bare_entry(
+        "vendor/model",
+        description="abcdefghij",
+        raw={"id": "vendor/model", "description": "abcdefghij"},
+    )
+
+    with caplog.at_level(logging.WARNING, logger="app.services.model_service"):
+        _merge_upstream_entry(row, entry, description_field="description")
+
+    assert row.description == "abcde"
+    assert "截断超长模型描述" in caplog.text
+
+
+def test_sync_merge_skips_whole_entry_when_raw_over_limit(monkeypatch, caplog):
+    """合并路径的 `raw` 防线：超限条目整条不合并，手填的展示名/描述/思考能力全部保留。"""
+    from app.services.model_service.provider_sync import _merge_upstream_entry
+
+    monkeypatch.setattr(upstream, "MAX_MODEL_RAW_BYTES", 20)
+    row = _manual_row()
+    entry = _bare_entry(
+        "vendor/model",
+        display_name="上游新名字",
+        description="上游新描述",
+        reasoning=False,
+        raw={"id": "vendor/model", "display_name": "上游新名字", "description": "上游新描述", "blob": "x" * 100},
+    )
+
+    with caplog.at_level(logging.WARNING, logger="app.services.model_service"):
+        _merge_upstream_entry(row, entry, description_field="description")
+
+    assert row.display_name == "手填的名字"
+    assert row.description == "手填的描述"
+    assert row.reasoning is True
+    assert row.raw is None
+    assert "raw 超过字节上限" in caplog.text
+
+
+async def test_sync_insert_skips_raw_over_limit_and_truncates_description(monkeypatch):
+    """同步插入路径同一道防线：`raw` 超限的条目不新增（不计数），超长描述截断后落库。"""
+    monkeypatch.setattr(upstream, "MAX_MODEL_RAW_BYTES", 20)
+    monkeypatch.setattr(upstream, "MAX_MODEL_DESCRIPTION_CHARS", 5)
+    provider = _provider_stub()
+    entries = [
+        _bare_entry("bad/one", description="x", raw={"id": "bad/one", "blob": "x" * 100}),
+        _bare_entry("good/two", description="abcdefghij"),
+    ]
+    inserted: list[dict] = []
+    session = _FakeSessionCtx()
+
+    async def fake_insert(_session, **kwargs):  # noqa: ANN001, ANN202
+        inserted.append(kwargs)
+
+    async def fake_list(_session, _provider_id):  # noqa: ANN001, ANN202
+        return []
+
+    async def fake_get_provider(_provider_id):  # noqa: ANN001, ANN202
+        return provider
+
+    async def fake_fetch_remote(_provider):  # noqa: ANN001, ANN202
+        return entries
+
+    monkeypatch.setattr(provider_sync, "get_provider", fake_get_provider)
+    monkeypatch.setattr(provider_sync, "_fetch_remote_models", fake_fetch_remote)
+    monkeypatch.setattr(provider_sync, "async_session_maker", lambda: session)
+    monkeypatch.setattr(provider_sync.provider_repo, "list_provider_models", fake_list)
+    monkeypatch.setattr(provider_sync.provider_repo, "insert_model", fake_insert)
+    monkeypatch.setattr(provider_sync, "_log_provider_write", _noop_async)
+
+    total, created, updated = await provider_sync.sync_provider_models(provider.id)
+
+    assert (total, created, updated) == (2, 1, 0)
+    assert [row["model_id"] for row in inserted] == ["good/two"]
+    assert inserted[0]["description"] == "abcde"
+    assert session.commits == 1
+
+
+async def test_gateway_response_over_byte_limit_falls_back(monkeypatch, caplog):
+    """网关兜底路径同款无界读取已封：响应过大 → 中途中止并回落兜底模型，而不是整包读入。"""
+    monkeypatch.setattr(upstream, "MAX_UPSTREAM_RESPONSE_BYTES", 16)
+    monkeypatch.setattr(settings, "litellm_api_base", "https://upstream.example/v1")
+    response = _FakeStreamResponse([b"x" * 10, b"y" * 10, b"z" * 10])
+    client = _FakeStreamingClient([response])
+    monkeypatch.setattr(gateway_module, "get_http_client", lambda: client)
+
+    with caplog.at_level(logging.WARNING, logger="app.services.model_service"):
+        result, is_fallback = await gateway_module._fetch_from_gateway("a/one")  # noqa: SLF001
+
+    assert is_fallback is True
+    assert [model.id for model in result.models] == ["a/one"]
+    assert result.models[0].reasoning is False  # 兜底不伪造思考能力，与既有契约一致
+    assert response.consumed == 2
+    assert "响应过大" in caplog.text
+    assert "upstream.example" in caplog.text
+
+
+async def test_gateway_small_streamed_response_parses_normally(monkeypatch):
+    """网关正常小响应经流式限长读取后语义不变：模型、默认标记与原来一致。"""
+    monkeypatch.setattr(settings, "litellm_api_base", "https://upstream.example/v1")
+    client = _FakeStreamingClient([_stream_payload_response({"data": [{"id": "a/one"}]})])
+    monkeypatch.setattr(gateway_module, "get_http_client", lambda: client)
+
+    result, is_fallback = await gateway_module._fetch_from_gateway("a/one")  # noqa: SLF001
+
+    assert is_fallback is False
+    assert [model.id for model in result.models] == ["a/one"]
+    assert result.default_model == "a/one"
+    assert result.models[0].is_default is True

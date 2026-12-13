@@ -14,6 +14,8 @@ from app.config import settings
 from app.schemas.chat import ModelItem, ModelListResponse
 from app.services.http_client import get_http_client
 from app.services.model_service.upstream import (
+    UpstreamResponseTooLargeError,
+    get_bounded_json,
     parse_upstream_models,
 )
 
@@ -65,13 +67,14 @@ def parse_gateway_models(
     description_field: str,
     *,
     mark_default: bool = True,
+    source: str = "",
 ) -> ModelListResponse | None:
     """把上游响应转成 `ModelListResponse`；无可用模型时返回 `None`。
 
     信封与字段别名解析走 `upstream.parse_upstream_models`（与同步路径共用，避免两套解析漂移）。
     `mark_default=False` 供管理后台同步：默认模型由数据库行决定，不能把上游列表首项标成默认。
     """
-    entries = parse_upstream_models(payload, description_field)
+    entries = parse_upstream_models(payload, description_field, source=source)
     if not entries:
         return None
 
@@ -191,28 +194,33 @@ async def _fetch_from_gateway(default_model_id: str) -> tuple[ModelListResponse,
     if settings.litellm_api_key:
         headers["Authorization"] = f"Bearer {settings.litellm_api_key}"
 
+    models_url = _build_url()
     try:
-        response = await get_http_client().get(
-            _build_url(),
+        # 与同步路径共用限长流式读取：被攻陷/第三方上游回超大 JSON 时在上限处中止并回落兜底，
+        # 不先整包读进内存。非 200 不读响应体，状态码处理与原来一致。
+        status_code, payload = await get_bounded_json(
+            get_http_client(),
+            models_url,
             headers=headers,
             timeout=MODELS_TIMEOUT_SECONDS,
+            source=models_url,
         )
+    except UpstreamResponseTooLargeError:
+        logger.warning("上游 /v1/models 响应过大，已超过字节上限，将使用默认兜底配置: %s", models_url)
+        return fallback_model_list(default_model_id), True
+    except ValueError:
+        logger.warning("上游 /v1/models 返回的不是 JSON")
+        return fallback_model_list(default_model_id), True
     except Exception as exc:
         logger.warning("从上游网关拉取模型列表失败，将使用默认兜底配置: %s", exc)
         return fallback_model_list(default_model_id), True
 
-    if response.status_code != 200:
-        logger.warning("上游 /v1/models 响应非 200: %s", response.status_code)
+    if status_code != 200:
+        logger.warning("上游 /v1/models 响应非 200: %s", status_code)
         return fallback_model_list(default_model_id), True
 
     try:
-        payload = response.json()
-    except ValueError:
-        logger.warning("上游 /v1/models 返回的不是 JSON")
-        return fallback_model_list(default_model_id), True
-
-    try:
-        parsed = parse_gateway_models(payload, default_model_id, settings.model_description_field)
+        parsed = parse_gateway_models(payload, default_model_id, settings.model_description_field, source=models_url)
     except Exception as exc:
         logger.warning("解析上游 /v1/models 响应失败，将使用默认兜底配置: %s", exc)
         return fallback_model_list(default_model_id), True

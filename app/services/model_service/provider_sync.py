@@ -18,7 +18,7 @@ from app.db import ModelProvider, ProviderModel, async_session_maker
 from app.roles import ALL_ROLES, ROLE_USER
 from app.services.admin_audit import record_admin_audit
 from app.services.http_client import get_http_client
-from app.services.model_service import provider_repo
+from app.services.model_service import provider_repo, upstream
 from app.services.model_service.errors import (
     ApiKeyRequiredError,
     DuplicateModelError,
@@ -42,9 +42,14 @@ from app.services.model_service.presets import AUTH_STYLES, get_preset
 from app.services.model_service.provider_repo import invalidate_model_snapshot_cache
 from app.services.model_service.upstream import (
     UpstreamModel,
+    UpstreamResponseTooLargeError,
+    bounded_description,
+    get_bounded_json,
     next_page_cursor,
     next_page_offset,
     parse_upstream_models,
+    raw_exceeds_limit,
+    raw_serialized_size,
 )
 from app.services.model_target import build_auth_headers as _build_auth_headers
 
@@ -173,13 +178,29 @@ def _merge_upstream_entry(row: ProviderModel, item: UpstreamModel, *, descriptio
     因为「无法校验」而放行任意等级，用户选了模型不支持的等级就会 400。
     窗口/输出上限本来就只在非 None 时覆盖，同一个理由。
     """
+    # 写库前最后一道上限：正常同步的条目已在解析层（`upstream.parse_upstream_models`）被钉住，
+    # 这里防的是绕过解析层进来的条目（手工构造、别的调用方）把巨型字段灌进已有行。
+    # `raw` 超限整条不合并，与解析层「整条跳过」、超长 `model_id` 跳过的先例一致。
+    if raw_exceeds_limit(item.raw):
+        logger.warning(
+            "跳过 raw 超过字节上限的上游条目合并 (provider_id=%s 模型=%s raw_bytes=%s 上限=%d)",
+            getattr(row, "provider_id", None),
+            item.model_id,
+            raw_serialized_size(item.raw),
+            upstream.MAX_MODEL_RAW_BYTES,
+        )
+        return
     # 展示名：既要有展示名字段，也要真的解析出与 id 不同的名字——Ollama / Gemini 原生的
     # `name` 就是 id 本身（`upstream._extract_display_name` 会把它过滤成 None），
     # 那种形状只说明「上游报了个 id」，不该顶掉管理员手填的名字。
     if _upstream_field_present(item.raw, UPSTREAM_DISPLAY_NAME_FIELDS) and item.display_name is not None:
         row.display_name = item.display_name[:200]
     if _upstream_field_present(item.raw, (description_field, "description")):
-        row.description = item.description
+        row.description = bounded_description(
+            item.description,
+            model_id=row.model_id,
+            source=f"provider_id={getattr(row, 'provider_id', None)}",
+        )
     if item.reasoning is not None:
         row.reasoning = item.reasoning
     if item.supported_reasoning_levels:
@@ -680,14 +701,28 @@ async def _fetch_models_page(
     不能变成在 deadline 前不停重打上游。
     """
     attempts_left = SYNC_RETRY_ATTEMPTS
+    source = f"provider={provider.name} provider_id={provider.id} url={models_url}"
     while True:
         try:
-            response = await client.get(
+            # 流式限长读取（`upstream.get_bounded_json`）：被攻陷/第三方上游回超大 JSON 时在
+            # 上限处中止，不先整包读进内存；非 200 不读响应体，状态码语义与原来一致。
+            status_code, payload = await get_bounded_json(
+                client,
                 models_url,
                 headers=headers,
                 params=params,
                 timeout=PROVIDER_SYNC_TIMEOUT_SECONDS,
+                source=source,
             )
+        except UpstreamResponseTooLargeError as exc:
+            # 响应过大不是抖动：重试只会再灌一遍同样大的正文，直接向管理员说明原因。
+            raise ProviderFetchError(
+                f"提供商模型列表响应过大（超过 {upstream.MAX_UPSTREAM_RESPONSE_BYTES} 字节上限），"
+                "已中止同步，请检查上游地址"
+            ) from exc
+        except ValueError as exc:
+            # 限长 helper 抛出的 `ValueError` 只来自 JSON 解析（超限子类已在上面先捕获）。
+            raise ProviderFetchError("提供商返回的不是 JSON") from exc
         except Exception as exc:  # noqa: BLE001 - 任何网络/超时/URL 错误都归为「连不上」
             if attempts_left:
                 attempts_left -= 1
@@ -696,24 +731,20 @@ async def _fetch_models_page(
                 continue
             logger.warning("拉取提供商模型列表失败 (provider=%s): %s", provider.name, exc, exc_info=True)
             raise ProviderFetchError(f"无法连接提供商（{type(exc).__name__}）") from exc
-        if response.status_code >= 500 and attempts_left:
+        if status_code >= 500 and attempts_left:
             attempts_left -= 1
-            logger.warning("提供商返回 HTTP %d，重试一次 (provider=%s)", response.status_code, provider.name)
+            logger.warning("提供商返回 HTTP %d，重试一次 (provider=%s)", status_code, provider.name)
             await asyncio.sleep(_retry_backoff_seconds())
             continue
         break
 
-    if response.status_code in (401, 403):
+    if status_code in (401, 403):
         raise ProviderFetchError("认证失败，请检查 API Key")
-    if response.status_code == 404:
+    if status_code == 404:
         raise ProviderFetchError("模型列表地址不存在，请检查 Base URL 是否需要包含 /v1")
-    if response.status_code != 200:
-        raise ProviderFetchError(f"提供商返回 HTTP {response.status_code}")
-
-    try:
-        return response.json()
-    except ValueError as exc:
-        raise ProviderFetchError("提供商返回的不是 JSON") from exc
+    if status_code != 200:
+        raise ProviderFetchError(f"提供商返回 HTTP {status_code}")
+    return payload
 
 
 async def _collect_upstream_entries(
@@ -745,7 +776,26 @@ async def _collect_upstream_entries(
         if not remote_entries and page == 0:
             return []
 
-        entries.extend(parse_upstream_models(payload, settings.model_description_field))
+        parsed_page = parse_upstream_models(
+            payload,
+            settings.model_description_field,
+            source=f"provider={provider.name} provider_id={provider.id} url={models_url}",
+        )
+        # 累计条目上限：单页已在解析层截断过，跨页累计还要在这里钉住（20 页 × 单页上限会
+        # 攒出远超上限的清单）。策略是保留已收集的、不整批作废：截在上限处、记一行告警、停拉后续页。
+        remaining = upstream.MAX_UPSTREAM_MODEL_ENTRIES - len(entries)
+        if len(parsed_page) > remaining:
+            logger.warning(
+                "提供商模型条目累计超过数量上限，已截断 (provider=%s provider_id=%s url=%s 已收集=%d 上限=%d)",
+                provider.name,
+                provider.id,
+                models_url,
+                len(entries) + max(remaining, 0),
+                upstream.MAX_UPSTREAM_MODEL_ENTRIES,
+            )
+            entries.extend(parsed_page[: max(remaining, 0)])
+            break
+        entries.extend(parsed_page)
 
         cursor = next_page_cursor(payload)
         if cursor is not None:
@@ -786,11 +836,14 @@ async def _fetch_remote_models(provider: ModelProvider) -> list[UpstreamModel]:
         )
         raise ProviderFetchError("同步超时，请稍后重试") from exc
 
-    # 列宽 200：Postgres 会直接报错，超长 id 也放不进 ChatRequest 的 300 字符上限。跳过并留日志，不静默截断。
-    too_long = [entry.model_id for entry in entries if len(entry.model_id) > 200]
+    # 列宽上限（`upstream.MAX_MODEL_ID_CHARS`）：Postgres 会直接报错，超长 id 也放不进
+    # ChatRequest 的 300 字符上限。跳过并留日志，不静默截断。
+    too_long = [entry.model_id for entry in entries if len(entry.model_id) > upstream.MAX_MODEL_ID_CHARS]
     if too_long:
-        logger.warning("跳过上游返回的超长模型 id: %s", too_long[:5])
-    return [entry for entry in entries if len(entry.model_id) <= 200]
+        logger.warning(
+            "跳过上游返回的超长模型 id (provider=%s provider_id=%s): %s", provider.name, provider.id, too_long[:5]
+        )
+    return [entry for entry in entries if len(entry.model_id) <= upstream.MAX_MODEL_ID_CHARS]
 
 
 async def test_provider_connection(provider_id: uuid.UUID) -> int:
@@ -841,6 +894,19 @@ async def sync_provider_models(
                 continue
             seen.add(item.model_id)
 
+            # 写入前最后一道上限（解析层已挡过正常路径）：`raw` 超限整条跳过，
+            # 与合并路径、解析层一致；不计数为新增/更新。
+            if raw_exceeds_limit(item.raw):
+                logger.warning(
+                    "跳过 raw 超过字节上限的模型（provider=%s provider_id=%s 模型=%s raw_bytes=%s 上限=%d）",
+                    provider.name,
+                    provider_id,
+                    item.model_id,
+                    raw_serialized_size(item.raw),
+                    upstream.MAX_MODEL_RAW_BYTES,
+                )
+                continue
+
             row = existing.get(item.model_id)
             if row is None:
                 await provider_repo.insert_model(
@@ -848,7 +914,9 @@ async def sync_provider_models(
                     provider_id=provider_id,
                     model_id=item.model_id,
                     display_name=(item.display_name or _default_display_name(item.model_id))[:200],
-                    description=item.description,
+                    description=bounded_description(
+                        item.description, model_id=item.model_id, source=f"provider_id={provider_id}"
+                    ),
                     reasoning=item.reasoning,
                     supported_reasoning_levels=item.supported_reasoning_levels,
                     # 钳到可用区间：上游报的 1/1024（预算上限会被算成 0）或 100 亿（PG INTEGER 溢出，
