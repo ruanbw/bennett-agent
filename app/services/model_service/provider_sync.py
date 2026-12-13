@@ -375,12 +375,20 @@ async def update_provider(
     """更新提供商；`api_key` 传 `None` 表示清空，不传则保持不变。
 
     换地址等于换凭据：新地址的主人能在下次「测试连接」收到库里那份明文 key，所以有 key 时改地址必须重填。
-    只改名字/启用状态可以不填（前端每次保存都原样回传 base_url），所以比的是地址是否变化；无 key 不拦。
+    自定义请求头同样可能载荷凭据（`auth_style="none"` 时 `extra_headers` 里的 `Authorization` 会原样发出），
+    所以已有非空 `extra_headers` 时改地址也必须在同一次更新里显式表态：重新提供，或显式传 `{}` 清空。
+    两类凭据逐项表态：只处理一类、把另一类原样带到新地址，同样拒绝。
+    只改名字/启用状态可以不填（前端每次保存都原样回传 base_url），所以比的是地址是否变化；本无任何凭据时不拦。
     """
     async with async_session_maker() as session:
         provider = await provider_repo.load_provider(session, provider_id)
         if provider is None:
             return None
+
+        # 守卫看的是「改之前已有的凭据」：下面的 `extra_headers` 先写入再判，就会把本次请求刚
+        # 显式提交的空值/新值误读成「本来没有凭据」，所以在任何写入前先快照既有凭据的存在性。
+        had_api_key = bool(provider.api_key)
+        had_extra_headers = bool(provider.extra_headers)
 
         if name is not _UNSET:
             provider.name = str(name).strip()
@@ -397,8 +405,10 @@ async def update_provider(
             # 只校验变化过的新地址：不动地址的保存不该因旧行违规而失败（那样由 `_build_target` 出站时拦）。
             next_base_url = str(base_url).strip().rstrip("/")
             if next_base_url != provider.base_url:
-                if provider.api_key and api_key is _UNSET:
+                if had_api_key and api_key is _UNSET:
                     raise ApiKeyRequiredError("更换 Base URL 时必须重新填写 API Key")
+                if had_extra_headers and extra_headers is _UNSET:
+                    raise ApiKeyRequiredError("更换 Base URL 时必须重新提供自定义请求头（不保留请显式传 {} 清空）")
                 await reject_private_target(next_base_url)
                 provider.base_url = next_base_url
         if api_key is not _UNSET:

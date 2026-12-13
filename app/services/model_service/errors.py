@@ -21,4 +21,4 @@ class ProviderFetchError(RuntimeError):
 
 
 class ApiKeyRequiredError(ValueError):
-    """更换 Base URL 时必须重新填写 API Key。消息直接回给管理员。"""
+    """更换 Base URL 时必须对既有凭据（API Key / 自定义请求头）逐项表态。消息直接回给管理员。"""

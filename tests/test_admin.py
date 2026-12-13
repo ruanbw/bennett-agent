@@ -8,7 +8,8 @@
   文档里的主要用法），严格模式才拦内网；解析失败（超时 / SERVFAIL / 空答案）按「无法判定」
   拒绝——失败关闭，否则攻击者用一次可控的解析失败就能把连接导向内网。
 - `http://` + 公网地址只**告警**不拒绝：内网/本机网关的 http 是主要用法。
-- 换 Base URL 必须重填 API Key，但只对**确实存了 key** 的提供商生效。
+- 换 Base URL 必须对既有凭据逐项表态：有 API Key 必须重填、有自定义请求头必须重供或显式清空，
+  只处理一类、把另一类静默带到新地址同样拒绝；只对确实存了对应凭据的提供商生效。
 - 并发写撞唯一约束必须翻译成可读的服务层错误，而不是 500。
 
 **零基础设施**：本文件不连数据库、不开任何外部服务。写库相关的用例（换 key、并发写、
@@ -190,7 +191,7 @@ async def test_plaintext_key_warning_does_not_raise_when_resolution_fails(monkey
 
 
 # ---------------------------------------------------------------------
-# F4: 换地址必须重填 key —— 只对**确实存了 key** 的提供商生效
+# F4: 换地址必须对既有凭据表态 —— API Key 重填、自定义请求头重供或显式传 {} 清空，逐项判定
 # ---------------------------------------------------------------------
 async def test_create_provider_rejects_unknown_preset():
     """未知预设要报可读错误（400），而不是落一条半截的提供商。"""
@@ -201,6 +202,262 @@ async def test_create_provider_rejects_unknown_preset():
 async def test_create_provider_without_preset_or_url_is_rejected():
     with pytest.raises(model_service.ProviderFetchError, match="Base URL"):
         await model_service.create_provider(name="x")
+
+
+# ---------------------------------------------------------------------
+# 换地址守卫（update_provider）：既有凭据逐项表态
+#
+# 规则：地址变化且改前已有凭据时，每一类既有凭据都必须在同一次更新里表态——既有的
+# `api_key` 必须重填（沿用既有判定：传了值即算表态，显式清空也算）；既有的
+# `extra_headers`（可能载荷 Authorization 等凭据）必须显式重供或传 {} 清空。只处理
+# 一类、把另一类原样带到新域名同样拒绝，走既有 `ApiKeyRequiredError` → 400 通道。
+# 地址不变、或提供商本无任何凭据时与既有实现一致，不新增拒绝。
+#
+# 替身沿用 test_admin_audit 的写路径模式：假 session 只当事务边界（计数 commit），
+# 仓储读写、审计与出站守卫用 monkeypatch 短路，不连库、不解析真实 DNS。
+# ---------------------------------------------------------------------
+_OLD_BASE_URL = "https://old.example.com/v1"
+_NEW_BASE_URL = "https://new.example.com/v1"
+
+
+class _UpdateProviderSession:
+    """只当事务边界：`update_provider` 自己开会话，计数 commit 来断言「被拒时没有落库」。"""
+
+    def __init__(self) -> None:
+        self.commits = 0
+
+    async def __aenter__(self) -> "_UpdateProviderSession":
+        return self
+
+    async def __aexit__(self, *_exc: object) -> bool:
+        return False
+
+    async def commit(self) -> None:
+        self.commits += 1
+
+
+def _stub_update_provider(monkeypatch, **credential_fields):  # noqa: ANN001, ANN202
+    """内存里的提供商行 + 会话/仓储替身，返回 `(provider, session)` 供断言落库结果。"""
+    import uuid
+    from datetime import datetime, timezone
+    from typing import Any
+
+    from app.db import ModelProvider
+
+    fields: dict[str, Any] = {
+        "id": uuid.uuid4(),
+        "name": "p",
+        "slug": "p",
+        "base_url": _OLD_BASE_URL,
+        "api_key": None,
+        "auth_style": "bearer",
+        "extra_headers": {},
+        "enabled": True,
+        "created_at": datetime.now(timezone.utc),
+    }
+    fields.update(credential_fields)
+    provider = ModelProvider(**fields)
+    session = _UpdateProviderSession()
+
+    async def fake_load(_session: Any, _provider_id: Any) -> Any:
+        return provider
+
+    async def fake_noop(*_args: Any, **_kwargs: Any) -> None:
+        return None
+
+    monkeypatch.setattr(provider_sync, "async_session_maker", lambda: session)
+    monkeypatch.setattr(provider_sync.provider_repo, "load_provider", fake_load)
+    monkeypatch.setattr(provider_sync.provider_repo, "mark_registry_initialized", fake_noop)
+    monkeypatch.setattr(provider_sync, "record_admin_audit", fake_noop)
+    monkeypatch.setattr(provider_sync, "reject_private_target", fake_noop)
+    return provider, session
+
+
+async def test_update_provider_rejects_base_url_change_when_only_extra_headers_carry_credentials(monkeypatch):
+    """审计确证的泄漏面：api_key 为空、凭据全在 `extra_headers` 里时改地址不表态必须被拒——
+    `auth_style="none"` 时该头里的 Authorization 会原样发往新域名（对话/测试连接/同步三条路径）。"""
+    provider, session = _stub_update_provider(monkeypatch, extra_headers={"Authorization": "Bearer SECRET"})
+
+    with pytest.raises(model_service.ApiKeyRequiredError, match="自定义请求头"):
+        await provider_sync.update_provider(provider.id, base_url=_NEW_BASE_URL)
+
+    assert provider.base_url == _OLD_BASE_URL
+    assert provider.extra_headers == {"Authorization": "Bearer SECRET"}
+    assert session.commits == 0
+
+
+async def test_update_provider_allows_base_url_change_when_extra_headers_restated(monkeypatch):
+    provider, session = _stub_update_provider(monkeypatch, extra_headers={"Authorization": "Bearer SECRET"})
+
+    loaded = await provider_sync.update_provider(
+        provider.id, base_url=_NEW_BASE_URL, extra_headers={"Authorization": "Bearer NEW"}
+    )
+
+    assert loaded is not None
+    assert loaded.base_url == _NEW_BASE_URL
+    assert loaded.extra_headers == {"Authorization": "Bearer NEW"}
+    assert session.commits == 1
+
+
+async def test_update_provider_allows_base_url_change_when_extra_headers_explicitly_cleared(monkeypatch):
+    """显式传 {} 是对既有请求头的表态（清空），与「没传」必须分得开：清空后放行且不带走旧凭据。"""
+    provider, session = _stub_update_provider(monkeypatch, extra_headers={"Authorization": "Bearer SECRET"})
+
+    loaded = await provider_sync.update_provider(provider.id, base_url=_NEW_BASE_URL, extra_headers={})
+
+    assert loaded is not None
+    assert loaded.base_url == _NEW_BASE_URL
+    assert loaded.extra_headers == {}
+    assert session.commits == 1
+
+
+async def test_update_provider_rejects_base_url_change_when_api_key_not_restated(monkeypatch):
+    """两类凭据并存：只重供了请求头、没重填 key，旧 key 仍会被静默带走——必须拒绝。"""
+    provider, session = _stub_update_provider(
+        monkeypatch, api_key="sk-old", extra_headers={"Authorization": "Bearer SECRET"}
+    )
+
+    with pytest.raises(model_service.ApiKeyRequiredError, match="API Key"):
+        await provider_sync.update_provider(
+            provider.id, base_url=_NEW_BASE_URL, extra_headers={"Authorization": "Bearer NEW"}
+        )
+
+    assert provider.base_url == _OLD_BASE_URL
+    assert session.commits == 0
+
+
+async def test_update_provider_rejects_base_url_change_when_extra_headers_not_restated(monkeypatch):
+    """反向：只重填了 key、没对既有请求头表态，旧请求头仍会被静默带走——必须拒绝。"""
+    provider, session = _stub_update_provider(
+        monkeypatch, api_key="sk-old", extra_headers={"Authorization": "Bearer SECRET"}
+    )
+
+    with pytest.raises(model_service.ApiKeyRequiredError, match="自定义请求头"):
+        await provider_sync.update_provider(provider.id, base_url=_NEW_BASE_URL, api_key="sk-new")
+
+    assert provider.base_url == _OLD_BASE_URL
+    assert session.commits == 0
+
+
+async def test_update_provider_rejects_base_url_change_without_refilled_api_key(monkeypatch):
+    """既有守卫回归：有 key 改地址不重填 → 拒（与请求头守卫走同一个异常）。"""
+    provider, session = _stub_update_provider(monkeypatch, api_key="sk-old")
+
+    with pytest.raises(model_service.ApiKeyRequiredError, match="API Key"):
+        await provider_sync.update_provider(provider.id, base_url=_NEW_BASE_URL)
+
+    assert provider.base_url == _OLD_BASE_URL
+    assert provider.api_key == "sk-old"
+    assert session.commits == 0
+
+
+async def test_update_provider_allows_base_url_change_with_refilled_api_key(monkeypatch):
+    provider, session = _stub_update_provider(monkeypatch, api_key="sk-old")
+
+    loaded = await provider_sync.update_provider(provider.id, base_url=_NEW_BASE_URL, api_key="sk-new")
+
+    assert loaded is not None
+    assert loaded.base_url == _NEW_BASE_URL
+    assert loaded.api_key == "sk-new"
+    assert session.commits == 1
+
+
+async def test_update_provider_allows_base_url_change_when_api_key_explicitly_cleared(monkeypatch):
+    """既有守卫的判定是「有没有表态」而非「值非空」：显式传 None 清空 key 同样算表态，不收紧。"""
+    provider, session = _stub_update_provider(monkeypatch, api_key="sk-old")
+
+    loaded = await provider_sync.update_provider(provider.id, base_url=_NEW_BASE_URL, api_key=None)
+
+    assert loaded is not None
+    assert loaded.base_url == _NEW_BASE_URL
+    assert loaded.api_key is None
+    assert session.commits == 1
+
+
+async def test_update_provider_allows_base_url_change_without_any_credentials(monkeypatch):
+    """回归：本无任何凭据（无 key 且请求头为空）的提供商改地址不拦，与既有实现一致。"""
+    provider, session = _stub_update_provider(monkeypatch)
+
+    loaded = await provider_sync.update_provider(provider.id, base_url=_NEW_BASE_URL)
+
+    assert loaded is not None
+    assert loaded.base_url == _NEW_BASE_URL
+    assert session.commits == 1
+
+
+@pytest.mark.parametrize("pass_base_url", [True, False])
+async def test_update_provider_without_base_url_change_needs_no_credential_statement(monkeypatch, pass_base_url):
+    """回归：地址没变不拦——前端每次保存都原样回传 base_url，比的是地址是否变化而非是否出现；
+    根本没传地址的普通更新同样放行。两种形状都必须放行且不动既有凭据。"""
+    provider, session = _stub_update_provider(
+        monkeypatch, api_key="sk-old", extra_headers={"Authorization": "Bearer SECRET"}
+    )
+
+    if pass_base_url:
+        loaded = await provider_sync.update_provider(provider.id, name="改名", base_url=_OLD_BASE_URL)
+    else:
+        loaded = await provider_sync.update_provider(provider.id, name="改名")
+
+    assert loaded is not None
+    assert loaded.name == "改名"
+    assert loaded.api_key == "sk-old"
+    assert loaded.extra_headers == {"Authorization": "Bearer SECRET"}
+    assert session.commits == 1
+
+
+async def test_admin_update_provider_maps_extra_headers_guard_to_400(monkeypatch):
+    """端点层走同一通道：只改地址不表态由 `exclude_unset` 透传后在服务层被拒，映射 400，
+    与既有 API Key 守卫同一个异常、同一个状态码（不是 422/500）。"""
+    import uuid
+    from types import SimpleNamespace
+    from typing import Any, cast
+
+    from fastapi import HTTPException
+
+    from app.api import admin as admin_api
+    from app.db import User
+    from app.schemas.admin import ProviderUpdate
+
+    provider, _session = _stub_update_provider(monkeypatch, extra_headers={"Authorization": "Bearer SECRET"})
+
+    async def fake_get_provider(_provider_id: Any) -> Any:
+        return provider
+
+    monkeypatch.setattr(admin_api.model_service, "get_provider", fake_get_provider)
+
+    admin = cast(User, SimpleNamespace(id=uuid.uuid4()))
+    with pytest.raises(HTTPException) as excinfo:
+        await admin_api.update_provider(provider.id, ProviderUpdate(base_url=_NEW_BASE_URL), admin=admin)
+
+    assert excinfo.value.status_code == 400
+    assert "自定义请求头" in str(excinfo.value.detail)
+
+
+async def test_admin_update_provider_passes_explicit_empty_extra_headers_through(monkeypatch):
+    """显式 {} 必须穿过路由层（`exclude_unset` 保留它、`is None` 过滤不丢弃它），否则服务层
+    永远收不到「清空」这张表态，守卫会把合法的清空请求误拒。"""
+    import uuid
+    from types import SimpleNamespace
+    from typing import Any, cast
+
+    from app.api import admin as admin_api
+    from app.db import User
+    from app.schemas.admin import ProviderUpdate
+
+    provider, _session = _stub_update_provider(monkeypatch, extra_headers={"Authorization": "Bearer SECRET"})
+
+    async def fake_get_provider(_provider_id: Any) -> Any:
+        return provider
+
+    monkeypatch.setattr(admin_api.model_service, "get_provider", fake_get_provider)
+
+    admin = cast(User, SimpleNamespace(id=uuid.uuid4()))
+    result = await admin_api.update_provider(
+        provider.id, ProviderUpdate(base_url=_NEW_BASE_URL, extra_headers={}), admin=admin
+    )
+
+    assert result.base_url == _NEW_BASE_URL
+    assert provider.extra_headers == {}
 
 
 # ---------------------------------------------------------------------
