@@ -82,12 +82,14 @@ class ManagedTool(Tool[ToolAgentDepsT]):
         metadata: dict[str, Any] | None = None,
     ):
         meta = dict(metadata or {})
-        meta.setdefault("category", category.value if isinstance(category, Enum) else str(category))
-        meta.setdefault("risk_level", risk_level.value if isinstance(risk_level, Enum) else str(risk_level))
-        meta.setdefault("tags", list(tags or []))
+        # 显式参数优先于 metadata：闸门读的是 metadata、审批卡读的是属性，两边不同源时
+        # 会出现「卡片显示危险、实际按只读免审」。调用方要覆盖就传参数，不要塞同名 metadata。
+        meta["category"] = category.value if isinstance(category, Enum) else str(category)
+        meta["risk_level"] = risk_level.value if isinstance(risk_level, Enum) else str(risk_level)
+        meta["tags"] = list(tags or [])
         # 所需权限也写进 metadata：ApprovalGate 读的是 ToolDefinition.metadata，与 risk_level
         # 同一条装配链。没声明的工具保持空元组，由风险等级兜底（未知即拦）。
-        meta.setdefault(PERMISSIONS_METADATA_KEY, list(permissions or ()))
+        meta[PERMISSIONS_METADATA_KEY] = list(permissions or ())
 
         super().__init__(
             function,

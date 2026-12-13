@@ -389,7 +389,12 @@ def render_system_prompt(tool_names: Sequence[str] | None = None) -> str:
     装配与 `token_budget` 的固定开销共用本函数，各写一遍 render 参数会变成「预算按 A 算、
     实际发出去的是 B」。`tool_names` 默认取实际装配结果，否则模型会去调没挂上的工具。
     """
-    names = tuple(tool_names) if tool_names is not None else tuple(tool.name for tool in _TOOL_BUILDER())
+    if tool_names is not None:
+        names = tuple(tool_names)
+    else:
+        # 默认取「真实装配」：内置工具 + 已发现的 MCP 工具。漏掉后者会让 token 预算按一份
+        # 没有 MCP 段的提示词估算，也让公开入口与 `build_agent` 渲染出两份不同的系统提示词。
+        names = tuple(tool.name for tool in _TOOL_BUILDER()) + _mcp_prompt_names()
     return _render_system_prompt_cached(
         names,
         prompt_manager.digest(SYSTEM_PROMPT_TEMPLATE),
@@ -424,6 +429,13 @@ def mcp_server_summary(tool_names: Sequence[str]) -> list[dict[str, object]]:
     return [{"name": server, "tools": tools} for server, tools in sorted(grouped.items())]
 
 
+def _mcp_prompt_names() -> tuple[str, ...]:
+    """已发现的 MCP 工具名（带 `server__` 前缀）；还没发现时为空。"""
+    from app.tools.mcp_client import get_mcp_registry
+
+    return tuple(sorted(get_mcp_registry().qualified_names()))
+
+
 @lru_cache(maxsize=AGENT_CACHE_SIZE)
 def _build_agent_cached(
     model_name: str,
@@ -439,7 +451,9 @@ def _build_agent_cached(
     # 只装配一次工具：提示词里的清单必须与真正挂上去的同一份，两次 `_TOOL_BUILDER()`
     # 在配置热更新时可能拿到不同结果。
     tools = _TOOL_BUILDER()
-    system_prompt = render_system_prompt([tool.name for tool in tools])
+    # MCP 工具挂在 toolsets 上，不在 `tools` 里；提示词必须显式并入，否则模板里的
+    # 「外部工具（MCP）」段在生产永远不渲染（`mcp_server_summary` 只认带前缀的名字）。
+    system_prompt = render_system_prompt([tool.name for tool in tools] + list(_mcp_prompt_names()))
 
     model_settings: ModelSettings = {}
     if effort:
@@ -501,10 +515,12 @@ def build_agent(
     归一化必须在进缓存之前完成，否则 `"HIGH"` / `"high"` / `" high "` 各占一个槽，
     客户端换大小写就能把 32 个槽位挤满。`target` 由调用方异步查库解析，`None` 走环境变量。
     """
+    # 发现结果进缓存键：lifespan 先发现再服务，但测试/热重载可能先装配后补发现；
+    # 不进键的话第一次渲染的空 MCP 段会被永久缓存。
     return _build_agent_cached(
         model_name,
         normalize_reasoning_effort(reasoning_effort),
-        _settings_cache_key(),
+        (*_settings_cache_key(), _mcp_prompt_names()),
         target,
     )
 
@@ -672,3 +688,4 @@ def reset_agent_cache() -> None:
     _build_agent_cached.cache_clear()
     _build_title_agent_cached.cache_clear()
     _build_summary_agent_cached.cache_clear()
+    _build_suggestion_agent_cached.cache_clear()

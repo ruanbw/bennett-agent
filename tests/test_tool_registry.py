@@ -95,3 +95,19 @@ def test_registry_build_tools_filters_by_enabled_state():
         return "off"
 
     assert [tool.name for tool in reg.build_tools()] == ["always_on"]
+
+
+def test_explicit_risk_and_permissions_win_over_conflicting_metadata():
+    """闸门读 metadata、审批卡读属性；两者冲突时必须由显式参数统一。"""
+    from app.runtime.tool_registry import PERMISSIONS_METADATA_KEY, ManagedTool
+
+    tool = ManagedTool(
+        lambda: "ok",
+        risk_level=RiskLevel.DANGEROUS,
+        permissions=("execute",),
+        metadata={"risk_level": "read_only", PERMISSIONS_METADATA_KEY: []},
+    )
+
+    assert tool.risk_level == RiskLevel.DANGEROUS
+    assert tool.metadata["risk_level"] == "dangerous"
+    assert tool.metadata[PERMISSIONS_METADATA_KEY] == ["execute"]

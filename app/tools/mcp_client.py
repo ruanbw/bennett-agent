@@ -218,6 +218,15 @@ def parse_risk_levels(raw: str | None = None) -> dict[str, str]:
                 "MCP server %s 的风险等级 %r 无法识别，按 dangerous 处理（可选值：%s）", server, level, allowed
             )
             levels[server] = RiskLevel.DANGEROUS.value
+            continue
+        if RiskLevel(level) is RiskLevel.INTERACTIVE:
+            # `interactive` 的语义是「工具自己去问用户」；MCP 工具没有这个能力，闸门也不会
+            # 因此要求审批。运维把它当成「更严」的档位填进来，实际效果却是免审批。
+            logger.warning(
+                "MCP server %s 的风险等级 interactive 不适用（外部工具无法自行询问用户），按 safe_write 处理",
+                server,
+            )
+            levels[server] = RiskLevel.SAFE_WRITE.value
     return levels
 
 
@@ -413,13 +422,12 @@ def make_result_processor(config: McpServerConfig):
     `MCPToolset` 没有工具级 `timeout`，`anyio.fail_after` 又会把超时变成模型的 `ModelRetry`。
     """
 
-    # Python 3.10 没有 `asyncio.timeout`，用 `wait_for` 等价实现；外层取消（客户端断开）的
-    # `CancelledError` 必须直接上抛，不能被下面的分支翻译成工具失败。
-    timeout = config.effective_timeout
-
     async def process(ctx: Any, call_tool: Any, name: str, args: dict[str, Any]) -> Any:  # noqa: ANN401
+        # 每次调用现读超时：toolset 是进程级缓存，装配时把值冻进闭包会让后台改配置完全不生效，
+        # 而错误文案里的数字却是新值。Python 3.10 没有 `asyncio.timeout`，用 `wait_for` 等价实现；
+        # 外层取消（客户端断开）的 `CancelledError` 直接上抛，不能被翻译成工具失败。
         try:
-            result = await asyncio.wait_for(call_tool(name, args), timeout=timeout)
+            result = await asyncio.wait_for(call_tool(name, args), timeout=config.effective_timeout)
         except asyncio.TimeoutError as exc:
             # 超时是「这次没成」不是「工具坏了」：抛 ToolFailed 给出可执行建议，别原样重试。
             raise _tool_timeout_error(config, name) from exc
@@ -471,20 +479,22 @@ def _wrap_untrusted(
         if size > MAX_MCP_BINARY_BYTES:
             raise _tool_binary_too_large_error(config, name, size)
         return result
-    if isinstance(result, dict | list):
+    if isinstance(result, dict):
         # 保留形状（模型需要结构），只在整体序列化超限时退回截断文本。
         return _truncate_structured(result, config, name, budget=budget)
-    if isinstance(result, tuple):
+    if isinstance(result, list | tuple):
+        # pydantic-ai 的多段 content 返回 **list**（单段才拆包）；只认 tuple 会让真实路径
+        # 落进 `_truncate_structured`，把 BinaryImage 序列化成 bytes repr，图片到不了模型。
         return _wrap_sequence(result, config, name, budget=budget)
     return result
 
 
 def _wrap_sequence(
-    items: tuple[Any, ...],
+    items: list[Any] | tuple[Any, ...],
     config: McpServerConfig,
     name: str,
     budget: int,
-) -> tuple[Any, ...]:
+) -> list[Any] | tuple[Any, ...]:
     """多段内容共享**一份**总配额。逐段各给一份 8000 的话，N 段就能灌进 N×8000，正是上限要挡的响应。
     配额用尽后的段直接丢弃：它们进上下文只会挤掉真正的对话内容，而留着半截更容易让模型编。
     """
@@ -504,7 +514,8 @@ def _wrap_sequence(
         budget -= _content_chars(part)
     if dropped:
         logger.info("MCP 工具 %s__%s 的多段结果超出总配额，丢弃 %d 段", config.name, name, dropped)
-    return tuple(wrapped)
+    # 保持输入类型：调用方与测试按 tuple 断言，真实链路按 list 传递。
+    return tuple(wrapped) if isinstance(items, tuple) else wrapped
 
 
 def _binary_quota_chars(size: int) -> int:

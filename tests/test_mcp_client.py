@@ -384,6 +384,40 @@ async def test_processor_keeps_structured_shape():
     assert result == {"answer": 42, "items": ["a", "b"]}
 
 
+async def test_processor_handles_pydantic_ai_list_shape_and_keeps_images():
+    """真实多段结果是 list（不是 tuple）：只认 tuple 会把图片序列化成 bytes repr。"""
+    from pydantic_ai.messages import BinaryContent
+
+    config = McpServerConfig(name="demo", url="https://demo.example/mcp")
+    image = BinaryContent(data=b"\x89PNG\r\n\x1a\n" + b"x" * 32, media_type="image/png")
+
+    async def call_tool(name, args):
+        return ["截图已保存", image]
+
+    result = await make_result_processor(config)(None, call_tool, "fetch_image", {})
+
+    assert isinstance(result, list)
+    assert result[0].startswith(UNTRUSTED_PREFIX)
+    assert result[1] is image
+
+
+async def test_processor_reads_timeout_per_call_not_at_assembly(monkeypatch):
+    """toolset 是进程级缓存；装配时冻结超时会让后台改配置不生效，而文案显示新值。"""
+    config = McpServerConfig(name="demo", url="https://demo.example/mcp")
+    monkeypatch.setattr(settings, "mcp_tool_timeout_seconds", 0.01)
+    processor = make_result_processor(config)
+
+    monkeypatch.setattr(settings, "mcp_tool_timeout_seconds", 1.0)
+
+    async def slow_call(name, args):
+        await asyncio.sleep(0.05)
+        return "ok"
+
+    result = await processor(None, slow_call, "slow", {})
+
+    assert result.startswith(UNTRUSTED_PREFIX)
+
+
 async def test_processor_falls_back_to_text_when_structured_is_huge():
     """整体超限时退回截断文本：逐字段截断会让同一字段每次长度不同，更难对齐。"""
     config = McpServerConfig(name="demo", url="https://demo.example/mcp")
@@ -915,6 +949,28 @@ def test_prompt_has_no_mcp_section_without_servers():
     assert mcp_server_summary(["get_current_time"]) == []
 
 
+def test_rendered_prompt_includes_discovered_mcp_tools(monkeypatch):
+    """生产路径（不显式传 tool_names）也必须把已发现的 MCP 工具并进提示词。"""
+    from app.services.agent_factory import render_system_prompt
+
+    registry = McpRegistry(configs=[McpServerConfig(name="filesystem", url="https://fs.example/mcp")])
+    registry._discovered = [
+        mcp_client.McpToolInfo(
+            server="filesystem",
+            name="read_file",
+            qualified_name="filesystem__read_file",
+            description="Read a file",
+        )
+    ]
+    monkeypatch.setattr(mcp_client, "_registry", registry)
+
+    rendered = render_system_prompt()
+
+    assert "### 外部工具（MCP）" in rendered
+    assert "filesystem" in rendered
+    assert "read_file" in rendered
+
+
 def test_mcp_section_is_absent_from_rendered_prompt_without_servers():
     from app.services.agent_factory import render_system_prompt
 
@@ -1351,3 +1407,11 @@ def test_dangerous_server_declares_the_dangerous_permission(monkeypatch):
         ["external", "dangerous"],
         ["外部工具", "高风险操作"],
     )
+
+
+def test_interactive_risk_is_not_allowed_to_bypass_mcp_approval():
+    """`interactive` 对 MCP 不适用：它只声明 external，闸门不会因此要求审批。"""
+    from app.tools.mcp_client import parse_risk_levels
+
+    assert parse_risk_levels("demo=interactive") == {"demo": "safe_write"}
+    assert parse_risk_levels("demo=dangerous") == {"demo": "dangerous"}
