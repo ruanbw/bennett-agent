@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
@@ -155,6 +156,8 @@ class FakeProvider:
 
     def __init__(self) -> None:
         self.destroyed: list[str] = []
+        self.destroy_error: BaseException | None = None
+        self.destroy_delay = 0.0
 
     async def create(self, spec: SandboxSpec) -> SandboxHandle:  # pragma: no cover - 回收不建机
         raise AssertionError("回收不该建机")
@@ -169,6 +172,10 @@ class FakeProvider:
         return b""
 
     async def destroy(self, ref: str, *, owner_tag=None) -> None:  # noqa: ANN001, ARG002
+        if self.destroy_delay:
+            await asyncio.sleep(self.destroy_delay)
+        if self.destroy_error is not None:
+            raise self.destroy_error
         self.destroyed.append(ref)
 
     async def is_alive(self, ref: str) -> bool:  # pragma: no cover - 回收不核对存活
@@ -188,6 +195,10 @@ class ReapHarness:
     destroyed: list[tuple[str, str, str | None]] = field(default_factory=list)
     #: `mark_destroy_failed` 落下的 (lease_id, error)
     failed_marks: list[tuple[str, str]] = field(default_factory=list)
+    #: `set_artifact_uri` 落下的 (lease_id, artifact_uri)
+    artifacts: list[tuple[str, str]] = field(default_factory=list)
+    #: 导出结果：lease_id -> artifact_uri / None
+    export_results: dict[str, str | None] = field(default_factory=dict)
     marked_destroying: list[str] = field(default_factory=list)
     #: 抢占会失败的租约：模拟「扫描之后它又被 touch 过」（条件 UPDATE 复查活动时间没过）。
     claim_lost: set[str] = field(default_factory=set)
@@ -218,11 +229,14 @@ class ReapHarness:
     async def mark_destroy_failed(self, session, lease_id: str, *, error: str, reason: str = "error") -> None:  # noqa: ANN001, ARG002
         self.failed_marks.append((lease_id, error))
 
+    async def set_artifact_uri(self, session, lease_id: str, artifact_uri: str) -> None:  # noqa: ANN001, ARG002
+        self.artifacts.append((lease_id, artifact_uri))
+
     async def export_workspace(self, provider, lease: LeaseView, *, workdir: str) -> str | None:  # noqa: ANN001, ARG002
         error = self.export_raises.get(lease.id)
         if error is not None:
             raise error
-        return None
+        return self.export_results.get(lease.id)
 
 
 @pytest.fixture
@@ -237,6 +251,7 @@ def reap(monkeypatch) -> ReapHarness:
     monkeypatch.setattr(reaper, "mark_destroying", harness.mark_destroying)
     monkeypatch.setattr(reaper, "mark_destroyed", harness.mark_destroyed)
     monkeypatch.setattr(reaper, "mark_destroy_failed", harness.mark_destroy_failed)
+    monkeypatch.setattr(reaper, "set_artifact_uri", harness.set_artifact_uri)
     monkeypatch.setattr(reaper, "export_workspace", harness.export_workspace)
     return harness
 
@@ -735,3 +750,44 @@ def test_sandbox_idle_floor_constants_match_their_sources():
     """settings 里的复写值必须与 provider 契约、回收间隔一致（settings 反向 import 会成环）。"""
     assert SANDBOX_EXEC_TIMEOUT_CEILING_SECONDS == MAX_EXEC_TIMEOUT_S
     assert SANDBOX_IDLE_OVER_EXEC_TIMEOUT_SECONDS == reaper.REAP_INTERVAL_SECONDS
+
+
+# ---------------------------------------------------------------------
+# 7. 产物键先落库、销毁/导出有客户端总预算
+# ---------------------------------------------------------------------
+async def test_artifact_uri_is_persisted_before_destroy_failure(reap: ReapHarness):
+    """导出成功但 destroy 报错：键必须先落库，否则重试会把它写成 None。"""
+    reap.candidates = [_candidate("sbx_art", reason=DESTROY_IDLE)]
+    reap.export_results["sbx_art"] = "artifacts/u/x.tar.gz"
+    reap.provider.destroy_error = SandboxError("destroy failed")
+
+    summary = await reaper.reap_once(provider=reap.provider)
+
+    assert summary.failed == 1
+    assert reap.artifacts == [("sbx_art", "artifacts/u/x.tar.gz")]
+
+
+async def test_persisted_artifact_survives_a_retry_after_the_machine_is_gone(reap: ReapHarness):
+    """重试时机器已不存在、导出返回 None，终态仍要沿用上一轮落库的键。"""
+    lease = replace(_lease("sbx_art2"), artifact_uri="artifacts/u/x.tar.gz")
+    reap.candidates = [DestroyCandidate(lease=lease, reason=DESTROY_ERROR)]
+
+    summary = await reaper.reap_once(provider=reap.provider)
+
+    assert summary.destroyed == 1
+    assert reap.destroyed == [("sbx_art2", DESTROY_ERROR, "artifacts/u/x.tar.gz")]
+
+
+async def test_destroy_timeout_marks_failed_and_the_loop_continues(reap: ReapHarness, monkeypatch):
+    """卡死的 exec/destroy 不能把整轮回收拖住：超时落 destroy_failed，下一台继续。"""
+    monkeypatch.setattr(reaper, "REAP_OPERATION_TIMEOUT_SECONDS", 0.01)
+    reap.candidates = [
+        _candidate("sbx_slow_a", reason=DESTROY_IDLE),
+        _candidate("sbx_slow_b", reason=DESTROY_IDLE),
+    ]
+    reap.provider.destroy_delay = 0.05
+
+    summary = await reaper.reap_once(provider=reap.provider)
+
+    assert summary.failed == 2
+    assert [error for _lease_id, error in reap.failed_marks] == ["销毁超时", "销毁超时"]

@@ -543,6 +543,24 @@ async def mark_destroyed(
     await session.commit()
 
 
+async def set_artifact_uri(session: AsyncSession, lease_id: str, artifact_uri: str) -> None:
+    """把已上传的产物键先落库，再尝试销毁机器。
+
+    不能等 `mark_destroyed` 才写：导出成功、`destroy` 报错（超时/5xx，但服务端可能已经删了）
+    时，键只存在局部变量里；下一轮 `export_workspace` 因机器不存在返回 None，终态就会被写成
+    `artifact_uri=None`，用户的计算结果还在桶里却再也签不出链接。
+    """
+    await session.execute(
+        update(SandboxLease)
+        .where(
+            SandboxLease.id == lease_id,
+            SandboxLease.state.in_((STATE_DESTROYING, STATE_DESTROY_FAILED)),
+        )
+        .values(artifact_uri=artifact_uri)
+    )
+    await session.commit()
+
+
 async def mark_destroy_failed(
     session: AsyncSession,
     lease_id: str,

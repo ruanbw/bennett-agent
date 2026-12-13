@@ -32,6 +32,7 @@ from app.services.sandbox.lease import (
     mark_destroy_failed,
     mark_destroyed,
     mark_destroying,
+    set_artifact_uri,
 )
 
 logger = logging.getLogger(__name__)
@@ -43,6 +44,10 @@ REAP_INTERVAL_SECONDS = 60
 #: 回收权租约的 Redis 键尾缀与 TTL。TTL 必须 > 间隔：拿到租约的进程每轮续期，
 #: 而它崩溃后最多等 3 轮就有别人接手——否则「两个进程同时回收」和「没人回收」都会发生。
 REAPER_LEASE_KEY_SUFFIX = "sandbox:reaper:leader"
+
+#: 单台机器「导出 + 销毁」的客户端总预算。SDK 的 exec 把 read 超时设为 None，服务端不回包/
+#: 不关流时协程永不返回；回收循环会被一台卡死的机器整体阻塞，之后所有到期机器都不再回收。
+REAP_OPERATION_TIMEOUT_SECONDS = 300.0
 REAPER_LEASE_TTL_SECONDS = REAP_INTERVAL_SECONDS * 3
 
 
@@ -242,11 +247,35 @@ async def _destroy_lease(lease: LeaseView, *, reason: str, provider: SandboxProv
             await mark_destroy_failed(session, lease.id, error=f"provider 不可用：{exc}")
         return False
 
-    artifact = await _export_or_none(backend, lease)
+    try:
+        artifact = await asyncio.wait_for(
+            _export_or_none(backend, lease),
+            timeout=REAP_OPERATION_TIMEOUT_SECONDS,
+        )
+    except asyncio.TimeoutError:
+        # 导出是尽力而为：超时按「没有产物」处理，但机器必须继续销毁。
+        logger.warning("回收：产物导出超时，跳过产物 (lease=%s)", lease.id)
+        artifact = None
+    artifact = artifact or lease.artifact_uri
+    if artifact and artifact != lease.artifact_uri:
+        # 先落库再销毁：否则 destroy 报错时键只活在局部变量里，重试会把它写成 None。
+        try:
+            async with async_session_maker() as session:
+                await set_artifact_uri(session, lease.id, artifact)
+        except Exception:  # noqa: BLE001 - 落键失败不该阻止机器回收，但要能查
+            logger.warning("回收：产物键落库失败，重试时可能丢失 (lease=%s)", lease.id, exc_info=True)
 
     try:
         if lease.provider_ref:
-            await backend.destroy(lease.provider_ref, owner_tag=owner_tag(lease.user_id))
+            await asyncio.wait_for(
+                backend.destroy(lease.provider_ref, owner_tag=owner_tag(lease.user_id)),
+                timeout=REAP_OPERATION_TIMEOUT_SECONDS,
+            )
+    except asyncio.TimeoutError:
+        async with async_session_maker() as session:
+            await mark_destroy_failed(session, lease.id, error="销毁超时")
+        logger.warning("回收：销毁超时 (lease=%s)", lease.id)
+        return False
     except SandboxError as exc:
         async with async_session_maker() as session:
             await mark_destroy_failed(session, lease.id, error=f"销毁失败：{exc}")
