@@ -1,11 +1,12 @@
-"""把已加密的提供商 API Key 重加密到当前密钥。
+"""把已加密的凭据（提供商 API Key 与系统配置里的密钥）重加密到当前密钥。
 
 ## 为什么需要这一步
 
-`model_provider.api_key` 是 `EncryptedText`，库里存的是 `enc:v2:<kid>:<token>`。轮换加密密钥时，
-旧密文只有「上一把密钥」还配在 `PROVIDER_KEY_SECRET_PREVIOUS` 时才解得开；一旦删掉那项配置，
-所有没重加密的行就永久不可用（后台显示「未配置密钥」，每次对话 401）。本脚本是轮换流程的后半段：
-把行逐条从上一把密钥搬到当前密钥下，搬完才能安全地删掉上一把。
+两处密文：`model_provider.api_key`（EncryptedText）与 `app_setting` 里
+`config:<ENV_KEY>` 的密钥类配置（如 `config:TAVILY_API_KEY`）。轮换加密密钥时，旧密文只有
+「上一把密钥」还配在 `PROVIDER_KEY_SECRET_PREVIOUS` 时才解得开；一旦删掉那项配置，所有没
+重加密的行就永久不可用。本脚本是轮换流程的后半段：把两处逐条从上一把密钥搬到当前密钥下，
+搬完才能安全地删掉上一把。
 
 ## 用法
 
@@ -39,6 +40,7 @@ from sqlalchemy import text  # noqa: E402
 
 from app.config import secret_box, settings  # noqa: E402
 from app.config.secret_box import SecretDecryptError  # noqa: E402
+from app.config.system_config import DB_KEY_PREFIX  # noqa: E402
 from app.db import async_session_maker  # noqa: E402
 
 EXIT_OK = 0
@@ -49,49 +51,101 @@ EXIT_FAILED = 1
 class _Pending:
     """一行待重加密的凭据；`ciphertext` 已经是当前密钥下的密文。"""
 
-    provider_id: uuid.UUID
+    #: `model_provider` 或 `app_setting`；写回时按它选语句（白名单分支，不拼表名）。
+    table: str
+    #: provider 的 uuid 文本，或 app_setting 的完整 key。
+    row_id: str
     name: str
     ciphertext: str
     #: 读到的原密文。写回时带上它做条件，见 `_apply`。
     expected_ciphertext: str
 
 
+def _plan(
+    *,
+    table: str,
+    row_id: str,
+    name: str,
+    raw: str | None,
+    current_kid: str,
+    pending: list[_Pending],
+    broken: list[tuple[str, str]],
+) -> bool:
+    """处理一行：返回它是否已经处于当前密钥下（用于统计 up_to_date）。
+
+    `pending` / `broken` 由调用方累加；这里的 `table` 只来自两个常量，不接收外部输入。
+    """
+    if not raw:
+        return False  # 没配密钥的行：没什么可加密的
+    if not str(raw).startswith(secret_box.PREFIX):
+        return False  # 升级前写入的明文行：下次在后台保存时会自然加密
+    if secret_box.key_id_of(str(raw)) == current_kid:
+        return True
+    try:
+        plaintext = secret_box.decrypt_secret(str(raw))
+    except SecretDecryptError:
+        # 解不开说明上一把密钥没配（或被删了）：这一行只能人工重填，脚本不能猜。
+        broken.append((row_id, name))
+        return False
+    reencrypted = secret_box.encrypt_secret(plaintext)
+    # 写库前先自证可读：写进一条解不开的密文比不轮换更糟——凭据会彻底丢失。
+    if secret_box.decrypt_secret(reencrypted) != plaintext:
+        broken.append((row_id, name))
+        return False
+    pending.append(
+        _Pending(
+            table=table,
+            row_id=row_id,
+            name=name,
+            ciphertext=reencrypted,
+            expected_ciphertext=str(raw),
+        )
+    )
+    return False
+
+
 async def _collect() -> tuple[list[_Pending], list[tuple[str, str]], int]:
-    """读全表并算出待重加密的行，返回 `(待改, 解不开的 (id, name), 已是当前密钥的行数)`。"""
+    """读两处密文并算出待重加密的行，返回 `(待改, 解不开的 (id, name), 已是当前密钥的行数)`。"""
     async with async_session_maker() as session:
-        rows = (await session.execute(text("SELECT id, name, api_key FROM model_provider ORDER BY name"))).all()
+        provider_rows = (
+            await session.execute(text("SELECT id, name, api_key FROM model_provider ORDER BY name"))
+        ).all()
+        setting_rows = (
+            await session.execute(
+                text("SELECT key, value FROM app_setting WHERE key LIKE :prefix ORDER BY key"),
+                {"prefix": f"{DB_KEY_PREFIX}%"},
+            )
+        ).all()
 
     current_kid = secret_box.current_key_id()
     pending: list[_Pending] = []
     broken: list[tuple[str, str]] = []
     up_to_date = 0
-    for provider_id, name, raw in rows:
-        if not raw:
-            continue  # 没配密钥的行：没什么可加密的
-        if not str(raw).startswith(secret_box.PREFIX):
-            continue  # 升级前写入的明文行：下次在后台保存时会自然加密
-        if secret_box.key_id_of(str(raw)) == current_kid:
+
+    for provider_id, name, raw in provider_rows:
+        if _plan(
+            table="model_provider",
+            row_id=str(provider_id),
+            name=str(name),
+            raw=raw,
+            current_kid=current_kid,
+            pending=pending,
+            broken=broken,
+        ):
             up_to_date += 1
-            continue
-        try:
-            plaintext = secret_box.decrypt_secret(str(raw))
-        except SecretDecryptError:
-            # 解不开说明上一把密钥没配（或被删了）：这一行只能人工重填，脚本不能猜。
-            broken.append((str(provider_id), str(name)))
-            continue
-        reencrypted = secret_box.encrypt_secret(plaintext)
-        # 写库前先自证可读：写进一条解不开的密文比不轮换更糟——凭据会彻底丢失。
-        if secret_box.decrypt_secret(reencrypted) != plaintext:
-            broken.append((str(provider_id), str(name)))
-            continue
-        pending.append(
-            _Pending(
-                provider_id=provider_id,
-                name=str(name),
-                ciphertext=reencrypted,
-                expected_ciphertext=str(raw),
-            )
-        )
+
+    for key, raw in setting_rows:
+        if _plan(
+            table="app_setting",
+            row_id=str(key),
+            name=str(key),
+            raw=raw,
+            current_kid=current_kid,
+            pending=pending,
+            broken=broken,
+        ):
+            up_to_date += 1
+
     return pending, broken, up_to_date
 
 
@@ -107,17 +161,27 @@ async def _apply(pending: list[_Pending]) -> list[_Pending]:
     skipped: list[_Pending] = []
     async with async_session_maker() as session:
         for item in pending:
-            result = await session.execute(
-                text(
-                    "UPDATE model_provider SET api_key = :api_key "
-                    "WHERE id = :provider_id AND api_key = :expected_ciphertext"
-                ),
-                {
-                    "api_key": item.ciphertext,
-                    "provider_id": item.provider_id,
+            if item.table == "model_provider":
+                statement = text(
+                    "UPDATE model_provider SET api_key = :value WHERE id = :row_id AND api_key = :expected_ciphertext"
+                )
+                params = {
+                    "value": item.ciphertext,
+                    "row_id": uuid.UUID(item.row_id),
                     "expected_ciphertext": item.expected_ciphertext,
-                },
-            )
+                }
+            elif item.table == "app_setting":
+                statement = text(
+                    "UPDATE app_setting SET value = :value WHERE key = :row_id AND value = :expected_ciphertext"
+                )
+                params = {
+                    "value": item.ciphertext,
+                    "row_id": item.row_id,
+                    "expected_ciphertext": item.expected_ciphertext,
+                }
+            else:  # pragma: no cover - 只有上面两个常量会进入 _Pending
+                raise ValueError(f"未知的凭据表：{item.table!r}")
+            result = await session.execute(statement, params)
             # `Session.execute` 的静态返回类型是 `Result`，但 UPDATE 实际给的是有 `rowcount` 的
             # `CursorResult`。用 `getattr` 而不是 `assert isinstance(...)`：`-O` 下断言会被剥掉
             # （同 `app/services/model_service/provider_repo.py` 的写法）。
@@ -129,7 +193,7 @@ async def _apply(pending: list[_Pending]) -> list[_Pending]:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="把已加密的提供商 API Key 重加密到当前密钥",
+        description="把已加密的凭据（提供商 Key 与系统配置密钥）重加密到当前密钥",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=__doc__,
     )
@@ -155,11 +219,11 @@ async def run(args: argparse.Namespace) -> int:
         f"已是当前密钥 {up_to_date} 行，待重加密 {len(pending)} 行，解不开 {len(broken)} 行。"
     )
     for item in pending:
-        print(f"  - {item.name} ({item.provider_id})")
+        print(f"  - [{item.table}] {item.name} ({item.row_id})")
     for provider_id, name in broken:
         print(
             f"  ! {name} ({provider_id}) 解不开：请确认 PROVIDER_KEY_SECRET_PREVIOUS 是上一把密钥，"
-            "或在管理后台重新填写该提供商的 API Key",
+            "或在管理后台重新填写该凭据",
             file=sys.stderr,
         )
 
@@ -167,7 +231,7 @@ async def run(args: argparse.Namespace) -> int:
         print("试运行结束，未写库。确认无误后加 --apply。")
         # 写回是「先读后写」：中间被后台改过的行会被乐观锁跳过（多跑一次就好），
         # 但先把话说在前面，省得把一次轮换拆成两趟。
-        print("  执行期间请在管理后台停止修改提供商密钥。", file=sys.stderr)
+        print("  执行期间请在管理后台停止修改提供商密钥与系统配置里的密钥。", file=sys.stderr)
         # 为什么有待办就不能返回 0：模块文档约定 0 = 全部就绪（含试运行且无待办）。
         # 预发检查会先跑一次试运行，若这里返回 0，运维会当成「可以删 PROVIDER_KEY_SECRET_PREVIOUS」；
         # 而删掉之后，那些还没重加密的行就永久解不开（旧密钥是它们唯一的解密凭据），
@@ -191,8 +255,7 @@ async def run(args: argparse.Namespace) -> int:
             print(f"✓ 已重加密 {applied} 行。")
         for item in skipped:
             print(
-                f"  ! {item.name} ({item.provider_id}) 在执行期间被修改过，已跳过："
-                "它的密钥不是本次读到的那个，重跑一次即可",
+                f"  ! {item.name} ({item.row_id}) 在执行期间被修改过，已跳过：它的密钥不是本次读到的那个，重跑一次即可",
                 file=sys.stderr,
             )
     else:
