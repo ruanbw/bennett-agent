@@ -171,9 +171,7 @@ class SandboxProvider(Protocol):
         不要静默截断——坏文件只会在下游炸。`owner_tag` 语义同 `exec`。"""
         ...
 
-    async def list_files(
-        self, ref: str, workdir: str, *, owner_tag: str | None = None
-    ) -> SandboxFileList:
+    async def list_files(self, ref: str, workdir: str, *, owner_tag: str | None = None) -> SandboxFileList:
         """只读枚举 `workdir`（服务端拼出的绝对目录，不含用户原文）下的文件。
         返回项的 `path` 相对 `workdir`；条数上限 `MAX_FILE_LIST_ENTRIES`，超限或采集
         截断时 `truncated=True`。目录不存在/为空时返回空列表——调用方无需区分两者。

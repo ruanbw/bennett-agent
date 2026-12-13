@@ -116,19 +116,22 @@ def test_parse_file_list_reads_size_mtime_and_relative_path():
 
 
 def test_parse_file_list_skips_bad_lines_and_paths_outside_root():
-    stdout = "\n".join(
-        [
-            "garbage line without tabs",
-            "notanumber\t1.0\tbad-size.txt",
-            "-5\t1.0\tnegative.txt",
-            "10\t1.0\t" + WORKDIR + "/kept.txt",  # 绝对写法在根下时兼容剥前缀
-            "10\t1.0\t/etc/passwd",  # 根外绝对路径：跳过
-            "10\t1.0\t../escape.txt",  # 逃逸相对路径：跳过
-            "10\tnot-a-time\tbad-time.txt",  # mtime 解析不了只丢时间，不丢条目
-            "10\t1.0\t",  # 空路径
-            "",  # 空行（采集截断拼接处最常见的形态）
-        ]
-    ) + "\n"
+    stdout = (
+        "\n".join(
+            [
+                "garbage line without tabs",
+                "notanumber\t1.0\tbad-size.txt",
+                "-5\t1.0\tnegative.txt",
+                "10\t1.0\t" + WORKDIR + "/kept.txt",  # 绝对写法在根下时兼容剥前缀
+                "10\t1.0\t/etc/passwd",  # 根外绝对路径：跳过
+                "10\t1.0\t../escape.txt",  # 逃逸相对路径：跳过
+                "10\tnot-a-time\tbad-time.txt",  # mtime 解析不了只丢时间，不丢条目
+                "10\t1.0\t",  # 空路径
+                "",  # 空行（采集截断拼接处最常见的形态）
+            ]
+        )
+        + "\n"
+    )
     result = _parse_file_list(stdout, WORKDIR)
     assert [entry.path for entry in result.entries] == ["kept.txt", "bad-time.txt"]
     assert result.entries[1].modified_at is None
@@ -199,7 +202,10 @@ async def test_files_list_no_lease_returns_200_empty(monkeypatch):
     _install(monkeypatch, lease=None, provider=provider)
 
     response = await sandbox_files(
-        session_id=SESSION_ID, path="", user=_user(), session=SimpleNamespace()  # type: ignore[arg-type]
+        session_id=SESSION_ID,
+        path="",
+        user=_user(),
+        session=SimpleNamespace(),  # type: ignore[arg-type]
     )
 
     assert response.session_id == SESSION_ID
@@ -217,12 +223,13 @@ async def test_files_list_prefixes_subpath_and_passes_absolute_target(monkeypatc
     _install(monkeypatch, lease=_lease(), provider=provider)
 
     response = await sandbox_files(
-        session_id=SESSION_ID, path="a/b", user=_user(), session=SimpleNamespace()  # type: ignore[arg-type]
+        session_id=SESSION_ID,
+        path="a/b",
+        user=_user(),
+        session=SimpleNamespace(),  # type: ignore[arg-type]
     )
 
-    assert provider.list_calls == [
-        {"ref": "ref-1", "workdir": f"{WORKDIR}/a/b", "owner_tag": owner_tag(USER_ID)}
-    ]
+    assert provider.list_calls == [{"ref": "ref-1", "workdir": f"{WORKDIR}/a/b", "owner_tag": owner_tag(USER_ID)}]
     assert response.items[0].path == "a/b/inner.txt"
     assert response.items[0].size_bytes == 9
     assert response.truncated is True
@@ -234,7 +241,10 @@ async def test_files_list_provider_failure_degrades_to_empty(monkeypatch):
     _install(monkeypatch, lease=_lease(), provider=provider)
 
     response = await sandbox_files(
-        session_id=SESSION_ID, path="", user=_user(), session=SimpleNamespace()  # type: ignore[arg-type]
+        session_id=SESSION_ID,
+        path="",
+        user=_user(),
+        session=SimpleNamespace(),  # type: ignore[arg-type]
     )
 
     assert response.items == []
@@ -251,7 +261,10 @@ async def test_files_list_rejects_paths_escaping_workdir(monkeypatch, bad_path):
 
     with pytest.raises(HTTPException) as excinfo:
         await sandbox_files(
-            session_id=SESSION_ID, path=bad_path, user=_user(), session=SimpleNamespace()  # type: ignore[arg-type]
+            session_id=SESSION_ID,
+            path=bad_path,
+            user=_user(),
+            session=SimpleNamespace(),  # type: ignore[arg-type]
         )
 
     assert excinfo.value.status_code == 400
@@ -263,7 +276,10 @@ async def test_files_list_normalizes_dot_segments_but_keeps_dotted_names(monkeyp
     _install(monkeypatch, lease=_lease(), provider=provider)
 
     await sandbox_files(
-        session_id=SESSION_ID, path="./a/./b..txt/", user=_user(), session=SimpleNamespace()  # type: ignore[arg-type]
+        session_id=SESSION_ID,
+        path="./a/./b..txt/",
+        user=_user(),
+        session=SimpleNamespace(),  # type: ignore[arg-type]
     )
 
     assert provider.list_calls[0]["workdir"] == f"{WORKDIR}/a/b..txt"
@@ -278,7 +294,10 @@ async def test_file_download_success_headers_and_body(monkeypatch):
     _install(monkeypatch, lease=_lease(), provider=provider)
 
     response = await sandbox_file_download(
-        session_id=SESSION_ID, path="报告/report.txt", user=_user(), session=SimpleNamespace()  # type: ignore[arg-type]
+        session_id=SESSION_ID,
+        path="报告/report.txt",
+        user=_user(),
+        session=SimpleNamespace(),  # type: ignore[arg-type]
     )
 
     assert response.body == b"payload-bytes"
@@ -301,7 +320,10 @@ async def test_file_download_filename_is_sanitized_and_rfc5987_encoded(monkeypat
     _install(monkeypatch, lease=_lease(), provider=provider)
 
     response = await sandbox_file_download(
-        session_id=SESSION_ID, path='di"r/中文 文件.csv', user=_user(), session=SimpleNamespace()  # type: ignore[arg-type]
+        session_id=SESSION_ID,
+        path='di"r/中文 文件.csv',
+        user=_user(),
+        session=SimpleNamespace(),  # type: ignore[arg-type]
     )
 
     disposition = response.headers["content-disposition"]
@@ -321,7 +343,10 @@ async def test_file_download_too_large_is_413_with_actionable_detail(monkeypatch
 
     with pytest.raises(HTTPException) as excinfo:
         await sandbox_file_download(
-            session_id=SESSION_ID, path="big.bin", user=_user(), session=SimpleNamespace()  # type: ignore[arg-type]
+            session_id=SESSION_ID,
+            path="big.bin",
+            user=_user(),
+            session=SimpleNamespace(),  # type: ignore[arg-type]
         )
 
     assert excinfo.value.status_code == 413
@@ -337,7 +362,10 @@ async def test_file_download_not_found_is_404_without_provider_details(monkeypat
 
     with pytest.raises(HTTPException) as excinfo:
         await sandbox_file_download(
-            session_id=SESSION_ID, path="missing.txt", user=_user(), session=SimpleNamespace()  # type: ignore[arg-type]
+            session_id=SESSION_ID,
+            path="missing.txt",
+            user=_user(),
+            session=SimpleNamespace(),  # type: ignore[arg-type]
         )
 
     assert excinfo.value.status_code == 404
@@ -351,7 +379,10 @@ async def test_file_download_no_lease_is_404(monkeypatch):
 
     with pytest.raises(HTTPException) as excinfo:
         await sandbox_file_download(
-            session_id=SESSION_ID, path="x.txt", user=_user(), session=SimpleNamespace()  # type: ignore[arg-type]
+            session_id=SESSION_ID,
+            path="x.txt",
+            user=_user(),
+            session=SimpleNamespace(),  # type: ignore[arg-type]
         )
 
     assert excinfo.value.status_code == 404
@@ -365,7 +396,10 @@ async def test_file_download_rejects_bad_paths(monkeypatch, bad_path):
 
     with pytest.raises(HTTPException) as excinfo:
         await sandbox_file_download(
-            session_id=SESSION_ID, path=bad_path, user=_user(), session=SimpleNamespace()  # type: ignore[arg-type]
+            session_id=SESSION_ID,
+            path=bad_path,
+            user=_user(),
+            session=SimpleNamespace(),  # type: ignore[arg-type]
         )
 
     assert excinfo.value.status_code == 400
@@ -398,7 +432,9 @@ async def test_export_now_no_lease_is_404(monkeypatch):
     _install_export(monkeypatch, lease=None, export=_export, describe=lambda uri: [])
     with pytest.raises(HTTPException) as excinfo:
         await sandbox_export_now(
-            session_id=SESSION_ID, user=_user(), session=SimpleNamespace()  # type: ignore[arg-type]
+            session_id=SESSION_ID,
+            user=_user(),
+            session=SimpleNamespace(),  # type: ignore[arg-type]
         )
     assert excinfo.value.status_code == 404
 
@@ -407,7 +443,9 @@ async def test_export_now_disabled_is_404(monkeypatch):
     monkeypatch.setattr(settings, "sandbox_enabled", False)
     with pytest.raises(HTTPException) as excinfo:
         await sandbox_export_now(
-            session_id=SESSION_ID, user=_user(), session=SimpleNamespace()  # type: ignore[arg-type]
+            session_id=SESSION_ID,
+            user=_user(),
+            session=SimpleNamespace(),  # type: ignore[arg-type]
         )
     assert excinfo.value.status_code == 404
     assert excinfo.value.detail == "未启用执行环境"
@@ -439,7 +477,9 @@ async def test_export_now_success_stores_key_and_returns_artifacts(monkeypatch):
     monkeypatch.setattr(sandbox_api, "set_artifact_uri", fake_set)
 
     response = await sandbox_export_now(
-        session_id=SESSION_ID, user=_user(), session=SimpleNamespace()  # type: ignore[arg-type]
+        session_id=SESSION_ID,
+        user=_user(),
+        session=SimpleNamespace(),  # type: ignore[arg-type]
     )
 
     assert seen == {"lease_id": lease.id, "workdir": settings.sandbox_workdir}
@@ -465,7 +505,9 @@ async def test_export_now_failure_degrades_to_current_artifacts_200(monkeypatch)
     _install_export(monkeypatch, lease=lease, export=fake_export, describe=fake_describe)
 
     response = await sandbox_export_now(
-        session_id=SESSION_ID, user=_user(), session=SimpleNamespace()  # type: ignore[arg-type]
+        session_id=SESSION_ID,
+        user=_user(),
+        session=SimpleNamespace(),  # type: ignore[arg-type]
     )
 
     assert described == ["sandbox/user/sbx_files_lease/manifest.txt"]
@@ -487,7 +529,9 @@ async def test_export_now_timeout_degrades_to_200(monkeypatch):
     monkeypatch.setattr(sandbox_api, "REAP_OPERATION_TIMEOUT_SECONDS", 0.05)
 
     response = await sandbox_export_now(
-        session_id=SESSION_ID, user=_user(), session=SimpleNamespace()  # type: ignore[arg-type]
+        session_id=SESSION_ID,
+        user=_user(),
+        session=SimpleNamespace(),  # type: ignore[arg-type]
     )
 
     assert response.artifacts == []

@@ -362,9 +362,7 @@ class OpenSandboxProvider:
             )
         return raw
 
-    async def list_files(
-        self, ref: str, workdir: str, *, owner_tag: str | None = None
-    ) -> SandboxFileList:
+    async def list_files(self, ref: str, workdir: str, *, owner_tag: str | None = None) -> SandboxFileList:
         """在 `workdir` 下只读枚举文件，走既有 exec 通道、命令由服务端拼死。
 
         路径注入面堵法：目录只能是绝对路径（调用方传 `settings.sandbox_workdir` 拼出的
