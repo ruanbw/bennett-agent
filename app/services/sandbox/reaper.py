@@ -2,6 +2,9 @@
 
 必须常驻：触发条件是「没人发请求了」，挂在请求路径上就永远不触发。判定顺序为心跳 →
 条件 UPDATE 抢占 → 导出产物 → 销毁；销毁失败不是终态，下一轮重来，否则机器永久泄漏。
+
+中间态也要有人终结：卡在 `destroying`、超过 `DESTROYING_STALE_SECONDS` 的租约同样进候选集，
+有 `provider_ref` 就再销毁一次（provider 契约保证幂等），没有 ref 则只能告警并终结。
 """
 
 from __future__ import annotations
@@ -23,7 +26,9 @@ from app.services.sandbox.lease import (
     DESTROY_HARD_TTL,
     DESTROY_IDLE,
     DESTROY_USER_BANNED,
+    DESTROYING_STALE_SECONDS,
     STATE_DESTROY_FAILED,
+    STATE_DESTROYING,
     LeaseView,
     find_destroyable,
     find_stale_provisioning,
@@ -62,9 +67,11 @@ class ReapSummary:
     destroyed: int = 0
     failed: int = 0
     stale_provisioning: int = 0
+    #: 卡在 `destroying` 且没有 `provider_ref`、只能终结不能销毁的数量（机器句柄已随建机方丢失）。
+    stalled_without_ref: int = 0
 
     def __bool__(self) -> bool:
-        return bool(self.destroyed or self.failed or self.stale_provisioning)
+        return bool(self.destroyed or self.failed or self.stale_provisioning or self.stalled_without_ref)
 
 
 async def reap_once(*, now: datetime | None = None, provider: SandboxProvider | None = None) -> ReapSummary:
@@ -87,6 +94,9 @@ async def reap_once(*, now: datetime | None = None, provider: SandboxProvider | 
     redis = get_redis()
     for candidate in candidates:
         lease = candidate.lease
+        # 卡住的 `destroying` 重试（候选查询已按 `DESTROYING_STALE_SECONDS` 筛过时限）：机器早已
+        # 被判死、用户也拿不到它，心跳与活动时间都不该再给这条重试续命，见下面两处判据。
+        stalled_destroying = lease.state == STATE_DESTROYING
         try:
             # 硬上限到期的候选不看心跳：provider 侧的 `timeout=hard_ttl` 已经把机器杀了，心跳只
             # 证明「客户端还在看」。用心跳否决它，租约就会停在 `ready` 且 `provider_ref` 指向一台
@@ -96,7 +106,14 @@ async def reap_once(*, now: datetime | None = None, provider: SandboxProvider | 
             # `destroy_failed` 同样不看心跳：它的定义是「provider 说没销毁成功」，机器一定还在跑，
             # 而 `get_active_lease` 不认它（用户开不出新环境）、reset 以前也抢不到它。用心跳拖住重试
             # 等于让一台拆不掉的机器一直占着该用户唯一的容量位，直到用户关掉页面为止。
-            heartbeat_can_veto = candidate.reason != DESTROY_HARD_TTL and lease.state != STATE_DESTROY_FAILED
+            #
+            # `destroying` 同理：它已经离开可复用状态（`get_active_lease` 不认），却仍在 `OPEN_STATES`
+            # 里占容量。上一次销毁者崩在 `mark_destroyed` 之前时，客户端可能一直开着页面发心跳；用心跳
+            # 否决重试，这行就会「既不能用、又不终结」地拖到硬上限（4h），期间用户建不出新环境。
+            heartbeat_can_veto = candidate.reason != DESTROY_HARD_TTL and lease.state not in (
+                STATE_DESTROY_FAILED,
+                STATE_DESTROYING,
+            )
             if heartbeat_can_veto and await heartbeat_alive(redis, lease.id):
                 summary.skipped_heartbeat += 1
                 continue
@@ -108,8 +125,10 @@ async def reap_once(*, now: datetime | None = None, provider: SandboxProvider | 
         reason = candidate.reason or DESTROY_ERROR
         # 只有「空闲回收」把活动时间当作判据，才需要复查它：硬上限到期由硬时钟兜底（对活动时间
         # 网开一面就等于硬上限可以被一次 touch 无限续命），`destroy_failed` 则是「机器已经坏了，
-        # 越早重试越好」，用空闲阈值拖住它只会把这台机器留得更久。
-        claim_idle_before = idle_before if reason == DESTROY_IDLE else None
+        # 越早重试越好」，用空闲阈值拖住它只会把这台机器留得更久。`destroying` 重试同样不复查：
+        # 机器已经在拆了，`touch_activity` 又只对 `LIVE_STATES` 生效，这条谓词挡不住任何新活动，
+        # 只会在快照与抢占之间多一个恒真（或恒假）的判据。
+        claim_idle_before = idle_before if reason == DESTROY_IDLE and not stalled_destroying else None
         try:
             async with async_session_maker() as session:
                 if not await mark_destroying(session, lease.id, idle_before=claim_idle_before):
@@ -117,6 +136,22 @@ async def reap_once(*, now: datetime | None = None, provider: SandboxProvider | 
                     # 「扫描之后它又被用起来了」——后者正是这条复查要挡的情形，不算错误。
                     summary.skipped_stale_snapshot += 1
                     continue
+            if stalled_destroying and not lease.provider_ref:
+                # 空 ref 的 destroying 只有两种来路：建机方已经接管（它会销毁自己刚建出的句柄，
+                # 行随即终结/级联删除），或者建机方在拿到 ref 之前崩了——后者没有句柄可恢复，
+                # 继续留在 destroying 只会永久占着容量位（`get_active_lease` 不认它、reset 也
+                # 只能重抢同一行）。所以记 error 报告「可能有机器残留」再终结，交给 provider 的
+                # 硬超时兜底清理。
+                logger.error(
+                    "回收：卡住的 destroying 租约（超过 %ss）没有 provider_ref（建机方崩溃，机器句柄已丢失），"
+                    "已终结租约；provider 侧可能残留机器，需按 owner_tag/lease 元数据人工核对 (lease=%s)",
+                    DESTROYING_STALE_SECONDS,
+                    lease.id,
+                )
+                async with async_session_maker() as session:
+                    await mark_destroyed(session, lease.id, reason=reason, artifact_uri=lease.artifact_uri)
+                summary.stalled_without_ref += 1
+                continue
             if await _destroy_lease(lease, reason=reason, provider=provider):
                 summary.destroyed += 1
             else:
@@ -141,13 +176,14 @@ async def reap_once(*, now: datetime | None = None, provider: SandboxProvider | 
 
     if summary:
         logger.info(
-            "沙箱回收一轮：候选=%d 心跳存活=%d 抢先失败或已过期=%d 已销毁=%d 失败=%d 残留=%d",
+            "沙箱回收一轮：候选=%d 心跳存活=%d 抢先失败或已过期=%d 已销毁=%d 失败=%d 残留=%d 无句柄终结=%d",
             summary.candidates,
             summary.skipped_heartbeat,
             summary.skipped_stale_snapshot,
             summary.destroyed,
             summary.failed,
             summary.stale_provisioning,
+            summary.stalled_without_ref,
         )
     return summary
 

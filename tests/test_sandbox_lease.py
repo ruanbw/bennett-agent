@@ -48,6 +48,7 @@ from app.services.sandbox.lease import (
     DESTROY_ERROR,
     DESTROY_HARD_TTL,
     DESTROY_IDLE,
+    DESTROY_USER_BANNED,
     DESTROY_VANISHED,
     LIVE_STATES,
     OPEN_STATES,
@@ -120,7 +121,7 @@ def _sql(statement: object) -> str:
     return str(statement.compile(dialect=postgresql.dialect(), compile_kwargs={"literal_binds": True}))  # type: ignore[attr-defined]
 
 
-def _lease(lease_id: str, *, ref: str = "fake-1") -> LeaseView:
+def _lease(lease_id: str, *, ref: str | None = "fake-1") -> LeaseView:
     return LeaseView(
         id=lease_id,
         user_id=uuid.uuid4(),
@@ -133,7 +134,7 @@ def _lease(lease_id: str, *, ref: str = "fake-1") -> LeaseView:
     )
 
 
-def _candidate(lease_id: str, *, reason: str, ref: str = "fake-1", state: str = STATE_READY) -> DestroyCandidate:
+def _candidate(lease_id: str, *, reason: str, ref: str | None = "fake-1", state: str = STATE_READY) -> DestroyCandidate:
     return DestroyCandidate(lease=replace(_lease(lease_id, ref=ref), state=state), reason=reason)
 
 
@@ -161,6 +162,8 @@ class FakeProvider:
     def __init__(self) -> None:
         self.destroyed: list[str] = []
         self.destroy_error: BaseException | None = None
+        #: 按 ref 注入失败：批量销毁的隔离用例要让「第一台失败、第二台成功」同时成立。
+        self.destroy_errors: dict[str, BaseException] = {}
         self.destroy_delay = 0.0
 
     async def create(self, spec: SandboxSpec) -> SandboxHandle:  # pragma: no cover - 回收不建机
@@ -181,8 +184,9 @@ class FakeProvider:
     async def destroy(self, ref: str, *, owner_tag=None) -> None:  # noqa: ANN001, ARG002
         if self.destroy_delay:
             await asyncio.sleep(self.destroy_delay)
-        if self.destroy_error is not None:
-            raise self.destroy_error
+        error = self.destroy_errors.get(ref, self.destroy_error)
+        if error is not None:
+            raise error
         self.destroyed.append(ref)
 
     async def is_alive(self, ref: str) -> bool:  # pragma: no cover - 回收不核对存活
@@ -504,6 +508,47 @@ async def test_normal_provisioning_still_claims_ready_without_a_destroy_request(
 
 
 # ---------------------------------------------------------------------
+# 1d. 卡在 destroying 的中间态：有 ref 就重试销毁，没 ref 只能告警终结
+# ---------------------------------------------------------------------
+async def test_stalled_destroying_is_retried_and_finalized(reap: ReapHarness):
+    """`mark_destroying` 迁出的 `destroying` 由回收循环终结：超过时限后重抢，有 ref 就再销毁一次。
+
+    `provider.destroy` 的契约是幂等（`base.py`），所以重试真的再调一次是安全的：上一轮可能死在
+    「机器已拆、终态还没落库」，也可能死在导出/销毁中途。心跳不能否决这次重试——这行已经离开
+    可复用状态却仍占容量位，上一次销毁者崩在 `mark_destroyed` 之前时客户端很可能一直开着页面。
+    """
+    reap.candidates = [_candidate("sbx_stalled", reason=DESTROY_IDLE, state=STATE_DESTROYING)]
+    reap.heartbeats = {"sbx_stalled"}
+
+    summary = await reaper.reap_once(provider=reap.provider)
+
+    assert summary.skipped_heartbeat == 0, "destroying 已经不能在用了，心跳不该拖住重试"
+    assert summary.destroyed == 1
+    assert reap.provider.destroyed == ["fake-1"], "契约保证幂等，重试必须真的再销毁一次"
+    assert reap.destroyed == [("sbx_stalled", DESTROY_IDLE, None)], "成功后必须落终态，否则永久占容量位"
+    assert reap.claim_idle_before["sbx_stalled"] is None, "机器早已在拆，活动时间不参与这次重抢"
+
+
+async def test_stalled_destroying_without_ref_is_terminated_with_an_error_log(reap: ReapHarness, caplog):
+    """没有 `provider_ref` 的卡死 `destroying` 无法恢复句柄：必须 error 告警后终结，不能无限滞留。
+
+    两种来路只有一种还能自愈：建机方已经接管（它会销毁自建句柄，行随即终结/级联删除）；
+    建机方在拿到 ref 之前崩了，则没有任何句柄可用——继续留在 `destroying` 只会永久占住该用户
+    唯一的容量位（`get_active_lease` 不认它、reset 也只能重抢同一行）。
+    """
+    reap.candidates = [_candidate("sbx_no_ref", reason=DESTROY_IDLE, ref=None, state=STATE_DESTROYING)]
+
+    with caplog.at_level("ERROR", logger="app.services.sandbox.reaper"):
+        summary = await reaper.reap_once(provider=reap.provider)
+
+    assert summary.stalled_without_ref == 1
+    assert summary.destroyed == 0, "没有句柄就没有「已销毁」这回事，计数要诚实"
+    assert reap.destroyed == [("sbx_no_ref", DESTROY_IDLE, None)], "必须终结，否则永久滞留在中间态"
+    assert reap.provider.destroyed == [], "没有句柄，不能猜着去拆"
+    assert any("没有 provider_ref" in record.getMessage() for record in caplog.records), "要留下可查的 error"
+
+
+# ---------------------------------------------------------------------
 # ② 单台失败只影响那一台
 # ---------------------------------------------------------------------
 async def test_export_failure_still_destroys_the_machine(reap: ReapHarness):
@@ -537,6 +582,28 @@ async def test_one_machine_failure_does_not_abort_the_round(reap: ReapHarness):
     assert summary.destroyed == 1
     assert [row[0] for row in reap.destroyed] == ["sbx_good"]
     assert reap.provider.destroyed == ["fake-2"]
+
+
+async def test_force_destroy_isolates_one_machine_failure(reap: ReapHarness, caplog):
+    """封禁/删号的批量销毁：第一台抛未预期异常，第二台仍必须被拆。
+
+    `_destroy_lease` 只把 `SandboxError` / 超时翻译成 `destroy_failed`；httpx 超时这类非契约异常
+    会穿到 `_destroy_many`。不在这里逐台隔离，一封禁止求会让剩下几台机器继续跑，而调用方只拿到
+    一个 500。第一台不落终态（也不落 `destroy_failed`），留 warning 等下一轮按 `destroying` 重抢。
+    """
+    leases = [_lease("sbx_bad", ref="fake-1"), _lease("sbx_good", ref="fake-2")]
+    reap.provider.destroy_errors["fake-1"] = RuntimeError("httpx.ReadTimeout")
+
+    with caplog.at_level("WARNING", logger="app.services.sandbox.reaper"):
+        destroyed = await reaper._destroy_many(  # noqa: SLF001 - 隔离行为本身就是要锁的契约
+            leases, reason=DESTROY_USER_BANNED, provider=reap.provider
+        )
+
+    assert destroyed == 1
+    assert reap.provider.destroyed == ["fake-2"], "一台失败不能放过剩下的机器"
+    assert reap.destroyed == [("sbx_good", DESTROY_USER_BANNED, None)], "失败的那台不能假装已终结"
+    assert reap.failed_marks == [], "未预期异常只在本轮跳过；落 destroy_failed 是 provider 明确失败时的路径"
+    assert any("sbx_bad" in record.getMessage() for record in caplog.records), "失败那台要留 warning"
 
 
 # ---------------------------------------------------------------------
