@@ -781,6 +781,52 @@ async def test_repeated_attachment_refs_count_toward_the_request_byte_budget(mon
     assert "附件总量过大" in events[0].message
 
 
+async def test_noop_compaction_is_not_counted_as_rejected(monkeypatch):
+    """预算说超限、但压缩器重算后发现其实没超：本轮照常回答，不能记 rejected。
+
+    旧实现把 `compaction.changed == False` 记成 rejected，客户端可控的
+    `context_anchor.context_tokens` 就能把拒绝率刷上去。
+    """
+    from app.services.context_compaction import CompactionPlan
+    from app.services.metrics import CONTEXT_COMPACTIONS_TOTAL, metrics
+    from app.services.token_budget import ContextBudget
+
+    budget = ContextBudget(
+        model="openai/gpt-4o",
+        context_window=200_000,
+        max_output_tokens=None,
+        reserve_tokens=0,
+        overhead_tokens=0,
+        limit_tokens=100,
+        prompt_limit_tokens=100,
+        used_tokens=10_000_000,
+    )
+
+    async def fake_budget(*_args, **_kwargs):
+        return budget
+
+    async def fake_compaction(*_args, **_kwargs):
+        return CompactionPlan(
+            messages=[ChatMessage(role="user", content="你好")],
+            digest=None,
+            strategy="none",
+            dropped_messages=0,
+            truncated_messages=0,
+            used_tokens_before=10_000_000,
+            used_tokens_after=0,
+            limit_tokens=100,
+        )
+
+    monkeypatch.setattr(chat_service, "resolve_context_budget", fake_budget)
+    monkeypatch.setattr(chat_service, "_compact_if_needed", fake_compaction)
+    before = metrics.counter_value(CONTEXT_COMPACTIONS_TOTAL, result="rejected")
+
+    produced, _ = await _drive_stream(monkeypatch, [[_result_event(_FakeRunResult([_response()]))]])
+
+    assert produced[-1].type == "done"
+    assert metrics.counter_value(CONTEXT_COMPACTIONS_TOTAL, result="rejected") == before
+
+
 async def test_cancelled_stream_is_counted_as_stopped(monkeypatch):
     """客户端断开必须记成 `stopped`，而不是漏计或记成 `error`。
 

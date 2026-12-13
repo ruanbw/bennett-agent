@@ -467,6 +467,10 @@ async def stream_chat_events(
                 len(messages),
                 compaction.strategy if compaction is not None else "disabled",
             )
+            # 只在 compact 模式下记「压缩拒绝」：off 模式根本没尝试压缩，把它算进
+            # 拒绝率会让看板误以为压缩器在失败。
+            if settings.context_guard_mode == "compact":
+                metrics.increment(CONTEXT_COMPACTIONS_TOTAL, result="rejected")
             _record_rejected_stream("context_overflow")
             yield StreamError(
                 message=overflow_message(budget),
@@ -476,12 +480,9 @@ async def stream_chat_events(
             return
 
     # 压缩改变了模型看到的上下文，必须显式告诉用户，否则用户会把「忘了刚才说的」当成模型变笨。
-    if compaction is not None:
+    if compaction is not None and compaction.changed:
         # 压缩率是「会话还能用多久」的先行指标，而频繁压缩这件事在单条日志里看不出来。
-        metrics.increment(
-            CONTEXT_COMPACTIONS_TOTAL,
-            result="compacted" if compaction.changed else "rejected",
-        )
+        metrics.increment(CONTEXT_COMPACTIONS_TOTAL, result="compacted")
 
     if compaction is not None and compaction.changed:
         yield ContextCompacted(
