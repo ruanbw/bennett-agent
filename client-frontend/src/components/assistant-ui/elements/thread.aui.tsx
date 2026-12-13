@@ -677,7 +677,7 @@ const Composer: FC<{
       clearDraft(sessionId);
     }
     lastComposer.current = next;
-  }, [composerEmpty, sessionId]);
+  }, [clearDraft, composerEmpty, sessionId]);
 
   // 多个禁用理由共存时的优先级由 `resolveSendGate` 决定：附件可以移除，上下文锁不能，
   // 审批则必须由用户做出决定——所以上下文 > 审批 > 附件。
