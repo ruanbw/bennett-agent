@@ -624,7 +624,7 @@ export function Accounts() {
                     有效期约{' '}
                     {Math.max(1, Math.round(resetLinkResult.expiresIn / 60))}{' '}
                     分钟，请尽快转交；
-                    用户端改密入口接入后，用户可在那里使用该令牌。
+                    用户可在用户端的重置密码页使用该令牌。
                   </p>
                 </div>
                 <DialogFooter>

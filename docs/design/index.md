@@ -48,7 +48,7 @@ Bennett Agent 是一个单部署多用户的 AI Agent 执行平台：两套 Reac
 ┌──────────────────────────────────────────────────────────────┐
 │ 外部依赖                                                       │
 │  PostgreSQL（权威数据） / Redis（限流·缓存·心跳）              │
-│  S3 协议对象存储（沙箱产物） / OpenSandbox（隔离执行环境）      │
+│  S3 对象存储（沙箱产物·附件） / OpenSandbox（隔离执行环境）      │
 │  上游模型网关（OpenAI 兼容 + LiteLLM 路由）                     │
 └──────────────────────────────────────────────────────────────┘
 ```
@@ -56,7 +56,7 @@ Bennett Agent 是一个单部署多用户的 AI Agent 执行平台：两套 Reac
 前端不进后端进程：`app/server.py` 只挂 `/api/*`，不挂前端构建产物。前端是独立的静态产物，
 经 `VITE_API_BASE_URL` 直连后端（同源反代时相对路径即可）。
 
-图里 services 只列了主线模块；还有 `storage/*`（对象存储，只服务沙箱产物导出与产物直链）和
+图里 services 只列了主线模块；还有 `storage/*`（对象存储，服务沙箱产物导出与产物直链，也存聊天附件原件）和
 `title_service`（会话标题，失败时回退到首行截断）。
 
 中间件在 `create_app()` 里按「请求体上限 → Origin 守卫 → CORS → 指标 → 请求 ID → 安全头」注册，
@@ -171,8 +171,11 @@ provider 层还有一道 `owner_tag`（`sha256(user_id)[:16]`）核对：库里�
 ::: warning
 「单例」不等于「进程间共享」。限流计数默认走 Redis（跨实例共享配额），Redis 不可用时降级为
 进程内计数——此时配额等于乘以实例数，降级会告警并计入 `redis_unavailable_total`。
-同理，`app/services/sync_notifier.py` 的长轮询唤醒表只在进程内存里，多 worker 部署必须换成
-Redis pub/sub，否则跨进程写入唤不醒等待方。
+同理，`app/services/sync_notifier.py` 默认实现是 `RedisNotifier`：长轮询唤醒先本地生效，再经
+`<redis_key_prefix>:sync_changes` 频道转发，多 worker 部署下 A 进程的写入能唤醒 B 进程的等待方。
+Redis 连不上或发布/订阅失败时，该实例失败即降级为纯进程内唤醒并告警（计入
+`redis_unavailable_total{reason="sync_notifier"}`）——此时跨进程唤醒退化为等长轮询超时，恢复靠重启进程
+或重置 notifier。
 :::
 
 ## 延伸阅读
@@ -180,7 +183,8 @@ Redis pub/sub，否则跨进程写入唤不醒等待方。
 - [架构复审（2026-12）](./architecture-review-2026-12.md) — 性能实测、可删代码的调用点证据、
   三条路径的瓶颈与优先级；也写清了哪些「重构」不值得做。
 - [后台运行与长任务](./background-runs.md) — 生成与 HTTP 解绑的断开续看设计：run 状态机、
-  事件日志、审批分段与多 worker 可见性（设计，未实施）。
+  事件日志、审批分段与多 worker 可见性。一期最小切片与二期取消/回收排除/启动清扫已按灰度落地，
+  开关 `CHAT_BACKGROUND_RUNS_ENABLED` 默认关；跟随唤醒仍是轮询，worker 判死等其余项未实施。
 
 ## 相关源码
 

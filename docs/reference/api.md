@@ -1,6 +1,6 @@
 ---
 title: HTTP 端点目录
-description: 35 个 HTTP 端点的路径、鉴权、限流与请求响应模型字段，附最小 curl 走查。
+description: 66 个 HTTP 端点的路径、鉴权、限流与请求响应模型字段，附最小 curl 走查。
 ---
 
 # HTTP 端点目录
@@ -14,8 +14,12 @@ description: 35 个 HTTP 端点的路径、鉴权、限流与请求响应模型�
   `admin` = `current_admin`，`superadmin` = `current_superadmin`。
 - `请求 → 响应` 列给模型名，字段说明在同名的模型小节里；`—` 表示该端点的请求或响应没有结构化 body。
 - `限流` 列的配额是 `app/config/settings.py` 的默认值，部署时用对应环境变量改，`0` 表示不限流。
+- 本页覆盖 66 个路由处理器：`app/api/*.py` 里的 65 个 `@router` 处理器，加上 fastapi-users 生成后保留的
+  `POST /api/auth/logout`。`GET /api/chat/runs` 与 `GET /api/chat/runs/active` 是同义路径，合并在同一行，
+  所以表内是 65 行方法/路径。
 - 全部路径以 `app/api/*.py` 里各 router 的 `prefix` 为准拼接：`/api/auth`、`/api`（chat 与 capabilities）、
-  `/api/sandbox`、`/api/sync`、`/api/admin`，以及不带前缀的运维端点。
+  `/api/attachments`、`/api/usage`、`/api/sandbox`、`/api/sync`、`/api/admin`（另含同前缀的
+  `/api/admin/system-config` 与 `/api/admin/tool-audit`），以及不带前缀的运维端点。
 - 非 production 环境可以打开 `/docs`、`/redoc`、`/openapi.json` 直接试（`ENABLE_API_DOCS` 控制，production 默认关闭）。
 
 ## 通用约定
@@ -50,12 +54,23 @@ SSE 对话是例外：HTTP 已经返回 200，失败在流里以 `{"type":"error
 
 | 桶 | 键 | 默认配额 | 端点 |
 | --- | --- | --- | --- |
-| 认证 | 来源 IP + 路径末段（login 与 register、reset-password、mfa/verify 各自分桶） | 10 / 分钟 | `POST /api/auth/login`、`POST /api/auth/register`、`POST /api/auth/reset-password`、`POST /api/auth/mfa/verify` |
-| 对话 | `user:<id>` | 30 / 分钟 | `POST /api/chat`、`POST /api/chat/title`、`POST /api/chat/suggestions` |
+| 认证 | `<路径末段>:<来源 IP>`（login、register、reset-password、mfa/verify 各自分桶；IPv6 按 /64 归并） | 10 / 分钟 | `POST /api/auth/login`、`POST /api/auth/register`、`POST /api/auth/reset-password`、`POST /api/auth/mfa/verify` |
+| 对话 | `chat:user:<id>` | 30 / 分钟 | `POST /api/chat`、`POST /api/chat/title`、`POST /api/chat/suggestions`、`POST /api/chat/runs`、`POST /api/chat/runs/{run_id}/cancel`、`POST /api/chat/runs/{run_id}/approvals` |
 | 改密 + step-up + MFA 管理 | `change-password:user:<id>`（共用同一桶） | 5 / 分钟 | `POST /api/auth/change-password`、`POST /api/auth/step-up`、`POST /api/auth/mfa/setup`、`POST /api/auth/mfa/confirm`、`POST /api/auth/mfa/disable` |
-| 同步 | `user:<id>` | 120 / 分钟 | `POST /api/sync/push`、`GET /api/sync/pull` |
+| 同步 | `sync:user:<id>` | 120 / 分钟 | `POST /api/sync/push`、`GET /api/sync/pull` |
+| 附件上传 | `attachment:user:<id>` | 30 / 分钟 | `POST /api/attachments` |
 
-被限流时返回 429，带四个响应头：
+另有两条独立的计数，不与上面五个桶共用配额：
+
+- 账号登录失败：`account:<user_id>`，`ACCOUNT_LOGIN_FAILURE_LIMIT_PER_HOUR`（默认 20，固定一小时窗口）。密码错误与
+  `mfa/verify` 验证码错误共用同一个桶；只在**失败分支**计数，正确密码/验证码永远能过。打满后响应不变
+  （登录仍是 400 `LOGIN_BAD_CREDENTIALS`、第二步仍是统一 401），只在日志与指标里多一条 `account_locked`。
+- 在途对话流：`{redis_key_prefix}:inflight:user:<user_id>`，单账号最多 3 条同时进行中的 SSE（`CHAT_MAX_INFLIGHT_STREAMS`），
+  超限 429、`Retry-After: 5`；只挂在 `POST /api/chat` 的非后台路径（灰度开关关闭时的默认同步流）。后台 run 不占
+  这个名额，改由「每用户一个在途 run」约束；其续看连接另按每个 run 的 `CHAT_BACKGROUND_RUN_MAX_FOLLOWERS`
+  （默认 3）限，超限同样 429。
+
+被限流时返回 429。速率桶的 429 带四个响应头（在途流与续看上限只保证 `Retry-After`）：
 
 ```text
 Retry-After: 12
@@ -239,6 +254,35 @@ X-RateLimit-Reset: 12
 | `prompt` | str（1..8000） | 是 | 首条用户提示词；纯空白会 422 |
 
 响应只有一个字段 `title`（str）。
+
+## attachments（`app/api/attachments.py`，prefix `/api/attachments`）
+
+| 方法 | 路径 | 鉴权 | 限流 | 请求 → 响应 | 说明 |
+| --- | --- | --- | --- | --- | --- |
+| POST | `/api/attachments?filename=...` | Cookie | 附件桶 | 原始字节 → 201 `AttachmentRead` | 请求体就是文件本身（不是 multipart）；`filename` 是必填查询参数（1..300 字符），只用于展示与判定类型；成功回 201 与附件元数据 |
+| GET | `/api/attachments/{attachment_id}` | Cookie | 无 | — → 文件字节 | 按 `(id, user_id)` 查；`Content-Disposition: inline`、`Cache-Control: private, max-age=3600`、`X-Content-Type-Options: nosniff`；不存在与不属于自己统一 404 |
+| DELETE | `/api/attachments/{attachment_id}` | Cookie | 无 | — → 204 | 删除元数据行并尽力删除对象；对象删除失败只记 warning，仍回 204；不存在与不属于自己统一 404 |
+
+请求头的 `Content-Type` 不参与判定：真正的类别由服务端按扩展名 + 魔数判定。图片只收 PNG/JPEG/GIF/WebP，
+文本收白名单扩展名且必须是 UTF-8。单文件上限图片默认 10 MB（`ATTACHMENT_MAX_BYTES`）、文本默认 256 KB
+（`ATTACHMENT_MAX_TEXT_BYTES`）；每用户默认 200 MB / 500 个（`ATTACHMENT_MAX_TOTAL_BYTES_PER_USER` /
+`ATTACHMENT_MAX_FILES_PER_USER`）。声明了 `Content-Length` 且超过图片/文本上限中较大者时，服务端不读 body 直接拒绝。
+上传按账号限流（`attachment:user:<id>`，设置项 `attachment_rate_limit_per_minute` / 环境变量
+`ATTACHMENT_RATE_LIMIT_PER_MINUTE`，默认 30/分钟）；下载与删除不限流。
+附件是用户私有的：三个端点都在 `current_active_user` 之下，所有查询都带 `user_id`，管理员也读不到别人的附件。
+
+错误：400 文件不合法（类型不支持、扩展名与内容不符、文本不是 UTF-8、空文件），404 附件不存在或不属于当前用户
+（下载时对象已从桶里丢失也是 404），409 用户附件配额超限（总字节或条数），413 单文件超限，503 对象存储未配置或不可用。
+
+### `AttachmentRead`
+
+| 字段 | 类型 | 含义 |
+| --- | --- | --- |
+| `id` | UUID | 附件主键；聊天消息里只按它引用 |
+| `name` | str | 清洗后的原始文件名 |
+| `content_type` | str | 服务端归一化后的 MIME（图片为实际类型，文本为 `text/plain`） |
+| `size` | int | 字节数 |
+| `kind` | str | `image` / `text` |
 
 ## capabilities（`app/api/capabilities.py`，prefix `/api`）
 
@@ -443,7 +487,7 @@ X-RateLimit-Reset: 12
 
 ## admin（`app/api/admin.py`，prefix `/api/admin`）
 
-整个 router 挂在 `current_admin` 上：未登录 401，`role < admin` 403。只有建号与改角色要求 `superadmin`。
+整个 router 挂在 `current_admin` 上：未登录 401，`role < admin` 403。只有建号、改角色与 `security` 组系统配置的写操作要求 `superadmin`。
 
 ### 提供商
 
@@ -474,7 +518,7 @@ X-RateLimit-Reset: 12
 | GET | `/api/admin/users` | admin | query → `UserPage` | 搜索 / 筛选 / 分页，见下方参数表 |
 | POST | `/api/admin/users` | superadmin | `AdminUserCreate` → 201 `UserAdminRead` | 只能建低于自身等级的 `user`/`admin`（`superadmin` 不可经 HTTP 授予）；邮箱冲突 409；密码不合规 400 |
 | DELETE | `/api/admin/users/{user_id}` | admin | — → 204 | 等级守卫与封禁对称（超管删同级、但非最后一个超管为例外，有原子守卫）；级联删全部关联数据、先回收沙箱、尽力删附件对象（沙箱产物留待桶生命周期）；不存在 404 |
-| POST | `/api/admin/users/{user_id}/reset-link` | admin | — → `PasswordResetLinkRead` | 签发一次性重置令牌（框架 JWT，默认 3600 秒）；已封禁账号 400，请先解封；令牌无消费页，管理员线下手动转交 |
+| POST | `/api/admin/users/{user_id}/reset-link` | admin | — → `PasswordResetLinkRead` | 签发一次性重置令牌（框架 JWT，默认 3600 秒）；已封禁账号 400，请先解封；管理员线下转交，用户在用户端重置密码页（`/reset-password?token=...`）凭令牌消费（见 `POST /api/auth/reset-password`） |
 | POST | `/api/admin/users/{user_id}/ban` | admin | — → `UserAdminRead` | 封自己、同级或超管都 400；连带删会话行并回收该用户沙箱机器 |
 | POST | `/api/admin/users/{user_id}/unban` | admin | — → `UserAdminRead` | 等级校验与封禁完全对称 |
 | PATCH | `/api/admin/users/{user_id}/role` | superadmin | `RoleUpdate` → `UserAdminRead` | 不能改自己、不能改已封禁账号、不能降级最后一个超管；成功后该用户全部会话失效 |
@@ -526,6 +570,55 @@ X-RateLimit-Reset: 12
 | `offset` | int（≥0） | 0 | 偏移 |
 
 响应 `AdminAuditPage` 的 `items` 每行含 `actor_user_id`、`actor_email`（落库时快照，操作者被删后仍在）、`action`、`target_type`、`target_id`、`changed_fields`（字段名数组）、`ip`（端点拿到的真实客户端地址，取不到为 `null`）与 `created_at`。守卫为 router 级 `current_admin`，与本组其他 GET 同级。
+
+### 系统配置
+
+| 方法 | 路径 | 鉴权 | 请求 → 响应 | 说明 |
+| --- | --- | --- | --- | --- |
+| GET | `/api/admin/system-config` | admin | — → `SystemConfigCatalog` | 返回固定分组（`model` / `limits` / `sandbox` / `integrations` / `security` / `observability`）与每项的当前值、默认值、来源和说明；读前做一次 15 秒 TTL 的机会式刷新，刷新失败仍回旧值 |
+| PUT | `/api/admin/system-config/{key}` | admin；`security` 组要求 superadmin | `SystemConfigUpdate` → `SystemConfigItem` | 写入数据库覆盖值，此后库是权威；key 大小写不敏感，未注册的 key 404；值不合法 422（`detail` 点名是哪一项、为什么）；`security` 组非超管 403「安全与权限配置仅超级管理员可修改」；成功落一条 `system_config.set` 审计，只记 key 名 |
+| DELETE | `/api/admin/system-config/{key}` | admin；`security` 组要求 superadmin | — → 204 | 删掉覆盖值，回到部署配置（`.env` 或代码默认）给的值；未注册的 key 404，`security` 组非超管 403 |
+
+`security` 组包含 `PERMISSION_CEILING` 与 `SESSION_LIFETIME_SECONDS`，所以把写权限收到 `superadmin`：普通 admin
+不该能单方面改客户端权限上界或登录态时长。读目录仍只要求 `admin`。
+
+### `SystemConfigUpdate`
+
+| 字段 | 类型 | 必填 | 含义 |
+| --- | --- | --- | --- |
+| `value` | str（≤8000） | 是 | 新值的文本形态：布尔写 `true`/`false`，枚举写取值，清单写原文，密钥写明文；服务端按该配置项的类型校验，失败 422 |
+
+### `SystemConfigItem`
+
+| 字段 | 类型 | 含义 |
+| --- | --- | --- |
+| `key` | str | 环境变量名，也是 URL 里的 key（如 `CHAT_RATE_LIMIT_PER_MINUTE`） |
+| `field` | str | 对应的 `Settings` 属性名（如 `chat_rate_limit_per_minute`） |
+| `label` | str | 后台展示名 |
+| `help` | str | 帮助文案，直接取 `Settings` 字段的 `description` |
+| `kind` | str | `int` / `float` / `bool` / `enum` / `str` / `secret` / `csv` |
+| `choices` | str[] | `enum` 类型的允许取值；其它类型为空数组 |
+| `value` | str \| bool \| int \| float \| null | 生效值本身（不是文本）；密钥项恒为 `null`，只给 `value_hint` |
+| `is_overridden` | bool | 是否有数据库覆盖值；`false` 表示用的是部署配置/代码默认 |
+| `source` | `"database"` \| `"default"` | 当前值来源：数据库覆盖值，或未覆盖的部署配置 |
+| `default_text` | str | 默认值的文本形态，供输入框展示 |
+| `is_secret` | bool | 是否密钥类配置 |
+| `value_hint` | str \| null | 密钥的掩码提示；非密钥为 `null` |
+| `minimum` / `maximum` | float \| null | 数值类配置的展示边界；不适用时为 `null`（最终校验仍以 `Settings` 的 `Field` 为准） |
+| `risk` | str | `normal` / `caution`；`caution` 是改动影响较大的项 |
+| `restart_required` | bool | 是否要重启才生效（装配期读取的项为 `true`） |
+| `updated_at` | datetime \| null | 覆盖值的写入时间；未覆盖为 `null` |
+| `updated_by` | str \| null | 进程内记录的最后修改人邮箱；`app_setting` 表没有操作人列，重启后为 `null`，真实审计看 `admin_audit` |
+
+### `SystemConfigGroup` / `SystemConfigCatalog`
+
+| 模型 | 字段 | 类型 | 含义 |
+| --- | --- | --- | --- |
+| `SystemConfigGroup` | `key` | str | 分组键，见上面的固定分组列表 |
+| `SystemConfigGroup` | `label` | str | 分组展示名 |
+| `SystemConfigGroup` | `description` | str | 这一组改了会影响什么 |
+| `SystemConfigGroup` | `items` | `SystemConfigItem[]` | 组内配置项 |
+| `SystemConfigCatalog` | `groups` | `SystemConfigGroup[]` | 全部固定分组，顺序即后台展示顺序 |
 
 ### `ProviderCreate`
 
@@ -727,15 +820,17 @@ curl -s -b cookie.txt 'http://127.0.0.1:8000/api/sync/pull?cursor=v1:0'
 ## 相关源码
 
 - `app/api/auth.py` — 认证端点、注册开关、改密限流
+- `app/api/attachments.py` — 聊天附件上传、下载与删除
 - `app/api/chat.py` — 模型列表、SSE 对话、模型与思考等级校验
 - `app/api/capabilities.py` — 能力探针
 - `app/api/usage.py` — 本人用量（`/api/usage/me`）；全站汇总在 `app/api/admin.py`
 - `app/api/sandbox.py` — 心跳、状态、产物、命令历史、立即导出、活文件列表与下载
 - `app/api/sync.py` — push / pull 与游标错误映射
-- `app/api/admin.py` — 提供商、模型、用户、角色
+- `app/api/admin.py` — 提供商、模型、用户、角色、系统配置
 - `app/api/ops.py` — 健康检查与指标
 - `app/api/rate_limit.py` — 限流器与 429 响应头
 - `app/schemas/` — 上面全部请求/响应模型
 - `app/services/auth.py` — `current_active_user` / `current_admin` / `current_superadmin`
 - `app/server.py` — router 装配、OpenAPI 与公开端点集合
 - `app/config/settings.py` — 限流配额、同步上限、cookie 名的默认值
+- `app/config/system_config.py` — 系统配置注册表、分组与取值校验

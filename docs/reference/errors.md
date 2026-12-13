@@ -54,9 +54,11 @@ description: 按来源分组的错误目录：触发条件、状态码、错误�
 | 触发条件 | 状态码 | 错误标识（`detail`） | 处理 | 依据 |
 | --- | --- | --- | --- | --- |
 | 请求体超过 `MAX_REQUEST_BODY_BYTES` | 413 | `请求体过大，已拒绝` | 分批发送；附件单个上传，不要塞进聊天请求体 | `app/middleware.py:35-47`、`app/middleware.py:50-98` |
-| 单个附件超过图片/文本上限 | 413 | `文件超过上限 …` / `图片超过上限 …` | 压缩图片或拆分文本后再上传 | `app/api/attachments.py:73-90` |
-| 附件类型不支持 / 内容与扩展名不符 / 文本不是 UTF-8 | 400 | 具体到文件类型的说明 | 换 PNG/JPEG/GIF/WebP 图片或 UTF-8 文本 | `app/services/attachments/validators.py` |
-| 附件总容量或条数超配额 | 409 | `附件总容量已达上限（200 MB）…` | 删除不再需要的附件，或调高配额 | `app/services/attachments/service.py:_enforce_quota` |
+| 单个附件超过图片/文本上限 | 413 | `文件超过上限 …` / `图片超过上限 …` | 压缩图片或拆分文本后再上传 | `app/services/attachments/service.py:104-111`、`app/api/attachments.py:112-135` |
+| 附件类型不支持 / 内容与扩展名不符 / 文本不是 UTF-8 | 400 | 具体到文件类型的说明 | 换 PNG/JPEG/GIF/WebP 图片或 UTF-8 文本 | `app/services/attachments/validators.py:116-183`、`app/api/attachments.py:138-139` |
+| 附件总容量或条数超配额 | 409 | `附件数量已达上限（500 个）…` / `附件总容量已达上限（200 MB）…` | 删除不再需要的附件，或调高配额 | `app/services/attachments/service.py:166-186`、`app/api/attachments.py:136-137` |
+| 附件不存在、不属于当前用户，或对象已丢失 | 404 | `附件不存在` / `附件不存在或已失效，请重新上传。` | 刷新列表或重新上传；不要复用别人的附件 id | `app/api/attachments.py:175-189`、`app/api/attachments.py:225-227` |
+| 对象存储未配置或不可用 | 503 | `附件存储暂不可用…` | 查对象存储配置与服务健康 | `app/api/attachments.py:140-151`、`app/api/attachments.py:190-195` |
 | 请求体不满足 Pydantic 模型（含历史顺序、长度、审批形状） | 422 | `detail` 是逐字段数组（`loc` / `msg` / `type`） | 按 `loc` 指到的字段改请求 | `app/schemas/chat.py` |
 | 显式传了 `model` 但不在启用列表里 | 400 | `模型 {model} 不在可用模型列表中，请从模型列表中选择。` | 刷新 `/api/models` 后重选 | `app/api/chat.py:93-95` |
 | 请求的思考等级不在该模型声明的等级内 | 400 | `模型 {key} 不支持思考等级 {effort}，可选等级：<列表>。` | 从列表里选，或不传该字段 | `app/api/chat.py:103-118` |
@@ -82,21 +84,33 @@ description: 按来源分组的错误目录：触发条件、状态码、错误�
 | 触发条件 | 状态码 | 错误标识 | 处理 | 依据 |
 | --- | --- | --- | --- | --- |
 | 某个桶超过每分钟配额 | 429 | `请求过于频繁，请在 {N} 秒后重试` | 等到 `Retry-After` 秒后再发，不要盲目重试 | `app/api/rate_limit.py:66-83` |
+| 单账号同时进行中的非后台 SSE 超过 3 条 | 429 | `同时进行的对话太多（上限 3 条），请等当前回答结束后再试` | 等当前回答结束再发；`Retry-After` 为 5 秒 | `app/services/rate_limit/inflight.py:147-167`、`app/api/chat.py:436-442` |
 | Redis 不可用且 `RATE_LIMIT_ON_REDIS_ERROR=fail_closed` | 429 | 同上，`N` 取整个窗口（60 秒） | 修 Redis；这是配置选定的「牺牲可用性换确定性」 | `app/services/rate_limit/limiter.py:175-186` |
 
 429 一定带 `Retry-After`（向上取整、最小 1 秒）；调用方显式传了配额时还带`X-RateLimit-Limit`、`X-RateLimit-Remaining: 0`、`X-RateLimit-Reset`（`app/api/rate_limit.py:66-83`）。
 这几个头由 `app/server.py` 的 `expose_headers` 放行，否则浏览器读不到。
 
-四个桶互相独立，配额配成 `0` 表示该桶关闭（依赖仍然生效，登录要求不会因此消失）：
+五个速率桶互相独立，配额配成 `0` 表示该桶关闭（依赖仍然生效，登录要求不会因此消失）：
 
 | 桶 | 键 | 配额字段 | 端点 |
 | --- | --- | --- | --- |
-| 认证 | `来源 IP` + 路径末段 | `auth_rate_limit_per_minute` | `/api/auth/login`、`/api/auth/register` |
-| 对话 | `user:<id>` | `chat_rate_limit_per_minute` | `/api/chat`、`/api/chat/title` |
-| 改密 | `user:<id>` | `change_password_rate_limit_per_minute` | `/api/auth/change-password` |
-| 同步 | `user:<id>` | `sync_rate_limit_per_minute` | `/api/sync/*` |
+| 认证 | `<路径末段>:<来源 IP>`（IPv6 按 /64 归并） | `auth_rate_limit_per_minute` | `/api/auth/login`、`/api/auth/register`、`/api/auth/reset-password`、`/api/auth/mfa/verify` |
+| 对话 | `chat:user:<id>` | `chat_rate_limit_per_minute` | `/api/chat`、`/api/chat/title`、`/api/chat/suggestions`、`/api/chat/runs` 的发起 / 取消 / 审批 |
+| 改密 + step-up + MFA 管理 | `change-password:user:<id>` | `change_password_rate_limit_per_minute` | `/api/auth/change-password`、`/api/auth/step-up`、`/api/auth/mfa/setup`、`/api/auth/mfa/confirm`、`/api/auth/mfa/disable` |
+| 同步 | `sync:user:<id>` | `sync_rate_limit_per_minute` | `/api/sync/push`、`/api/sync/pull` |
+| 附件上传 | `attachment:user:<id>` | `attachment_rate_limit_per_minute` | `POST /api/attachments` |
 
 认证桶按 IP 而不是账号，是因为登录前没有账号身份；反向代理下如果没同时配`TRUSTED_PROXY_HEADERS` 与 `TRUSTED_PROXY_IPS`，所有请求会被算成同一个来源，全站共享配额（`app/server.py:_warn_if_auth_rate_limit_is_global`）。
+
+另有一个**账号登录失败计数**，它不是速率桶、也不返回 429：键是 `account:<user_id>`，配额字段
+`account_login_failure_limit_per_hour`（默认 20，固定 3600 秒窗口）。密码错误与 `mfa/verify` 的验证码错误共用它；
+计数发生在凭据/验证码校验失败之后，所以**正确密码永远能登录**，被限制的只是继续猜。打满后响应形状不变
+（登录仍是 400 `LOGIN_BAD_CREDENTIALS`，第二步仍是统一 401），只在日志与指标里多一条 `account_locked`。
+未知邮箱没有账号 id 可计，只记 `unknown_email`。依据：`app/services/auth.py:166-186`、`292-351`。
+
+后台 run 的续看连接还有一条每 run 的并发上限（`CHAT_BACKGROUND_RUN_MAX_FOLLOWERS`，默认 3）：超过时
+`GET /api/chat/runs/{run_id}/events` 回 429 `观看连接过多（上限 3 条）…`，与上面的账号在途流名额分开计数
+（`app/api/chat_runs.py:309-319`、`app/services/chat_run_service.py:233-234`）。
 
 ## 模型网关
 

@@ -40,6 +40,7 @@ HttpOnly Cookie 会话。这页给的是接口面的契约与约定：路径、�
 | --- | --- | --- | --- |
 | POST | `/api/attachments?filename=…` | Cookie | 请求体是文件原始字节，`Content-Type` 为声明类型；返回 `{id, name, content_type, size, kind}` |
 | GET | `/api/attachments/{id}` | Cookie | 按 `(id, user_id)` 鉴权后代理原件；支持图片与文本预览、`Cache-Control: private` |
+| DELETE | `/api/attachments/{id}` | Cookie | 删除自己的附件并释放配额；不存在与不属于自己统一 404，对象删除失败仍回 204 |
 
 上传限制：图片 PNG/JPEG/GIF/WebP ≤ `ATTACHMENT_MAX_BYTES`（默认 10 MB），文本
 txt/md/markdown/csv/json/log/yml/yaml/xml/tsv/py/ts/tsx/js/jsx/mjs/cjs/go/rs/java/c/h/
@@ -130,13 +131,20 @@ cpp/cc/hpp/cs/rb/php/swift/kt/kts/scala/sql/sh/bash/zsh/toml/ini/cfg/conf/vue
 
 | 桶 | 键 | 默认配额 | 端点 |
 | --- | --- | --- | --- |
-| 认证 | 来源 IP + 路径末段（login 与 register 分桶） | 10 / 分钟 | `/api/auth/login`、`/register` |
-| 对话 | `user:<id>` | 30 / 分钟 | `/api/chat`、`/api/chat/title` |
-| 改密 | `user:<id>` | 5 / 分钟 | `/api/auth/change-password` |
-| 同步 | `user:<id>` | 120 / 分钟 | `/api/sync/*` |
+| 认证 | `<路径末段>:<来源 IP>`（login / register / reset-password / mfa/verify 各自分桶） | 10 / 分钟 | `/api/auth/login`、`/api/auth/register`、`/api/auth/reset-password`、`/api/auth/mfa/verify` |
+| 对话 | `chat:user:<id>` | 30 / 分钟 | `/api/chat`、`/api/chat/title`、`/api/chat/suggestions`、`/api/chat/runs` 的发起 / 取消 / 审批 |
+| 改密 + step-up + MFA 管理 | `change-password:user:<id>` | 5 / 分钟 | `/api/auth/change-password`、`/api/auth/step-up`、`/api/auth/mfa/setup`、`/api/auth/mfa/confirm`、`/api/auth/mfa/disable` |
+| 同步 | `sync:user:<id>` | 120 / 分钟 | `/api/sync/push`、`/api/sync/pull` |
+| 附件上传 | `attachment:user:<id>` | 30 / 分钟 | `POST /api/attachments` |
 
 配额为 0 表示不限流，但依赖仍然生效：声明了 `current_active_user` 的限流函数在配额为 0 时
 提前 return，登录要求依然成立。
+
+另有两个不与这五个桶共用配额的计数：账号登录失败按 `account:<id>` 计（`ACCOUNT_LOGIN_FAILURE_LIMIT_PER_HOUR`
+默认 20/小时，只在失败分支累加，正确密码不被挡，响应仍是 400/401 而不是 429）；`POST /api/chat` 的非后台
+同步流还有单账号同时进行中的上限 3 条（`CHAT_MAX_INFLIGHT_STREAMS`，超限 429 + `Retry-After: 5`；后台 run
+不占这个名额，改由每用户一个在途 run 约束），后台 run 的续看连接另按每个 run 的
+`CHAT_BACKGROUND_RUN_MAX_FOLLOWERS` 限。
 
 计数存储默认 Redis（跨实例共享配额），Lua 脚本在同一脚本里完成「裁剪 + 计数 + 过期」。
 Redis 不可用时按 `RATE_LIMIT_ON_REDIS_ERROR` 处置：`local_fallback`（默认，退到进程内计数）、

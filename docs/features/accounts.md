@@ -63,16 +63,19 @@ description: fastapi-users 的 HttpOnly Cookie 会话、三档 RBAC 边界、限
 
 ## 限流
 
-| 端点 | 维度 | 配置项 | 默认 |
+| 桶 / 端点 | 键 | 配置项 | 默认 |
 | --- | --- | --- | --- |
-| 注册、登录、重置密码消费、MFA 第二步（`mfa/verify`） | 来源 IP（按路径末段分桶，各自计数） | `AUTH_RATE_LIMIT_PER_MINUTE` | 10 |
-| 对话（`/api/chat`、`/api/chat/title` 共用一个桶） | 账号 | `CHAT_RATE_LIMIT_PER_MINUTE` | 30 |
-| 跨设备同步（push + pull 共用一个桶） | 账号 | `SYNC_RATE_LIMIT_PER_MINUTE` | 120 |
-| 改密码、step-up、MFA 管理（setup/confirm/disable，共用一桶） | 账号 | `CHANGE_PASSWORD_RATE_LIMIT_PER_MINUTE` | 5 |
+| 注册、登录、重置密码消费、MFA 第二步（`mfa/verify`） | `<路径末段>:<来源 IP>`（按路径末段分桶，各自计数） | `AUTH_RATE_LIMIT_PER_MINUTE` | 10 / 分钟 |
+| 对话（`/api/chat`、`/api/chat/title`、`/api/chat/suggestions`、后台 run 发起/取消/审批共用一个桶） | `chat:user:<id>` | `CHAT_RATE_LIMIT_PER_MINUTE` | 30 / 分钟 |
+| 跨设备同步（push + pull 共用一个桶） | `sync:user:<id>` | `SYNC_RATE_LIMIT_PER_MINUTE` | 120 / 分钟 |
+| 改密码、step-up、MFA 管理（setup/confirm/disable，共用一桶） | `change-password:user:<id>` | `CHANGE_PASSWORD_RATE_LIMIT_PER_MINUTE` | 5 / 分钟 |
+| 附件上传（`POST /api/attachments`，下载与删除不限流） | `attachment:user:<id>` | `ATTACHMENT_RATE_LIMIT_PER_MINUTE` | 30 / 分钟 |
 
-四项都是 `ge=0`，配成 0 表示关掉该桶（不是「一律拒绝」）；窗口固定 60 秒。登出不在限流范围内——它既不是暴力破解目标，被限流还会让人连登出都做不了。
+五项都是 `ge=0`，配成 0 表示关掉该桶（不是「一律拒绝」）；窗口固定 60 秒。登出不在限流范围内——它既不是暴力破解目标，被限流还会让人连登出都做不了。
 
-认证按 IP、对话与同步按账号，是因为攻击面不同：暴力破解与批量注册的目标是常量账号，所以按来源 IP；对话消耗上游额度，同步只消耗本机数据库，两者分开才不会被互相拖累。认证端点还按路径末段分桶（`login` 与 `register` 各自一个），共用一桶时有人在同一 NAT 出口猛试密码会把正常注册一起打掉。
+另有两个独立计数：账号登录失败按 `account:<user_id>`、`ACCOUNT_LOGIN_FAILURE_LIMIT_PER_HOUR` 默认 20 次/小时（固定 3600 秒窗口；密码错误与 `mfa/verify` 验证码错误共用，只在失败分支累加，正确密码永远能过，响应不变、不返回 429）；`POST /api/chat` 的非后台同步流单账号同时最多 3 条（`CHAT_MAX_INFLIGHT_STREAMS`，超限 429 + `Retry-After: 5`；后台 run 不占该名额，改由每用户一个在途 run 约束），后台 run 的续看连接另按每个 run 的 `CHAT_BACKGROUND_RUN_MAX_FOLLOWERS` 限。
+
+认证按 IP，对话、同步与附件上传按账号，是因为攻击面不同：暴力破解与批量注册的目标是常量账号，所以按来源 IP；对话消耗上游额度，同步只消耗本机数据库，两者分开才不会被互相拖累。附件上传也按账号计数，否则一次脚本循环就能把桶刷满。认证端点还按路径末段分桶（`login`、`register`、`reset-password`、`mfa/verify` 各自一个），共用一桶时有人在同一 NAT 出口猛试密码会把正常注册一起打掉。
 
 IP 取值只采信受信代理标头：直连对端必须落在 `TRUSTED_PROXY_IPS` 里才读 `X-Forwarded-For`，且从右往左跳过受信代理。IPv6 按 `/64` 归并，否则一个订阅的地址轮换就能绕过限流。限流响应带 `Retry-After`，Redis 不可用时按 `RATE_LIMIT_ON_REDIS_ERROR` 的三种模式降级。
 
