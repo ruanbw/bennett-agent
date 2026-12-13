@@ -4,6 +4,7 @@ import { TRANSPORT_INCOMPLETE, type ChatEvent } from '../types'
 import { CONNECT_TIMEOUT_MESSAGE } from './api'
 import { API_BASE_URL } from './constants'
 import { IDLE_TIMEOUT_MS, MAX_FRAME_CHARS, PRE_HEADER_TIMEOUT_MS, streamChat } from './chat-transport'
+import { describeConnectionFailure } from './connection-failure'
 
 const encoder = new TextEncoder()
 
@@ -698,6 +699,37 @@ describe('错误响应', () => {
     stubFetch({ ok: false, status: 429, headers: { 'Retry-After': '17' } })
 
     await expect(drain()).rejects.toMatchObject({ status: 429, retryAfterSeconds: 17 })
+  })
+
+  it('429 月度预算拒绝原样透传后端 detail（含预算数字），不合成限流秒数，上层判不可重试', async () => {
+    const detail = '本月 token 用量已达上限（预算 100000），请联系管理员调整额度或下月再试。'
+    // 即使响应带 Retry-After 也不得按限流合成/冷却：等几秒不会恢复预算
+    errorResponse(429, async () => ({ detail }), { 'Retry-After': '17' })
+
+    let caught: unknown
+    try {
+      await drain()
+    } catch (error) {
+      caught = error
+    }
+
+    expect(caught).toMatchObject({ status: 429, detail, retryAfterSeconds: null })
+    expect((caught as Error).message).toBe(`HTTP 429: ${detail}`)
+    // 上层分类口径：同月内重试同一请求结果不变，与 401/其它 4xx 一样不给重试按钮
+    expect(describeConnectionFailure(caught)).toEqual({ message: detail, retryable: false })
+  })
+
+  it('429 普通限流 detail 仍合成既有限流提示（含 Retry-After 秒数），不透传后端文案', async () => {
+    errorResponse(429, async () => ({ detail: '请求过于频繁，请在 17 秒后重试' }), { 'Retry-After': '17' })
+
+    await expect(drain()).rejects.toThrow('HTTP 429: 请求过于频繁，请 17 秒后重试')
+  })
+
+  it('429 detail 只是近似预算文案（不含完整锚点）时不误判，仍合成限流提示', async () => {
+    // 锚点要求「本月 token 用量已达上限」整段；缺 `token` 的近似说法不算预算拒绝
+    errorResponse(429, async () => ({ detail: '本月用量已达上限，请稍后重试' }), { 'Retry-After': '17' })
+
+    await expect(drain()).rejects.toThrow('HTTP 429: 请求过于频繁，请 17 秒后重试')
   })
 
   it('422 把具体超限字段带进错误信息', async () => {

@@ -19,6 +19,13 @@ describe('describeConnectionFailure', () => {
     expect(failure.message).toBe('请求过于频繁，请 17 秒后重试');
   });
 
+  it('429 月度预算拒绝原样给后端文案，但不给重试（同月内重试结果不变）', () => {
+    const detail = '本月 token 用量已达上限（预算 100000），请联系管理员调整额度或下月再试。';
+    const failure = describeConnectionFailure(new ChatRequestError(429, detail));
+
+    expect(failure).toEqual({ message: detail, retryable: false });
+  });
+
   it('4xx 是请求本身的问题：给详情但不再给重试承诺', () => {
     const failure = describeConnectionFailure(new ChatRequestError(422, '对话历史总长度超出上限 400000 字符'));
 

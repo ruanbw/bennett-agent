@@ -9,7 +9,7 @@
  * 错误名与文案；文案匹配只作为兜底（各浏览器的 fetch 拒绝信息并不统一）。
  */
 
-import { ChatRequestError } from './chat-request-error';
+import { ChatRequestError, isMonthlyBudgetDetail } from './chat-request-error';
 
 export interface ConnectionFailure {
   /** 面向用户的中文说明。 */
@@ -47,6 +47,11 @@ function describeStatus(status: number, error: unknown): ConnectionFailure {
   const detail = error instanceof ChatRequestError ? error.detail : null;
 
   if (status === 429) {
+    // 月度预算拒绝与限流同码不同义：预算调整/下月前重试同一请求结果不变，
+    // 与 401、其它 4xx 同口径不给重试；锚点见 chat-request-error.ts。
+    if (isMonthlyBudgetDetail(detail)) {
+      return { message: detail, retryable: false };
+    }
     // 对话接口把「等几秒」写进了 detail；Retry-After 解析不出时退回「稍后」
     return { message: detail ?? '请求过于频繁，请稍后重试', retryable: true };
   }

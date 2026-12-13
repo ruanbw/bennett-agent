@@ -9,7 +9,7 @@
 import { TRANSPORT_INCOMPLETE, type ChatEvent, type TransportIncompleteEvent } from '../types';
 import { apiFetch, readErrorDetail } from './api';
 import type { ContextToolCall } from './chat-persistence';
-import { ChatRequestError } from './chat-request-error';
+import { ChatRequestError, isMonthlyBudgetDetail } from './chat-request-error';
 import { parseRetryAfterSeconds } from './retry-after';
 import { isSessionIdSendable } from './session-id';
 
@@ -344,9 +344,17 @@ async function* parseEventStream(
  *
  * 429 单独处理：限流是**有恢复时间**的失败，用户需要知道等多久（后端在
  * `Retry-After` 里给了秒数），而不是一句「HTTP 错误: 429」。
+ *
+ * 例外是月度预算拒绝（后端同样走 429）：等几秒不会恢复，必须原样透传后端
+ * detail 并留空 `Retry-After` 秒数，否则会被合成成限流提示、上层还会换算出
+ * 冷却时刻。判别锚点见 `chat-request-error.ts` 的 `MONTHLY_BUDGET_DETAIL_ANCHOR`。
  */
 async function requestError(response: Response): Promise<ChatRequestError> {
   if (response.status === 429) {
+    const detail = await readErrorDetail(response);
+    if (isMonthlyBudgetDetail(detail)) {
+      return new ChatRequestError(response.status, detail);
+    }
     const seconds = parseRetryAfterSeconds(response.headers.get('Retry-After'));
     const message =
       seconds === null ? '请求过于频繁，请稍后重试' : `请求过于频繁，请 ${seconds} 秒后重试`;
