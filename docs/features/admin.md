@@ -37,6 +37,7 @@ description: 独立管理后台：提供商与模型 CRUD、同步与设默认�
 | 封禁 / 解封普通用户 | — | 是 | 是 |
 | 封禁 / 解封同级管理员 | — | — | 是 |
 | 改别人角色 | — | — | 是 |
+| 查看管理动作审计 | — | 是 | 是 |
 
 前后端各有一道闸：前端按 `role` 决定按钮是否可用，后端按 `role` 决定请求是否放行。**前端的隐藏只是体验，后端的 403 才是边界**——绕过前端直接打接口，后端照样拦。
 
@@ -61,6 +62,7 @@ description: 独立管理后台：提供商与模型 CRUD、同步与设默认�
 | `POST /api/admin/users/{id}/ban` | 封禁用户 | admin | 200 | 400 不能封自己 / 400 不能封同级 / 404 |
 | `POST /api/admin/users/{id}/unban` | 解封用户 | admin | 200 | 400 不能解封同级 / 404 |
 | `PATCH /api/admin/users/{id}/role` | 设置角色 | superadmin | 200 | 400 不能改自己 / 400 已封禁 / 400 不能降级最后一个超管 / 404 |
+| `GET /api/admin/audit` | 分页查询管理动作审计 | admin | 200 | — |
 
 几个刻意的状态码选择：
 
@@ -121,6 +123,20 @@ description: 独立管理后台：提供商与模型 CRUD、同步与设默认�
 
 会话侧同样立即：`role` 每次请求都从库里读出，升降级后刷新页面即生效，不需要重新登录；改角色与封禁会额外删掉全部会话，让旧 token 立刻不可用。
 
+## 管理动作审计
+
+成功的**管理写操作**在既有文本日志之外双写一行结构化审计（`admin_audit` 表），用 `GET /api/admin/audit` 分页查询（最新在前，`limit`/`offset`，可选按 `action`、`target_type`、`actor_user_id` 与时间窗 `start`/`end` 过滤；`total` 是筛选后总数，与用户列表同口径）。权限跟随整组 router 的 `current_admin`——admin 与 superadmin 都可看，不单独升到 superadmin。
+
+| 覆盖范围 | `action` 形状 | actor 来源 | `changed_fields` |
+| --- | --- | --- | --- |
+| 提供商/模型写路径（建/改/删、同步、批量启停、手动添加） | `provider.create`、`model.update`、`provider.sync` 等 | 服务层带到的操作者 UUID（端点传的 `admin.id`）；环境变量引导/脚本无操作者时为 NULL | 字段名数组，如 `["api_key", "base_url"]`、`["enabled"]` |
+| 封禁 / 解封 / 改角色 | `user.ban`、`user.unban`、`user.role` | admin 的 id + 邮箱快照 | `["is_active"]` / `["role"]` |
+| 系统配置修改（PUT） | `system_config.set` | admin 的 id + 邮箱快照 | `[配置 key]`，如 `["CHAT_RATE_LIMIT_PER_MINUTE"]` |
+
+契约与既有文本日志一致：**只记 who/what/when 与字段名，绝不记值**——密钥、密码、配置原文任何值都不进审计表的任何列；`changed_fields` 里出现 `api_key` 只说明「凭据被动过」，不含凭据本身。`actor_email` 是落库时的快照，操作者账号被删后（外键 `ON DELETE SET NULL`）审计行不消失、邮箱仍可读。`ip` 只存端点层拿到的真实客户端地址（目前仅系统配置 PUT 的端点带 `Request`，其余路径取不到就为 NULL，不伪造）。
+
+落库是 best-effort（独立 session、失败只记日志，`CancelledError` 除外上抛，与用量账本同一契约）：审计写失败不会让已成功的管理操作失败，既有文本日志也照常保留。工具调用、沙箱命令的审计不在这张表（各有 `sandbox_command` 等既有记录）。
+
 ## 密钥在界面上的样子
 
 API Key 不回显。列表里只给掩码 `api_key_hint`（`sk-…xxxx`；长度不超过 8 的打成 `••••`）。编辑表单里的密钥输入框留空表示「保持不变」，显式勾选清除才写 `api_key=""`。
@@ -131,6 +147,7 @@ API Key 不回显。列表里只给掩码 `api_key_hint`（`sk-…xxxx`；长度
 - `app/services/model_service/provider_sync.py` — 提供商 / 模型的写用例与上游同步
 - `app/services/model_service/provider_repo.py` — 行级读写
 - `app/services/auth.py` — `current_admin` / `current_superadmin` 守卫
+- `app/services/admin_audit.py`、`app/db/models/audit.py` — 管理动作审计落库（含 `admin_audit` 表定义）与分页查询
 - `admin-frontend/src/routes/_authenticated/route.tsx` — 四态登录守卫
 - `admin-frontend/src/features/providers/` — 提供商与模型管理
 - `admin-frontend/src/features/accounts/` — 用户搜索、封禁与改角色

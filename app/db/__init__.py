@@ -32,6 +32,7 @@ from app.db.maintenance import (
     run_tombstone_sweeper,
 )
 from app.db.models.attachment import Attachment
+from app.db.models.audit import AdminAudit
 from app.db.models.provider import AppSetting, ModelProvider, ProviderModel
 from app.db.models.sandbox import SandboxCommand, SandboxLease  # noqa: F401
 from app.db.models.sync import Conversation, Message, SyncCounter
@@ -53,6 +54,7 @@ from app.db.session_cache import (
 __all__ = [
     "DATABASE_URL",
     "AccessToken",
+    "AdminAudit",
     "AppSetting",
     "Attachment",
     "Base",

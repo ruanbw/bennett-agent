@@ -15,6 +15,7 @@ from sqlalchemy.exc import IntegrityError
 
 from app.config import settings
 from app.db import ModelProvider, ProviderModel, async_session_maker
+from app.services.admin_audit import record_admin_audit
 from app.services.http_client import get_http_client
 from app.services.model_service import provider_repo
 from app.services.model_service.errors import (
@@ -195,7 +196,7 @@ def _set_fields(passed: dict[str, object]) -> list[str]:
     return [name for name, value in passed.items() if value is not _UNSET and value not in (None, "", [], {})]
 
 
-def _log_provider_write(
+async def _log_provider_write(
     action: str,
     *,
     target: str,
@@ -208,6 +209,13 @@ def _log_provider_write(
     只记**字段名**，绝不记值：`changed=api_key` 说明凭据被动过，但日志本身不能出现凭据
     （日志会进文件与采集管道，比数据库更容易被顺手翻看）。`actor=-` 表示不是管理后台发起的
     （环境变量引导、脚本、内部调用）——这类调用也要留痕，否则「凭据被换过」无法界定时间窗。
+
+    文本日志之外同一调用点双写结构化审计行（`admin_audit`，best-effort，见
+    `app/services/admin_audit.py`）：本函数是全部 provider/model 写路径的共同审计点，
+    在这里落库只用改这一处。无 `actor` 时两列（id/邮箱快照）落 NULL；本路径只带得到
+    actor 的 UUID（无邮箱、无客户端 IP），故 `actor_email`/`ip` 为 NULL，不伪造。
+    `action` 在表里拼成 `<target>.<action>`（如 `provider.create`、`model.update`、
+    `provider.sync`、`provider_models.update`），`changed` 即字段名数组原样落库。
     """
     logger.info(
         "provider_write action=%s target=%s id=%s actor=%s changed=%s",
@@ -216,6 +224,14 @@ def _log_provider_write(
         target_id,
         "-" if actor is None else actor,
         ",".join(changed) if changed else "-",
+    )
+    await record_admin_audit(
+        actor,
+        None,
+        f"{target}.{action}",
+        target,
+        target_id,
+        changed,
     )
 
 
@@ -299,7 +315,7 @@ async def create_provider(
             # 理论上不可能（刚提交完）；用 assert 会被 `python -O` 删掉，错误点被推到调用方。
             raise ProviderFetchError("创建提供商后无法重新读取，请重试")
 
-    _log_provider_write(
+    await _log_provider_write(
         "create",
         target="provider",
         target_id=loaded.id,
@@ -373,7 +389,7 @@ async def update_provider(
         # 就配置过的旧库在删光提供商后重启会被环境变量重新引导出一条「默认网关」。
         await provider_repo.mark_registry_initialized(session)
         await session.commit()
-        _log_provider_write(
+        await _log_provider_write(
             "update",
             target="provider",
             target_id=provider_id,
@@ -411,7 +427,7 @@ async def delete_provider(provider_id: uuid.UUID, *, actor: uuid.UUID | None = N
             return False
         await provider_repo.mark_registry_initialized(session)
         await session.commit()
-    _log_provider_write("delete", target="provider", target_id=provider_id, actor=actor, changed=[])
+    await _log_provider_write("delete", target="provider", target_id=provider_id, actor=actor, changed=[])
     return True
 
 
@@ -469,7 +485,7 @@ async def create_provider_model(
             await session.rollback()
             logger.warning("添加模型撞唯一约束（可能是并发添加同一模型）: provider=%s model=%s", provider_id, cleaned)
             raise DuplicateModelError(cleaned) from exc
-        _log_provider_write(
+        await _log_provider_write(
             "create",
             target="model",
             target_id=model.id,
@@ -541,7 +557,7 @@ async def update_provider_model(
             model.is_default = False
 
         await session.commit()
-        _log_provider_write(
+        await _log_provider_write(
             "update",
             target="model",
             target_id=model_uuid,
@@ -576,7 +592,7 @@ async def set_provider_models_enabled(
     async with async_session_maker() as session:
         updated = await provider_repo.set_models_enabled(session, provider_id, enabled=enabled)
         await session.commit()
-        _log_provider_write(
+        await _log_provider_write(
             "update",
             target="provider_models",
             target_id=provider_id,
@@ -593,7 +609,7 @@ async def delete_provider_model(model_uuid: uuid.UUID, *, actor: uuid.UUID | Non
         if not await provider_repo.delete_model(session, model_uuid):
             return False
         await session.commit()
-    _log_provider_write("delete", target="model", target_id=model_uuid, actor=actor, changed=[])
+    await _log_provider_write("delete", target="model", target_id=model_uuid, actor=actor, changed=[])
     return True
 
 
@@ -814,7 +830,7 @@ async def sync_provider_models(
         updated,
     )
     # 同步拿不到操作者身份就只能回答「模型清单被改过」，回答不了「谁改的」；计数在上面那条日志里。
-    _log_provider_write(
+    await _log_provider_write(
         "sync",
         target="provider",
         target_id=provider_id,
@@ -904,6 +920,22 @@ async def seed_default_provider() -> bool:
         )
         await provider_repo.mark_registry_initialized(session)
         await session.commit()
+        seeded_provider_id = provider.id
 
     logger.info("已从环境变量引导默认模型提供商: base_url=%s model=%s", base_url, model_id)
+    # 环境变量引导没有操作者：审计行 actor 两列落 NULL 照样留痕（见 `_log_provider_write`），
+    # 否则库里第一条提供商（可能带环境变量里的凭据）的来历只在启动日志里看得到。
+    await _log_provider_write(
+        "create",
+        target="provider",
+        target_id=seeded_provider_id,
+        actor=None,
+        changed=_set_fields(
+            {
+                "name": DEFAULT_PROVIDER_NAME,
+                "base_url": base_url,
+                "api_key": settings.litellm_api_key,
+            }
+        ),
+    )
     return True

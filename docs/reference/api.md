@@ -444,6 +444,25 @@ X-RateLimit-Reset: 12
 | POST | `/api/admin/mcp/test` | admin | `McpTestRequest` → `McpTestResult` | 单个 streamable HTTP MCP server 连通性探测（3 秒超时，纯探测不落库、不触发重发现）；目标被出站守卫拒 400；连接失败/超时 200 + `ok=false`；`stdio:` 型在 schema 层拒绝（422） |
 
 `McpTestRequest` 只有一个字段 `url`（str，≤500）：streamable HTTP 地址，必须以 `http://` 或 `https://` 开头，多传字段 422。`McpTestResult` 四个字段：`ok`（bool）、`tool_count`（int，上游工具总数，失败 0）、`tools`（str[]，前 100 个工具名）、`error`（str \| null，失败时的类别短语，不含上游原文或 URL 凭据）。
+### 管理动作审计
+
+| 方法 | 路径 | 鉴权 | 请求 → 响应 | 说明 |
+| --- | --- | --- | --- | --- |
+| GET | `/api/admin/audit` | admin | query → `AdminAuditPage` | 分页查询 `admin_audit` 表（最新在前）：provider/model 写、封禁/解封/改角色、系统配置 PUT 成功时各落一行；`changed_fields` 只含字段名、不含值 |
+
+`GET /api/admin/audit` 的查询参数（`total` 是筛选后总数）：
+
+| 参数 | 类型 | 默认 | 含义 |
+| --- | --- | --- | --- |
+| `action` | str \| null（≤64） | 无 | 按动作精确筛选，如 `user.ban`、`provider.create`、`system_config.set` |
+| `target_type` | str \| null（≤64） | 无 | 按目标类型筛选，如 `user`、`provider`、`model`、`system_config` |
+| `actor_user_id` | UUID \| null | 无 | 按操作者筛选；环境变量引导/脚本等无操作者的行此列为 NULL |
+| `start` | datetime \| null | 无 | 时间窗起点（含） |
+| `end` | datetime \| null | 无 | 时间窗终点（不含，半开区间 `[start, end)`） |
+| `limit` | int（1..200） | 50 | 每页条数 |
+| `offset` | int（≥0） | 0 | 偏移 |
+
+响应 `AdminAuditPage` 的 `items` 每行含 `actor_user_id`、`actor_email`（落库时快照，操作者被删后仍在）、`action`、`target_type`、`target_id`、`changed_fields`（字段名数组）、`ip`（端点拿到的真实客户端地址，取不到为 `null`）与 `created_at`。守卫为 router 级 `current_admin`，与本组其他 GET 同级。
 
 ### `ProviderCreate`
 

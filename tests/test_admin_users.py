@@ -75,8 +75,10 @@ def make_user(role: str = "user", *, active: bool = True, user_id: uuid.UUID | N
 
 @pytest.fixture(autouse=True)
 def _stubs(monkeypatch):
-    """两个副作用都换成桩：一个删会话、一个拆机器，都不该在单测里真的发生。"""
-    calls: dict[str, list[uuid.UUID]] = {"tokens": [], "leases": []}
+    """副作用都换成桩：删会话、拆机器都不该在单测里真的发生；审计落库同理
+    （`record_admin_audit` 是 best-effort 真落库，不桩就会去连本机 Postgres）。
+    审计行的字段/端点接线断言在 `tests/test_admin_audit.py`，这里只保证零基础设施。"""
+    calls: dict[str, Any] = {"tokens": [], "leases": [], "audit": []}
 
     async def fake_delete_tokens(user_id: uuid.UUID) -> int:
         calls["tokens"].append(user_id)
@@ -86,8 +88,12 @@ def _stubs(monkeypatch):
         calls["leases"].append(user_id)
         return 0
 
+    async def fake_record_admin_audit(*args: Any, **kwargs: Any) -> None:
+        calls["audit"].append((args, kwargs))
+
     monkeypatch.setattr(admin_api, "delete_user_access_tokens", fake_delete_tokens)
     monkeypatch.setattr("app.services.sandbox.reaper.destroy_leases_for_user", fake_destroy_leases)
+    monkeypatch.setattr(admin_api.admin_audit, "record_admin_audit", fake_record_admin_audit)
     return calls
 
 
@@ -312,19 +318,23 @@ async def test_security_group_config_requires_superadmin(monkeypatch):
 
     with pytest.raises(HTTPException) as exc:
         await admin_api.update_system_config(
-            "PERMISSION_CEILING", payload, admin=admin, session=cast(Any, _FakeSession(None))
+            "PERMISSION_CEILING", payload, cast(Any, None), admin=admin, session=cast(Any, _FakeSession(None))
         )
     assert exc.value.status_code == 403
     assert calls == []
 
     # 安全组之外的项不受影响（例如限流配额仍由 admin 维护）
     await admin_api.update_system_config(
-        "CHAT_RATE_LIMIT_PER_MINUTE", SystemConfigUpdate(value="30"), admin=admin, session=cast(Any, _FakeSession(None))
+        "CHAT_RATE_LIMIT_PER_MINUTE",
+        SystemConfigUpdate(value="30"),
+        cast(Any, None),
+        admin=admin,
+        session=cast(Any, _FakeSession(None)),
     )
     assert calls == ["CHAT_RATE_LIMIT_PER_MINUTE"]
 
     # superadmin 可以改安全组
     await admin_api.update_system_config(
-        "PERMISSION_CEILING", payload, admin=superadmin, session=cast(Any, _FakeSession(None))
+        "PERMISSION_CEILING", payload, cast(Any, None), admin=superadmin, session=cast(Any, _FakeSession(None))
     )
     assert calls == ["CHAT_RATE_LIMIT_PER_MINUTE", "PERMISSION_CEILING"]

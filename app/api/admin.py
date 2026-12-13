@@ -7,9 +7,10 @@ import asyncio
 import logging
 import uuid
 from dataclasses import replace
+from datetime import datetime
 from typing import Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from sqlalchemy import func, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -17,6 +18,8 @@ from app.config.system_config import GROUP_ORDER, SPEC_BY_KEY, SPECS, SettingSpe
 from app.db import User, delete_user_access_tokens, get_async_session
 from app.roles import Role
 from app.schemas.admin import (
+    AdminAuditPage,
+    AdminAuditRead,
     McpTestRequest,
     McpTestResult,
     ModelBulkResult,
@@ -45,7 +48,7 @@ from app.schemas.usage import (
     ModelUsageBreakdown,
     UserUsageBreakdown,
 )
-from app.services import model_service, system_config_service, usage_ledger
+from app.services import admin_audit, model_service, system_config_service, usage_ledger
 from app.services.auth import apply_role, current_admin, current_superadmin, role_assignment
 from app.services.model_service import (
     ApiKeyRequiredError,
@@ -64,6 +67,17 @@ router = APIRouter(
     tags=["admin"],
     dependencies=[Depends(current_admin)],
 )
+
+
+def _client_ip(request: Request) -> str | None:
+    """端点层拿到的真实客户端地址；没有 client（如单测直调传 None）就 None，不伪造。
+
+    截到 `admin_audit.ip` 的列宽（64）：超长值宁可截断也不要让审计 insert 因长度失败——
+    审计是 best-effort，截断比整行丢失好，但正常 IP 远短于此。
+    """
+    client = getattr(request, "client", None) if request else None
+    host = getattr(client, "host", None) if client else None
+    return str(host)[:64] if host else None
 
 
 def _provider_read(provider) -> ProviderRead:  # noqa: ANN001 - ORM 对象，避免在这里引入导入环
@@ -441,6 +455,9 @@ async def ban_user(
     except Exception:  # noqa: BLE001 - 不影响封禁结果
         logger.warning("封禁用户后回收沙箱失败: id=%s", target.id, exc_info=True)
     logger.info("封禁用户: id=%s 已失效会话=%d", target.id, removed)
+    # 结构化审计与上面的文本日志双写：只记字段名（is_active），不记封禁原因等值；
+    # 本端点没有 Request 参数，ip 落 NULL（只有 system-config 的 PUT 从端点取真实地址）。
+    await admin_audit.record_admin_audit(admin.id, admin.email, "user.ban", "user", user_id, ["is_active"])
     return _user_read(target)
 
 
@@ -464,6 +481,7 @@ async def unban_user(
 
     target.is_active = True
     await session.commit()
+    await admin_audit.record_admin_audit(admin.id, admin.email, "user.unban", "user", user_id, ["is_active"])
     return _user_read(target)
 
 
@@ -541,6 +559,8 @@ async def set_user_role(
         admin.id,
         removed,
     )
+    # 只记字段名 role，不记新旧角色值（与文本日志同一契约）；同角色幂等早返回不写审计（没有发生变更）。
+    await admin_audit.record_admin_audit(admin.id, admin.email, "user.role", "user", user_id, ["role"])
     return _user_read(target)
 
 
@@ -597,6 +617,56 @@ async def usage_summary(
 
 
 # ---------------------------------------------------------------------
+# 管理动作审计（admin_audit 表：成功的管理写操作双写落库，见 services/admin_audit.py）
+# ---------------------------------------------------------------------
+@router.get("/audit", response_model=AdminAuditPage, summary="查询管理动作审计")
+async def list_admin_audit(
+    action: str | None = Query(None, max_length=64, description="按动作筛选，如 user.ban、provider.create"),
+    target_type: str | None = Query(
+        None, max_length=64, description="按目标类型筛选，如 user、provider、system_config"
+    ),
+    actor_user_id: uuid.UUID | None = Query(None, description="按操作者用户 id 筛选"),  # noqa: B008
+    start: datetime | None = Query(None, description="时间窗起点（该时刻起，含）"),  # noqa: B008
+    end: datetime | None = Query(None, description="时间窗终点（该时刻止，不含；半开区间）"),  # noqa: B008
+    limit: int = Query(50, ge=1, le=200),
+    offset: int = Query(0, ge=0),
+    session: AsyncSession = Depends(get_async_session),  # noqa: B008
+):
+    """分页列出管理审计行（最新在前）。权限与本 router 其他 GET 一致：router 级 `current_admin`
+    守卫（未登录 401、role < admin 403），不自升 superadmin——审计的敏感度由整组后台的
+    进入门槛兜底，与提供商密钥掩码等 GET 同级。"""
+    rows, total = await admin_audit.list_admin_audit(
+        session,
+        limit=limit,
+        offset=offset,
+        action=action,
+        target_type=target_type,
+        actor_user_id=actor_user_id,
+        start=start,
+        end=end,
+    )
+    return AdminAuditPage(
+        items=[
+            AdminAuditRead(
+                id=row.id,
+                actor_user_id=row.actor_user_id,
+                actor_email=row.actor_email,
+                action=row.action,
+                target_type=row.target_type,
+                target_id=row.target_id,
+                changed_fields=list(row.changed_fields or []),
+                ip=row.ip,
+                created_at=row.created_at,
+            )
+            for row in rows
+        ],
+        total=total,
+        limit=limit,
+        offset=offset,
+    )
+
+
+# ---------------------------------------------------------------------
 # 系统配置（运行期可调项：定义在代码里，值在 `app_setting`）
 # ---------------------------------------------------------------------
 def _config_item(spec: SettingSpec) -> SystemConfigItem:
@@ -648,6 +718,7 @@ async def list_system_config():
 async def update_system_config(
     key: str,
     payload: SystemConfigUpdate,
+    request: Request,
     admin: User = Depends(current_admin),  # noqa: B008
     session: AsyncSession = Depends(get_async_session),  # noqa: B008
 ):
@@ -662,6 +733,16 @@ async def update_system_config(
         record = await system_config_service.set_value(session, spec.key, payload.value, admin.email)
     except SystemConfigError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from None
+    # 只记配置 key（字段名），绝不记新值原文：密钥类配置的原文进了可查询的审计表等于二次泄露。
+    await admin_audit.record_admin_audit(
+        admin.id,
+        admin.email,
+        "system_config.set",
+        "system_config",
+        spec.key,
+        [spec.key],
+        ip=_client_ip(request),
+    )
     return SystemConfigItem(**record)
 
 

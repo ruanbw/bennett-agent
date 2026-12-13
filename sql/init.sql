@@ -212,6 +212,27 @@ CREATE INDEX IF NOT EXISTS ix_usage_ledger_user_created ON usage_ledger (user_id
 -- 管理端按月汇总的形状：created_at 定窗口、model 做分组键（见 app/api/admin.py）
 CREATE INDEX IF NOT EXISTS ix_usage_ledger_created_model ON usage_ledger (created_at, model);
 
+-- 管理动作的结构化审计：只记 who/what/when 与字段名，绝不记值——延续 provider_write
+-- 文本日志「值不进日志」的契约，否则密钥/配置原文会进这张可查询的表。
+-- actor_user_id 可空（环境变量引导/脚本等无 actor 的写入也要留痕）；ON DELETE SET NULL
+-- 让被删用户的历史管理动作不消失，actor_email 快照在 actor 被删后仍可读。
+-- target_id 转字符串存：兼容 UUID（provider/model/user）与配置 key（system_config）。
+-- changed_fields 只存字段名数组；ip 只存端点拿到的真实客户端地址，取不到为 NULL。
+-- 列与 app/db/models/audit.py 逐字一致。
+CREATE TABLE IF NOT EXISTS admin_audit (
+    id             BIGSERIAL   NOT NULL PRIMARY KEY,
+    actor_user_id  UUID        REFERENCES "user" (id) ON DELETE SET NULL,
+    actor_email    VARCHAR(320),
+    action         VARCHAR(64) NOT NULL,
+    target_type    VARCHAR(64) NOT NULL,
+    target_id      VARCHAR(128),
+    changed_fields JSONB       NOT NULL DEFAULT '[]'::jsonb,
+    ip             VARCHAR(64),
+    created_at     TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS ix_admin_audit_created_at ON admin_audit (created_at);
+CREATE INDEX IF NOT EXISTS ix_admin_audit_actor_created ON admin_audit (actor_user_id, created_at);
+
 -- ---------------------------------------------------------------------------
 -- 开发默认账号：建表即存在，不用再跑 scripts/seed_admin.py
 -- ---------------------------------------------------------------------------

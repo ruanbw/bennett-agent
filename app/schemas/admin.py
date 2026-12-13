@@ -58,7 +58,7 @@ RESERVED_HEADERS = frozenset(
 )
 
 #: 控制字符（含 CR/LF/TAB 与控制台转义序列）。它能伪造一整行日志：这些名字会进 `provider_sync`
-#: 的文本日志，而日志正是目前唯一的管理动作审计证据。
+#: 的文本日志与 `admin_audit` 表（结构化审计只存字段名，字段名本身被污染同样有害）。
 CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f]")
 
 
@@ -405,6 +405,32 @@ class RoleUpdate(BaseModel):
 
 class UserPage(BaseModel):
     items: list[UserAdminRead]
+    total: int
+    limit: int
+    offset: int
+
+
+class AdminAuditRead(BaseModel):
+    """`GET /api/admin/audit` 的一行：一次成功的管理写操作。
+
+    `actor_email` 是落库时的快照，操作者账号被删后仍可读；`changed_fields` 只含
+    字段名（如 `api_key`、`role`），绝不含值。无操作者身份的写入（环境变量引导/
+    脚本）`actor_user_id`/`actor_email` 为 None。
+    """
+
+    id: int
+    actor_user_id: uuid.UUID | None = None
+    actor_email: str | None = None
+    action: str
+    target_type: str
+    target_id: str | None = None
+    changed_fields: list[str] = []
+    ip: str | None = None
+    created_at: datetime
+
+
+class AdminAuditPage(BaseModel):
+    items: list[AdminAuditRead]
     total: int
     limit: int
     offset: int
