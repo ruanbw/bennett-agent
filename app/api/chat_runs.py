@@ -340,8 +340,8 @@ async def follow_run_events(
                 ):
                     return
                 # 进程内滞留面：executor 所在进程已死而行卡在 running 时，这里会一直等到客户端
-                # 断开——启动清扫（`sweep_orphaned_runs_on_startup`，单进程假设）只在下次启动时把
-                # 残留判 failed；常驻判死 + worker 存活键仍是后续演进（设计 §5.5）。
+                # 断开——启动清扫（`sweep_orphaned_runs_on_startup`）按 worker 存活键判死，但只在
+                # 下次启动时跑；常驻判死循环仍是后续演进（设计 §5.5）。
                 await asyncio.sleep(runs.FOLLOW_POLL_INTERVAL_SECONDS)
         finally:
             try:

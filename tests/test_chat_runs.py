@@ -873,7 +873,15 @@ def test_init_sql_and_migration_define_same_chat_run_shape():
 # ---------------------------------------------------------------------
 # 二期：取消全链路（DB 意图 + 分片检查点生效）、CAS 定序、启动清扫、回收排除
 # ---------------------------------------------------------------------
-async def _seed_run_row(factory, user_id, state, *, deadline_at=None, updated_at=None):  # noqa: ANN001
+async def _seed_run_row(  # noqa: ANN001
+    factory,
+    user_id,
+    state,
+    *,
+    deadline_at=None,
+    updated_at=None,
+    worker_id="deadhost:4242",
+):
     """直接插一行指定状态的 run（绕过建行+起任务），供清扫/排除用例摆残留行。"""
     now = runs._now()
     row = ChatRun(
@@ -886,7 +894,7 @@ async def _seed_run_row(factory, user_id, state, *, deadline_at=None, updated_at
         model="test/model",
         client_message_id=None,
         deadline_at=deadline_at or (now + runs.timedelta(hours=1)),
-        worker_id="deadhost:4242",
+        worker_id=worker_id,
         created_at=now,
         updated_at=updated_at or now,
     )
@@ -1037,7 +1045,7 @@ async def test_cancel_vs_approval_cas_winner_decides(db_factory, monkeypatch):
 
 
 async def test_startup_sweep_fails_orphans_and_respects_paused_window(db_factory, monkeypatch):
-    """启动清扫：残留 queued/running/waiting 判 failed/worker_restarted（单进程假设）；
+    """启动清扫：worker_id 存在但存活键已消失的 queued/running/waiting 判 failed/worker_restarted；
     paused 只按既有机会式口径处理（过回执窗判 failed/approval_expired、窗内不碰）；终态不碰；幂等。"""
     monkeypatch.setattr(settings, "approval_token_ttl_seconds", 60)
     now = runs._now()
@@ -1082,6 +1090,101 @@ async def test_startup_sweep_fails_orphans_and_respects_paused_window(db_factory
     assert await runs.events_length(seeded["paused_stale"]) == 0
     # 幂等：再扫一轮不重复计数
     assert await runs.sweep_orphaned_runs_on_startup() == 0
+
+
+async def test_startup_sweep_skips_run_of_live_worker(db_factory):
+    """别的 worker 的 running 行 + 存活键还在：多实例下这是活任务，绝不能判 failed。"""
+    live_worker = "livehost:1111"
+    await get_redis().set(runs.worker_key(live_worker), "1", ex=runs.WORKER_KEY_TTL_SECONDS)
+    user_id = uuid.uuid4()
+    await _seed_user(db_factory, user_id)
+    run_id = await _seed_run_row(db_factory, user_id, "running", worker_id=live_worker)
+
+    assert await runs.sweep_orphaned_runs_on_startup() == 0
+    current = await runs.get_owned_run(run_id, user_id)
+    assert current.state == "running"
+    assert current.error_code is None
+
+
+async def test_startup_sweep_fails_run_of_dead_worker(db_factory):
+    """别的 worker 的 running 行 + 存活键已过期：进程已死，判 failed 并补终态事件。"""
+    dead_worker = "deadhost:2222"
+    user_id = uuid.uuid4()
+    await _seed_user(db_factory, user_id)
+    run_id = await _seed_run_row(db_factory, user_id, "running", worker_id=dead_worker)
+    assert await get_redis().exists(runs.worker_key(dead_worker)) == 0
+
+    assert await runs.sweep_orphaned_runs_on_startup() == 1
+    current = await runs.get_owned_run(run_id, user_id)
+    assert current.state == "failed"
+    assert current.error_code == "worker_restarted"
+    assert await runs.events_length(run_id) == 1
+
+
+async def test_startup_sweep_grace_window_for_rows_without_worker_id(db_factory):
+    """worker_id 为空的老行：宽限内不碰（可能刚建 queued 行），超过 2×键 TTL 才判 failed。"""
+    moment = runs._now()
+    fresh_user, stale_user = uuid.uuid4(), uuid.uuid4()
+    await _seed_user(db_factory, fresh_user)
+    await _seed_user(db_factory, stale_user)
+    fresh_id = await _seed_run_row(
+        db_factory,
+        fresh_user,
+        "running",
+        worker_id="",
+        updated_at=moment - runs.timedelta(seconds=1),
+    )
+    stale_id = await _seed_run_row(
+        db_factory,
+        stale_user,
+        "running",
+        worker_id=None,
+        updated_at=moment - runs.timedelta(seconds=runs.ORPHAN_RUN_GRACE_SECONDS + 1),
+    )
+
+    assert await runs.sweep_orphaned_runs_on_startup(now=moment) == 1
+    assert (await runs.get_owned_run(fresh_id, fresh_user)).state == "running"
+    stale = await runs.get_owned_run(stale_id, stale_user)
+    assert stale.state == "failed"
+    assert stale.error_code == "worker_restarted"
+    assert await runs.events_length(stale_id) == 1
+
+
+async def test_startup_sweep_never_touches_own_worker_rows(db_factory):
+    """本 worker 的行即使存活键还没写上也不清扫：锁住「清扫不杀本进程」的不变量。
+
+    启动清扫在接客前跑、正常不会遇到这种行；显式排除是为了未来加常驻清扫时不用重写判定。
+    """
+    own_worker = runs.current_worker_id()
+    assert await get_redis().exists(runs.worker_key(own_worker)) == 0
+    user_id = uuid.uuid4()
+    await _seed_user(db_factory, user_id)
+    run_id = await _seed_run_row(db_factory, user_id, "running", worker_id=own_worker)
+
+    assert await runs.sweep_orphaned_runs_on_startup() == 0
+    assert (await runs.get_owned_run(run_id, user_id)).state == "running"
+
+
+async def test_worker_heartbeat_writes_liveness_key_and_stops(db_factory):
+    """心跳任务立即写键（值=过期时刻、TTL=3×间隔），stop 置位后不等满间隔就退出。"""
+    stop = asyncio.Event()
+    task = asyncio.create_task(runs.run_worker_heartbeat(stop, interval_seconds=0.05))
+    try:
+        key = runs.worker_key(runs.current_worker_id())
+        for _ in range(200):
+            if await get_redis().exists(key):
+                break
+            await asyncio.sleep(0.01)
+        else:
+            raise AssertionError("心跳未在期限内写出 worker 存活键")
+        ttl = int(await get_redis().ttl(key))
+        assert 0 < ttl <= runs.WORKER_KEY_TTL_SECONDS
+        raw = await get_redis().get(key)
+        assert isinstance(raw, bytes) and int(raw) > 0
+    finally:
+        stop.set()
+        await asyncio.wait_for(task, timeout=2)
+    assert task.done() and not task.cancelled()
 
 
 async def test_startup_sweep_wrapper_failure_does_not_block_startup(monkeypatch):

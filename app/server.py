@@ -41,6 +41,7 @@ from app.middleware import MaxBodySizeMiddleware, OriginGuardMiddleware, Securit
 from app.observability import HttpMetricsMiddleware, RequestContextMiddleware
 from app.prompts import prompt_manager
 from app.services.agent_factory import aclose_agent_clients
+from app.services.chat_run_service import run_worker_heartbeat, write_worker_heartbeat
 from app.services.http_client import close_http_client
 from app.services.model_service import seed_default_provider
 from app.services.redis_client import close_redis
@@ -188,14 +189,24 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     await _cleanup_expired_sessions_on_startup()
     await _sweep_sync_tombstones_on_startup()
     await _sweep_unused_attachments_on_startup()
-    # 残留后台 run 清扫放在其它启动清理之后、开始接客之前：此刻本进程还没起过任何 segment
-    # 任务，行上停在非终态的只能是上一进程的残留（单进程假设见清扫函数）；放后面也是因为
+    # 残留后台 run 清扫放在其它启动清理之后、开始接客之前：清扫按 worker 存活键判死，此刻
+    # 本进程还没起过任何 segment 任务，不存误杀自己的窗口（见清扫函数）；放后面也是因为
     # 它读的回执窗设置可能已被上面的系统配置加载覆盖。
     await _sweep_orphaned_chat_runs_on_startup()
     _warn_if_auth_rate_limit_is_global()
     await _warn_if_provider_keys_are_undecryptable()
     await _ensure_object_storage()
     await _discover_mcp_tools()
+
+    # 后台 run 的 worker 存活键：别的实例的启动清扫靠它区分「这个 worker 还在跑」与「进程已死」。
+    # 先同步写第一拍再起循环：保证本进程开始接客前键已经在 Redis 里，不被别的实例的启动清扫
+    # 误判。心跳在接客后一直续着（uvicorn --workers N 下每个进程各有一份，键名含 host:pid）；
+    # 与下面几个常驻任务同一套停机顺序：先置 stop，再等它退出。
+    await write_worker_heartbeat()
+    stop_chat_run_heartbeat = asyncio.Event()
+    chat_run_heartbeat_task = asyncio.create_task(
+        run_worker_heartbeat(stop_chat_run_heartbeat), name="chat-run-worker-heartbeat"
+    )
 
     # 回收循环必须挂在 lifespan 里，而不是只挂在 `main.py`：以 `uvicorn app.server:app`
     # 直启时（文档里存在这条路径）没有任何进程回收，租约停在 ready 且 provider_ref 指向
@@ -242,6 +253,13 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         stop_attachments.set()
         # 配置刷新最多是一次单表读，同样等不到就取消：停机期间不值得为它多等一秒。
         stop_config.set()
+        # 心跳只是一次 SET；置 stop 后它会在下一拍立刻退出，不等满一个间隔。键本身不删，
+        # 留一个 TTL 的缓冲给还在这台实例上收尾的 run（见 run_worker_heartbeat）。
+        stop_chat_run_heartbeat.set()
+        try:
+            await asyncio.wait_for(chat_run_heartbeat_task, timeout=5)
+        except (asyncio.TimeoutError, asyncio.CancelledError):
+            chat_run_heartbeat_task.cancel()
         try:
             await asyncio.wait_for(config_task, timeout=5)
         except (asyncio.TimeoutError, asyncio.CancelledError):

@@ -6,8 +6,9 @@
 迁移走条件 UPDATE），事件面在 Redis List，任一进程的续看端点都能按 seq 读到同一份日志。
 
 二期已落地：取消全链路（DB `cancel_requested_at` 权威 + Redis 提示键 + executor 分片检查点生效）、
-启动清扫残留非终态 run。仍未做（见各 TODO）：worker 存活键 + 常驻清扫循环（本批清扫按单进程假设，
-见 `sweep_orphaned_runs_on_startup`）、续看 pub/sub 唤醒（跟随轮询维持）。
+worker 存活键 + 按存活判定的启动清扫（见 `run_worker_heartbeat` /
+`sweep_orphaned_runs_on_startup`）。仍未做（见各 TODO）：常驻清扫循环、续看 pub/sub 唤醒
+（跟随轮询维持）。
 """
 
 from __future__ import annotations
@@ -68,6 +69,18 @@ LAST_SEQ_FLUSH_INTERVAL_SECONDS = 1.0
 #: 续看端点单次 LRANGE 的条数上限：一次读太多会把一整个长回答塞进内存一口气下发，
 #: 分批读、循环继续即可，游标语义不受影响。
 FOLLOW_READ_BATCH_EVENTS = 500
+
+#: worker 存活键的心跳间隔（秒）。键 TTL = 3×本值：一次写失败/事件循环短暂卡顿不会让键提前
+#: 消失，连续失联超过一个 TTL 才判死。取 10s 的取舍：N 个 worker 每分钟 6N 次 SET，对 Redis
+#: 是可忽略的写放大；而 worker 死后残留 run 最多滞留一个 TTL（30s）就会被下一次启动清扫看到，
+#: 用户不会在重启后长时间看到一个永远 running 的旧 run。再短只是线性放大写、收益是秒级延迟。
+WORKER_HEARTBEAT_INTERVAL_SECONDS = 10.0
+#: 存活键 TTL：3 个心跳周期。最后一次成功写入后键还能活三拍，容忍偶发写失败与调度抖动。
+WORKER_KEY_TTL_SECONDS = int(WORKER_HEARTBEAT_INTERVAL_SECONDS * 3)
+#: 无 `worker_id` 老行的清扫宽限：2×键 TTL。老版本没有心跳可查，只能按 `updated_at` 判残留；
+#: 宽限要覆盖「别的实例刚建好 queued 行、还没写 worker_id」的窗口，同时不能让真正的残留久留。
+#: 有 `worker_id` 的行不看这个宽限——存活键缺失就是死的，长工具执行期间 `updated_at` 不动也不误判。
+ORPHAN_RUN_GRACE_SECONDS = WORKER_KEY_TTL_SECONDS * 2
 
 #: `stream_chat_events` 审批验签失败分支的文案前缀（chat_service.py 验签失败处）。
 #: 一期 executor 靠它识别「这不是真失败、是回执过期/被用」：段内权威验签失败时 run 回到
@@ -179,6 +192,21 @@ def _worker_id() -> str:
     return f"{socket.gethostname()}:{os.getpid()}"[:64]
 
 
+#: 本进程的稳定标识：首次使用时生成并缓存。不能放模块导入期——`uvicorn --workers N` 的
+#: fork 模式下子进程会继承父进程导入过的模块，缓存成父进程的 pid 会让所有 worker 共用一个 id
+#: （心跳互相续命、清扫排除自己时连别人的行一起排除）。lifespan 在子进程里起心跳，第一次
+#: 调用就发生在正确的进程上下文里；之后所有写入与判定都取同一个值。
+_WORKER_ID: str | None = None
+
+
+def current_worker_id() -> str:
+    """取本进程 worker id（首次调用时生成并缓存）。"""
+    global _WORKER_ID
+    if _WORKER_ID is None:
+        _WORKER_ID = _worker_id()
+    return _WORKER_ID
+
+
 # ---------------------------------------------------------------------
 # Redis 事件日志（设计 §3.3）：List，seq 从 1 起等于下标 +1，单生产者 RPUSH
 # ---------------------------------------------------------------------
@@ -199,6 +227,58 @@ def cancel_key(run_id: str) -> str:
     「提交之后再唤醒」同序（`sync_service` 先例）。
     """
     return f"{settings.redis_key_prefix}:chat_run:{run_id}:cancel"
+
+
+def worker_key(worker_id: str) -> str:
+    """worker 存活键：`{prefix}:chat_run:worker:<worker_id>`，值 = 过期时刻（epoch 秒），TTL 见上。
+
+    按进程而不是按 run 建键（设计 §5.5 原文是按 run）：一个 worker 可能同时只有一个 run
+    （每用户一个在途），但它会连续跑多个 run，按进程建键的心跳写入量与 run 数无关，且清扫只
+    关心「这个 worker 还活着吗」，不需要知道具体是哪个 run 的心跳。
+    """
+    return f"{settings.redis_key_prefix}:chat_run:worker:{worker_id}"
+
+
+async def write_worker_heartbeat() -> None:
+    """写一拍本进程存活键（best-effort）：值 = 过期时刻（epoch 秒），TTL = 3×间隔。
+
+    单独暴露给 lifespan 在起任务前同步写一次：`create_task` 只登记协程，若不先写，理论上存在
+    「本进程已开始接客、存活键还没写上」的窄窗口，别的实例恰好启动清扫就会把刚起的 run 判死。
+    写失败只告警：循环会在下一拍重试，键会晚到而不是让启动失败。
+    """
+    worker_id = current_worker_id()
+    try:
+        await get_redis().set(
+            worker_key(worker_id),
+            str(int(_now().timestamp()) + WORKER_KEY_TTL_SECONDS),
+            ex=WORKER_KEY_TTL_SECONDS,
+        )
+    except Exception:  # noqa: BLE001 - 心跳是存活提示层，写失败不应阻断启动或让循环退出
+        warn_throttled("chat_run_worker_heartbeat", f"worker {worker_id} 心跳写入失败")
+
+
+async def run_worker_heartbeat(
+    stop: asyncio.Event,
+    *,
+    interval_seconds: float = WORKER_HEARTBEAT_INTERVAL_SECONDS,
+) -> None:
+    """常驻心跳：每 `interval_seconds` 写一次本进程存活键，`stop` 置位后退。
+
+    循环先写再等，启动时立即发第一拍；写失败只告警并继续下一拍，最后一个成功写入的键在 TTL
+    内仍然有效。优雅停机不主动删键：留一个 TTL 的缓冲，让正在收尾的 run 不被别的实例的
+    下一次启动清扫立刻判死；键过期后由未来的启动清扫兜底（常驻清扫循环未做，取舍见
+    `sweep_orphaned_runs_on_startup` 的 docstring）。
+    """
+    worker_id = current_worker_id()
+    logger.info("后台 run worker 心跳启动（worker=%s 间隔=%ss）", worker_id, interval_seconds)
+    while not stop.is_set():
+        await write_worker_heartbeat()
+        try:
+            # 与 reaper/tombstone 同写法：wait_for 让停机信号立刻打断睡眠，不用等满一个间隔。
+            await asyncio.wait_for(stop.wait(), timeout=interval_seconds)
+        except asyncio.TimeoutError:
+            continue
+    logger.info("后台 run worker 心跳已停止（worker=%s）", worker_id)
 
 
 def _events_ttl_seconds(deadline_at: datetime, *, now: datetime) -> int:
@@ -451,25 +531,53 @@ async def request_cancel(run_id: str, user_id: uuid.UUID) -> RunSnapshot:
 cancel_run = request_cancel
 
 
+async def _worker_is_alive(worker_id: str) -> bool | None:
+    """查 worker 存活键：True=键在，False=键已过期，None=Redis 读失败（不能证明死亡）。
+
+    读失败按「未知」处理而不是「死」：清扫是维护动作，宁可漏扫一轮（残留行下次启动或未来的
+    常驻循环再收）也不能因为 Redis 瞬时故障把别的实例正在跑的 run 判失败。
+    """
+    try:
+        return bool(await get_redis().exists(worker_key(worker_id)))
+    except Exception:  # noqa: BLE001 - 见 docstring：无法证明死亡时保守跳过
+        warn_throttled("chat_run_worker_liveness", f"worker {worker_id} 存活键读取失败，本轮不判死")
+        return None
+
+
 async def sweep_orphaned_runs_on_startup(*, now: datetime | None = None) -> int:
-    """启动清扫：上次进程已死的 executor 留下的非终态 run 在启动时判终态（本批范围，设计 §5.5/§6 的简化落法）。
+    """启动清扫：按 worker 存活键判死上次进程留下的非终态 run（设计 §5.5 的启动一次落法）。
 
-    **单进程假设（已知多 worker 缺陷，写明不假装解决）**：判死依据是「本次启动的这个进程
-    在 yield 之前还没有起过任何 segment 任务，所以行上还停在 `running`/`waiting_approval`/
-    `queued` 的必是上一进程的残留」——多 worker 部署下每个进程启动都跑这一次清扫，会把别进程
-    正在跑的 run 误判 `failed`。设计 §5.5 的正解是 worker 存活键（Redis 短 TTL）+ 常驻清扫循环
-    按存活宽限判死，那是后续演进；§6.1 一期 segment 由受请求进程执行的口径下，本批先按单进程
-    落启动清扫并声明这条假设。CAS（`WHERE id=? AND state=<读到的值>`）保证清扫与原 executor
-    真活着的收尾之间只有一个赢家，手慢的一方按 rowcount 停手。
+    非 `paused` 行的判定（先取 `state IN (queued, running, waiting_approval, paused)`，再逐行）：
 
-    `paused` 不走上一条：它按既有机会式口径处置（与 `_fail_stale_paused` 同一回执窗、同一
+    - `worker_id == 本进程`：跳过。启动清扫在接客前跑，此刻本进程还没有任何 segment 任务，
+      正常不会有这种行；显式排除是为了锁住「清扫永远不杀本 worker」这条不变量，未来若加
+      常驻清扫也不用重写判定；
+    - `worker_id` 为空（老版本/刚建好、还没起 segment）：没有心跳可查，只按 `updated_at`
+      宽限判——早于 `ORPHAN_RUN_GRACE_SECONDS`（2×键 TTL）才视为残留，宽限内可能是别的实例
+      刚建好 `queued` 行、马上要写 worker_id；
+    - `worker_id` 非空：查 Redis 存活键。键在=worker 活着（长工具执行期间 `updated_at` 不动
+      也不误判），跳过；键不在=worker 已死，判 `failed`；Redis 读失败=不能证明死亡，跳过并告警。
+
+    `paused` 不走存活键：它按既有机会式口径处置（与 `_fail_stale_paused` 同一回执窗、同一
     `error_code=approval_expired`，不另发明第二套）——只有又过了一个回执窗的才判 `failed`，
     窗口内的原样留着。已终态行不碰。判 `failed` 的补一条终态 error 事件进日志（best-effort，
-    写不进只告警；对 `paused` 不补，它本来就没有活跃观看者）。
+    写不进只告警；对 `paused` 不补，它本来就没有活跃观看者）。所有迁移仍走条件 UPDATE
+    （`WHERE id=? AND state=<读到的值>`），与原 executor 真活着时的收尾之间只有一个赢家，
+    手慢的一方按 rowcount 停手。
+
+    **取舍：只做启动清扫，不做常驻清扫循环。** 常驻循环需要额外的状态协调（多实例下谁负责扫、
+    扫的间隔与宽限如何避免与滚动发布叠加误杀），本轮不扩大范围；因此 worker 死后其残留 run
+    最多要等到下一次任意实例启动、且存活键 TTL 已过，才会判 `failed`。这也是本函数只在
+    lifespan 接客前调用的原因：启动时本进程还没有 segment 任务，排除自己的 id 后不存在误杀
+    自己的窗口。
+
     返回本次清扫的行数。
     """
     moment = now or _now()
-    stale_before = moment - timedelta(seconds=int(settings.approval_token_ttl_seconds))
+    own_worker_id = current_worker_id()
+    paused_stale_before = moment - timedelta(seconds=int(settings.approval_token_ttl_seconds))
+    orphan_stale_before = moment - timedelta(seconds=ORPHAN_RUN_GRACE_SECONDS)
+    worker_liveness: dict[str, bool | None] = {}
     async with async_session_maker() as session:
         rows = list(
             (
@@ -480,9 +588,24 @@ async def sweep_orphaned_runs_on_startup(*, now: datetime | None = None) -> int:
             .scalars()
             .all()
         )
-        candidates = [
-            (row.id, row.state) for row in rows if row.state != "paused" or _as_aware(row.updated_at) <= stale_before
-        ]
+        candidates: list[tuple[str, str]] = []
+        for row in rows:
+            if row.state == "paused":
+                if _as_aware(row.updated_at) <= paused_stale_before:
+                    candidates.append((row.id, row.state))
+                continue
+            if row.worker_id == own_worker_id:
+                continue
+            if not row.worker_id:
+                # 老行/未写 worker_id：没有心跳可查，只能按宽限兜底（宽限内不碰）。
+                if _as_aware(row.updated_at) <= orphan_stale_before:
+                    candidates.append((row.id, row.state))
+                continue
+            if row.worker_id not in worker_liveness:
+                # 同一 worker 可能有多行（不同用户），一次清扫只查一次键。
+                worker_liveness[row.worker_id] = await _worker_is_alive(row.worker_id)
+            if worker_liveness[row.worker_id] is False:
+                candidates.append((row.id, row.state))
         swept_ids: list[str] = []
         for run_id, state in candidates:
             result = await session.execute(
@@ -789,7 +912,7 @@ async def start_segment(
         to_state="running",
         values={
             "segment_no": segment_no,
-            "worker_id": _worker_id(),
+            "worker_id": current_worker_id(),
             "error_code": None,
         },
     )
@@ -1185,6 +1308,9 @@ async def execute_segment(
 
 __all__ = [
     "FOLLOW_POLL_INTERVAL_SECONDS",
+    "ORPHAN_RUN_GRACE_SECONDS",
+    "WORKER_HEARTBEAT_INTERVAL_SECONDS",
+    "WORKER_KEY_TTL_SECONDS",
     "ActiveRunConflictError",
     "RunNotFoundError",
     "RunSnapshot",
@@ -1194,6 +1320,7 @@ __all__ = [
     "cancel_run",
     "create_and_start_segment",
     "create_run_row",
+    "current_worker_id",
     "events_key",
     "events_length",
     "execute_segment",
@@ -1204,10 +1331,13 @@ __all__ = [
     "release_follower",
     "request_cancel",
     "resume_approval_segment",
+    "run_worker_heartbeat",
     "segment_task_for",
     "sweep_orphaned_runs_on_startup",
     "snapshot_of",
     "start_segment",
     "subscribe_run",
     "unsubscribe_run",
+    "worker_key",
+    "write_worker_heartbeat",
 ]
