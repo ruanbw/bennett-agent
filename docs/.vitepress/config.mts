@@ -21,7 +21,7 @@ export default defineConfig({
   lang: 'zh-CN',
   title: 'Bennett Agent',
   titleTemplate: ':title | Bennett Agent 文档',
-  description: '自托管的多租户 AI 对话助手：PydanticAI + LiteLLM、FastAPI SSE、React 19、沙箱执行与独立管理后台。',
+  description: '自托管、可审批的 AI Agent 执行环境：隔离沙箱、服务端权限闸门、PydanticAI + LiteLLM、FastAPI SSE、React 19。',
   base,
   cleanUrls: true,
   sitemap: {

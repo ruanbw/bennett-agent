@@ -5,7 +5,7 @@ description: 按角色给出阅读路径、文档地图与仓库目录职责，�
 
 # 文档导览
 
-Bennett Agent 是一个自托管的多租户 AI 对话平台：后端是 FastAPI + PydanticAI + LiteLLM 的 SSE 流式服务，前端是 React 19 + Vite 的两个独立应用（用户端、管理后台），数据落在 PostgreSQL / Redis / S3 兼容对象存储，代码执行交给 OpenSandbox 沙箱。本组「指南」覆盖把它跑起来、改动它、部署它的全过程。
+Bennett Agent 是一个自托管、可审批的 AI Agent 执行环境：后端是 FastAPI + PydanticAI + LiteLLM 的 SSE 流式服务，前端是 React 19 + Vite 的两个独立应用（用户端、管理后台），数据落在 PostgreSQL / Redis / S3 兼容对象存储，代码执行交给 OpenSandbox 沙箱。本组「指南」覆盖把它跑起来、改动它、部署它的全过程。
 
 文档按**你要做的事**组织，不是按代码模块组织。每页只讲一个主题，页末列出相关源码路径。
 

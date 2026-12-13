@@ -263,7 +263,7 @@ python3 -c 'import secrets; print(secrets.token_urlsafe(48))'
 
 `SANDBOX_MAX_PER_USER` 是容量保护，不是付费分级：超限时工具直接返回「当前执行环境资源已满，请稍后再试」，不排队也不新建（`app/services/sandbox/lease.py:_reject_if_at_capacity`）。并发建机时可能少量超发——加全局锁会把「节点池慢」升级成所有人排队。
 
-`SANDBOX_EGRESS` 目前只是声明：业务代码不读它，出站白名单由 OpenSandbox server 侧的 `[egress]` 配置执行（本地样例见 `docker/opensandbox.toml`）。`open` 只给本地/自用——多租户下自由联网等于把「上传件可能被外带」交给模型决定。
+`SANDBOX_EGRESS` 目前只是声明：业务代码不读它，出站白名单由 OpenSandbox server 侧的 `[egress]` 配置执行（本地样例见 `docker/opensandbox.toml`）。`open` 只给本地/自用——多用户部署下自由联网等于把「上传件可能被外带」交给模型决定。
 
 `SANDBOX_SERVER_API_KEY` 为空时，server 需要显式确认无鉴权（`OPENSANDBOX_INSECURE_SERVER=YES`），这个确认只适用于本机开发；生产必须配密钥并只在内网暴露。
 
