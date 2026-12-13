@@ -832,6 +832,191 @@ async def test_sync_entry_count_limit_is_cumulative_across_pages(monkeypatch, ca
     assert "upstream.example" in caplog.text
 
 
+# ---------------------------------------------------------------------
+# 分页停滞检测与跨页去重
+#
+# 上游无视分页参数恒回同一页时，不该靠 SYNC_MAX_PAGES 兜底把同一页重复计入几十次：
+# 签名（下一页参数 ∨ 本页条目 id 序列）与上一轮相同即停。links.next 形状在本仓只经
+# `next_page_offset` 取其 offset 参数（见 upstream.next_page_offset），没有逐字跟随
+# next URL 的路径，故「links.next 恒定」等价于「offset 参数恒定」。
+# ---------------------------------------------------------------------
+
+
+async def test_sync_cursor_stall_stops_when_upstream_ignores_after_id(monkeypatch, caplog):
+    """游标式：上游无视 after_id 恒回同一页（last_id 每轮不变）→ 第二轮即停滞，不打满页数上限。"""
+    from app.services.model_service.provider_sync import _collect_upstream_entries
+
+    provider = _provider_stub()
+    payload = {"data": [{"id": "a/one"}, {"id": "b/two"}], "has_more": True, "last_id": "b/two"}
+    client = _FakeStreamingClient([_stream_payload_response(payload) for _ in range(20)])
+    monkeypatch.setattr(provider_sync, "get_http_client", lambda: client)
+
+    with caplog.at_level(logging.WARNING, logger="app.services.model_service"):
+        entries = await _collect_upstream_entries(provider, provider.base_url + "/models", {})
+
+    assert len(client.calls) == 2  # 远小于 20 页上限：停滞在第二轮就被检出
+    assert client.calls[1][2]["params"] == {"after_id": "b/two"}
+    assert [entry.model_id for entry in entries] == ["a/one", "b/two"]
+    assert "分页停滞" in caplog.text
+    assert "upstream.example" in caplog.text
+    assert "已收集=2" in caplog.text
+
+
+async def test_sync_offset_stall_stops_when_upstream_ignores_offset(monkeypatch, caplog):
+    """offset 式：上游无视 offset 恒回第一页、但 links.next 里的 offset 逐轮递增。
+
+    本地 offset 必然前进，单看下一页参数永远检不出停滞——靠本页条目 id 序列与上一页
+    完全相同这一兜底信号在第二轮停下。
+    """
+    from app.services.model_service.provider_sync import _collect_upstream_entries
+
+    provider = _provider_stub()
+    client = _FakeStreamingClient(
+        [
+            _stream_payload_response(
+                {
+                    "data": [{"id": "a/one"}, {"id": "b/two"}],
+                    "links": {"next": f"/v1/models?offset={(index + 1) * 2}"},
+                }
+            )
+            for index in range(20)
+        ]
+    )
+    monkeypatch.setattr(provider_sync, "get_http_client", lambda: client)
+
+    with caplog.at_level(logging.WARNING, logger="app.services.model_service"):
+        entries = await _collect_upstream_entries(provider, provider.base_url + "/models", {})
+
+    assert len(client.calls) == 2
+    assert client.calls[1][2]["params"] == {"offset": "2"}  # offset 确实在前进，参数签名扫不出停滞
+    assert [entry.model_id for entry in entries] == ["a/one", "b/two"]
+    assert "分页停滞" in caplog.text
+    assert "本页条目序列与上一页相同" in caplog.text
+    assert "已收集=2" in caplog.text
+
+
+async def test_sync_links_next_stall_stops_when_next_offset_never_advances(monkeypatch, caplog):
+    """links.next 式：next 链接恒为同一 offset（本仓该形状只取 offset 参数）→ 参数签名停滞。"""
+    from app.services.model_service.provider_sync import _collect_upstream_entries
+
+    provider = _provider_stub()
+    payload = {
+        "data": [{"id": "a/one"}, {"id": "b/two"}],
+        "links": {"next": "/v1/models?offset=2"},
+    }
+    client = _FakeStreamingClient([_stream_payload_response(payload) for _ in range(20)])
+    monkeypatch.setattr(provider_sync, "get_http_client", lambda: client)
+
+    with caplog.at_level(logging.WARNING, logger="app.services.model_service"):
+        entries = await _collect_upstream_entries(provider, provider.base_url + "/models", {})
+
+    assert len(client.calls) == 2
+    assert client.calls[1][2]["params"] == {"offset": "2"}
+    assert [entry.model_id for entry in entries] == ["a/one", "b/two"]
+    assert "分页停滞" in caplog.text
+    assert "下一页参数与上一轮相同" in caplog.text
+    assert "已收集=2" in caplog.text
+
+
+async def test_sync_normal_three_pages_are_all_collected(monkeypatch, caplog):
+    """回归：三页互不相同、游标正常前进 → 三页全拉，条目与计数正确，不误报停滞。"""
+    from app.services.model_service.provider_sync import _collect_upstream_entries
+
+    provider = _provider_stub()
+    client = _FakeStreamingClient(
+        [
+            _stream_payload_response(
+                {"data": [{"id": "a/one"}, {"id": "b/two"}], "has_more": True, "last_id": "b/two"}
+            ),
+            _stream_payload_response(
+                {"data": [{"id": "c/three"}, {"id": "d/four"}], "has_more": True, "last_id": "d/four"}
+            ),
+            _stream_payload_response({"data": [{"id": "e/five"}]}),
+        ]
+    )
+    monkeypatch.setattr(provider_sync, "get_http_client", lambda: client)
+
+    with caplog.at_level(logging.WARNING, logger="app.services.model_service"):
+        entries = await _collect_upstream_entries(provider, provider.base_url + "/models", {})
+
+    assert len(client.calls) == 3
+    assert client.calls[0][2]["params"] is None
+    assert client.calls[1][2]["params"] == {"after_id": "b/two"}
+    assert client.calls[2][2]["params"] == {"after_id": "d/four"}
+    assert [entry.model_id for entry in entries] == ["a/one", "b/two", "c/three", "d/four", "e/five"]
+    assert "分页停滞" not in caplog.text
+
+
+async def test_sync_overlapping_pages_continue_and_dedupe(monkeypatch, caplog):
+    """回归兼容：游标持续前进但页间有重复 id → 不误判停滞，拉完且按 model_id 去重计数。
+
+    三页原始 8 条、去重后 5 条；相邻两页的 id 序列并不完全相同，故停滞检测不触发。
+    """
+    from app.services.model_service.provider_sync import _collect_upstream_entries
+
+    provider = _provider_stub()
+    client = _FakeStreamingClient(
+        [
+            _stream_payload_response(
+                {
+                    "data": [{"id": "a/one"}, {"id": "b/two"}, {"id": "c/three"}],
+                    "has_more": True,
+                    "last_id": "c/three",
+                }
+            ),
+            _stream_payload_response(
+                {
+                    "data": [{"id": "b/two"}, {"id": "c/three"}, {"id": "d/four"}],
+                    "has_more": True,
+                    "last_id": "d/four",
+                }
+            ),
+            _stream_payload_response({"data": [{"id": "d/four"}, {"id": "e/five"}]}),
+        ]
+    )
+    monkeypatch.setattr(provider_sync, "get_http_client", lambda: client)
+
+    with caplog.at_level(logging.WARNING, logger="app.services.model_service"):
+        entries = await _collect_upstream_entries(provider, provider.base_url + "/models", {})
+
+    assert len(client.calls) == 3
+    assert [entry.model_id for entry in entries] == ["a/one", "b/two", "c/three", "d/four", "e/five"]
+    assert "分页停滞" not in caplog.text
+
+
+async def test_sync_entry_cap_counts_only_deduped_entries(monkeypatch, caplog):
+    """去重口径与条目上限一致：重叠条目不占上限名额，上限只被首见的新条目耗尽。
+
+    上限钉成 3：第一页 a/b 入册 2 条，第二页与之重叠的 b 不占名额、c 补满到 3 条，
+    第三页的新条目 d 才在上限处截断（原始计数口径下第二页就会被截错位）。
+    """
+    from app.services.model_service.provider_sync import _collect_upstream_entries
+
+    monkeypatch.setattr(upstream, "MAX_UPSTREAM_MODEL_ENTRIES", 3)
+    provider = _provider_stub()
+    client = _FakeStreamingClient(
+        [
+            _stream_payload_response(
+                {"data": [{"id": "a/one"}, {"id": "b/two"}], "has_more": True, "last_id": "b/two"}
+            ),
+            _stream_payload_response(
+                {"data": [{"id": "b/two"}, {"id": "c/three"}], "has_more": True, "last_id": "c/three"}
+            ),
+            _stream_payload_response({"data": [{"id": "d/four"}]}),
+        ]
+    )
+    monkeypatch.setattr(provider_sync, "get_http_client", lambda: client)
+
+    with caplog.at_level(logging.WARNING, logger="app.services.model_service"):
+        entries = await _collect_upstream_entries(provider, provider.base_url + "/models", {})
+
+    assert [entry.model_id for entry in entries] == ["a/one", "b/two", "c/three"]
+    assert len(client.calls) == 3
+    assert "累计超过数量上限" in caplog.text
+    assert "已收集=3" in caplog.text
+    assert "分页停滞" not in caplog.text
+
+
 def test_long_description_is_truncated_and_entry_kept(monkeypatch, caplog):
     """单条 `description` 超长 → 截断到上限长度，条目本身保留。"""
     monkeypatch.setattr(upstream, "MAX_MODEL_DESCRIPTION_CHARS", 5)

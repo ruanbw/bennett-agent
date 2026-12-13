@@ -757,10 +757,21 @@ async def _collect_upstream_entries(
     游标必须带参数名：Anthropic 形状用 `after_id=`，`links.next` 的 offset 形状用 `offset=`。
     统一拼 `after_id=` 会让 offset 上游忽略这个参数、每轮又返回第一页——那就是「静默重复拉第一页」，
     而且因为没有真实游标，永远不会撞上 `SYNC_MAX_PAGES` 的告警。
+
+    停滞检测：上游无视分页参数恒返回同一页时，每轮签名与上一轮相同即停拉并留一行告警，
+    不再靠页数上限兜底（那会把同一页重复计入 20 次）。签名取两个信号的「或」：本轮产出的
+    下一页参数（`after_id`，或经 `links.next` 提取的 `offset`——本仓 `links.next` 只经
+    `next_page_offset` 取 offset 参数，没有逐字跟随 next URL 的路径，该信号同时覆盖该形状）
+    与上一轮相同，说明下一轮请求将与本轮完全重复；本页条目 id 序列与上一页完全相同，
+    则兜住「本地 offset 逐轮递增、上游却无视它返回同一页」——那种形状下链接里的 offset
+    照样前进，单看参数签名永远扫不出来。
     """
     client = get_http_client()
     entries: list[UpstreamModel] = []
+    seen_ids: set[str] = set()
     params: dict[str, str] | None = None
+    prev_page_ids: tuple[str, ...] | None = None
+    prev_next_params_sig: tuple[tuple[str, str], ...] | None = None
     for page in range(SYNC_MAX_PAGES):
         payload = await _fetch_models_page(provider, client, models_url, headers, params)
 
@@ -781,10 +792,38 @@ async def _collect_upstream_entries(
             settings.model_description_field,
             source=f"provider={provider.name} provider_id={provider.id} url={models_url}",
         )
+
+        # 本轮签名（见函数 docstring）：下一页参数 + 本页条目 id 序列，各与上一轮比，
+        # 任一相同即停滞。签名在本轮条目入册之前算，但停滞时仍先入册本轮（重复页去重后是
+        # 空操作；参数停滞但数据有新条目时不丢已拉到的页），只停「再拉下一轮」。
+        page_ids = tuple(entry.model_id for entry in parsed_page)
+        cursor = next_page_cursor(payload)
+        if cursor is not None:
+            next_params: dict[str, str] | None = {"after_id": cursor}
+        else:
+            offset = next_page_offset(payload)
+            next_params = {"offset": offset} if offset is not None else None
+        next_params_sig = tuple(sorted(next_params.items())) if next_params else None
+        stalled_reason: str | None = None
+        if prev_next_params_sig is not None and next_params_sig == prev_next_params_sig:
+            stalled_reason = "下一页参数与上一轮相同"
+        elif prev_page_ids is not None and page_ids == prev_page_ids:
+            stalled_reason = "本页条目序列与上一页相同"
+
+        # 按 model_id 去重（保留先出现者，与下游按 model_id 合并的语义一致）：重复条目不进
+        # `entries`，fetched 计数以去重后为准，也不占下面的条目上限名额。
+        fresh_page: list[UpstreamModel] = []
+        for entry in parsed_page:
+            if entry.model_id in seen_ids:
+                continue
+            seen_ids.add(entry.model_id)
+            fresh_page.append(entry)
+
         # 累计条目上限：单页已在解析层截断过，跨页累计还要在这里钉住（20 页 × 单页上限会
         # 攒出远超上限的清单）。策略是保留已收集的、不整批作废：截在上限处、记一行告警、停拉后续页。
+        # 按去重后的 `fresh_page` 计数：重复页/重叠条目不耗上限名额。
         remaining = upstream.MAX_UPSTREAM_MODEL_ENTRIES - len(entries)
-        if len(parsed_page) > remaining:
+        if len(fresh_page) > remaining:
             logger.warning(
                 "提供商模型条目累计超过数量上限，已截断 (provider=%s provider_id=%s url=%s 已收集=%d 上限=%d)",
                 provider.name,
@@ -793,18 +832,25 @@ async def _collect_upstream_entries(
                 len(entries) + max(remaining, 0),
                 upstream.MAX_UPSTREAM_MODEL_ENTRIES,
             )
-            entries.extend(parsed_page[: max(remaining, 0)])
+            entries.extend(fresh_page[: max(remaining, 0)])
             break
-        entries.extend(parsed_page)
+        entries.extend(fresh_page)
 
-        cursor = next_page_cursor(payload)
-        if cursor is not None:
-            params = {"after_id": cursor}
-            continue
-        offset = next_page_offset(payload)
-        if offset is None:
+        if stalled_reason is not None:
+            logger.warning(
+                "提供商模型列表分页停滞，已停止收集 (%s provider=%s provider_id=%s url=%s 已收集=%d)",
+                stalled_reason,
+                provider.name,
+                provider.id,
+                models_url,
+                len(entries),
+            )
             break
-        params = {"offset": offset}
+        if next_params is None:
+            break
+        prev_page_ids = page_ids
+        prev_next_params_sig = next_params_sig
+        params = next_params
     else:
         logger.warning("提供商 %s 的模型列表分页超过 %d 页，结果已截断", provider.name, SYNC_MAX_PAGES)
     return entries
