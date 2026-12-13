@@ -57,7 +57,8 @@ def _patch(rotate: ModuleType, monkeypatch: pytest.MonkeyPatch, pending: list, b
 
 def _pending_row(rotate: ModuleType) -> object:
     return rotate._Pending(
-        provider_id=uuid.uuid4(),
+        table="model_provider",
+        row_id=str(uuid.uuid4()),
         name="openai",
         ciphertext="enc:v2:kid-test:new",
         expected_ciphertext="enc:v2:old-kid:old",

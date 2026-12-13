@@ -237,6 +237,7 @@ def test_middleware_order_keeps_the_three_wiring_promises():
 
     from app.middleware import MaxBodySizeMiddleware, OriginGuardMiddleware, SecurityHeadersMiddleware
     from app.observability import HttpMetricsMiddleware, RequestContextMiddleware
+    from app.server import UnhandledErrorMiddleware
 
     order = [entry.cls for entry in server.create_app().user_middleware]
 
@@ -246,7 +247,8 @@ def test_middleware_order_keeps_the_three_wiring_promises():
         CORSMiddleware,  # 在守卫之外：403 也带 CORS 头
         HttpMetricsMiddleware,  # 在 CORS 之内：预检不打进请求率分母
         OriginGuardMiddleware,  # 在请求体上限之外：先判 CSRF 再读 body
-        MaxBodySizeMiddleware,  # 最内层
+        MaxBodySizeMiddleware,
+        UnhandledErrorMiddleware,  # 最内层：500 也经过 CORS/安全头/请求 ID
     ]
 
 
