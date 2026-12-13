@@ -19,7 +19,7 @@ from app.config import settings
 from app.db import Attachment, async_session_maker
 from app.runtime.guard import collect_tool_failures
 from app.runtime.permissions import AgentRunDeps, resolve_granted_permissions
-from app.runtime.scopes import cache_scope, sandbox_scope
+from app.runtime.scopes import cache_scope, sandbox_scope, tool_audit_scope
 from app.schemas.chat import ChatMessage, ContextAnchor
 from app.schemas.events import (
     ChatEvent,
@@ -37,6 +37,7 @@ from app.services.approval_flow import (
     approval_claims,
     build_approval_event,
     build_resume_results_for,
+    record_denied_tool_audits,
 )
 from app.services.approval_token import verify_approvals
 from app.services.attachments import (
@@ -627,6 +628,17 @@ async def stream_chat_events(
     # 续跑结果必须在历史转换之后算：要用重建出的 pydantic-ai 消息判断哪些调用还没有结果。
     resume_results = build_resume_results_for(approvals or {}, history) if resuming else None
 
+    # 拒绝的决定在消费点落审计：被拒绝的工具从不执行、永远到不了执行包装点，
+    # 不在这里记就只剩一行日志。回执验签已过（上面）才记——验签失败的续跑整轮被拒，
+    # 那批决定没有被消费。批准的决定随后真执行时由执行包装点以 approved 来源记一行。
+    if resuming and user_id is not None:
+        await record_denied_tool_audits(
+            approvals or {},
+            history,
+            user_id=user_id,
+            conversation_id=session_id,
+        )
+
     try:
         agent = build_agent(model_name, reasoning_effort=reasoning_effort, target=target)
         # 权限集合在每轮开始时解析一次：同一条流里的工具调用共享同一个视图，中途改配置
@@ -696,6 +708,8 @@ async def stream_chat_events(
             cache_scope(cache_scope_key),
             # 沙箱作用域决定「哪台机器属于这次请求」，缺了只让沙箱工具回拒绝文案，不影响其他能力。
             sandbox_scope(user_id, session_id),
+            # 审计作用域只要求身份、不要求会话：没带 session_id 的轮次照样落审计行。
+            tool_audit_scope(user_id, session_id),
             collect_fallbacks() as fallbacks,
             collect_tool_failures(),
         ):

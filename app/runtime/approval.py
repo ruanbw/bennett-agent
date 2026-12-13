@@ -12,6 +12,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import Sequence
 from typing import Any
@@ -95,6 +96,41 @@ def _tool_risk_level(tool_def: ToolDefinition) -> RiskLevel | str | None:
     return value if isinstance(value, (RiskLevel, str)) else None
 
 
+def tool_risk_level_str(tool_def: ToolDefinition) -> str | None:
+    """工具定义的风险等级落成审计行的字符串形态（枚举取 `value`，未知字符串原样，缺失为 None）。
+
+    审计落库与审批卡展示共用这一份归一：卡片上看的等级与审计行里记的等级不能是两套解释。
+    """
+    risk = _tool_risk_level(tool_def)
+    if isinstance(risk, RiskLevel):
+        return risk.value
+    return risk
+
+
+async def _record_deferred(call: ToolCallPart, tool_def: ToolDefinition, args: Any) -> None:  # noqa: ANN401
+    """在抛出 `ApprovalRequired` 之前记一行 deferred 审计（执行未发生，结果不伪造）。
+
+    身份由服务层按当前作用域解析（无登录身份时静默跳过）；落库 best-effort，
+    任何失败都不能吞掉或替换这次暂缓。函数内 import 服务层（见 `app/runtime/audit.py`
+    对同一模式的说明）。
+    """
+    try:
+        from app.services.tool_audit import record_scoped_tool_audit
+
+        await record_scoped_tool_audit(
+            tool_name=call.tool_name,
+            risk_level=tool_risk_level_str(tool_def),
+            approval_source="deferred",
+            args=args,
+            result_status="deferred",
+            duration_ms=None,
+        )
+    except asyncio.CancelledError:
+        raise
+    except Exception:  # noqa: BLE001 - 审计失败不取代暂缓本身
+        logger.warning("工具暂缓审计记录失败 (tool=%s)", call.tool_name, exc_info=True)
+
+
 def _granted_permissions(ctx: RunContext[Any]) -> frozenset[str]:
     """从 run 依赖里取授权集合；没有 deps（测试、老调用点）时退回默认授权。"""
     deps = getattr(ctx, "deps", None)
@@ -148,6 +184,8 @@ class ApprovalGate(AbstractCapability[AgentRunDeps]):
             call.tool_call_id,
             risk,
         )
+        # 暂缓落一行审计：这次调用的结局到此为止（后续批准执行或拒绝会另记一行）。
+        await _record_deferred(call, tool_def, args)
         raise ApprovalRequired()
 
 
@@ -182,4 +220,5 @@ __all__ = [
     "ApprovalGate",
     "all_deferred_ids",
     "requires_approval",
+    "tool_risk_level_str",
 ]

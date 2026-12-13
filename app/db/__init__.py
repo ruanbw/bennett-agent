@@ -36,6 +36,7 @@ from app.db.models.audit import AdminAudit
 from app.db.models.provider import AppSetting, ModelProvider, ProviderModel
 from app.db.models.sandbox import SandboxCommand, SandboxLease  # noqa: F401
 from app.db.models.sync import Conversation, Message, SyncCounter
+from app.db.models.tool_audit import ToolAudit
 from app.db.models.usage import UsageLedger
 from app.db.models.user import AccessToken, HashedAccessTokenDatabase, User, hash_access_token
 from app.db.schema import (
@@ -64,6 +65,7 @@ __all__ = [
     "ModelProvider",
     "ProviderModel",
     "SyncCounter",
+    "ToolAudit",
     "UsageLedger",
     "User",
     "async_session_maker",

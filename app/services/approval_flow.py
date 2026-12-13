@@ -25,6 +25,7 @@ from app.runtime.permissions import configured_ceiling, missing_permissions, per
 from app.schemas.events import ApprovalRequiredEvent, ApprovalToolCall
 from app.services.approval_token import CallClaim, sign_approvals
 from app.services.event_translation import _serialize_tool_args
+from app.services.tool_audit import record_tool_audit
 
 logger = logging.getLogger(__name__)
 
@@ -177,3 +178,56 @@ def build_resume_results_for(
         if not approved:
             logger.info("用户拒绝执行工具调用 (tool_call_id=%s)", call_id)
     return results
+
+
+async def record_denied_tool_audits(
+    approvals: dict[str, bool],
+    history: list[ModelMessage],
+    *,
+    user_id: uuid.UUID,
+    conversation_id: str | None,
+    catalog: ToolCatalog | None = None,
+    session_factory=None,  # noqa: ANN001 - async_session_maker 或其替身，透传给落库函数
+) -> int:
+    """续跑决定被消费时，为每条被拒绝的调用落一行 denied 审计（工具从不执行）。
+
+    调用点在聊天流组装 `DeferredToolResults` 之后（`app/services/chat_service.py`）：
+    决定在这里才算被真正消费。判定与 `build_resume_results_for` 同口径——历史里悬空的
+    调用为准、缺失决定按拒绝。批准的调用不在这里记：它随后真执行时由中央执行包装点
+    记一行 `approved`+实际结果（同一调用只记一行结局，见 `app/runtime/audit.py`）。
+
+    落库走 `record_tool_audit` 的 best-effort 契约：写失败只记日志，不影响这轮续跑。
+    返回实际尝试落库的行数（供测试断言；无身份时调用方不会调进来）。
+    """
+    pending_ids = all_deferred_ids(history)
+    if not pending_ids:
+        return 0
+
+    source = catalog if catalog is not None else get_catalog()
+    recorded = 0
+    for message in history:
+        if not isinstance(message, ModelResponse):
+            continue
+        for part in message.parts:
+            if not isinstance(part, ToolCallPart) or part.tool_call_id not in pending_ids:
+                continue
+            if approvals.get(part.tool_call_id, False):
+                continue
+            try:
+                _, risk_str = _describe_tool(part.tool_name, source)
+            except Exception:  # noqa: BLE001 - 元数据查不到只丢等级列，不能拖累续跑（与审批卡同口径）
+                logger.warning("读取工具风险等级失败，拒绝审计只记空等级 (tool=%s)", part.tool_name, exc_info=True)
+                risk_str = ""
+            await record_tool_audit(
+                user_id,
+                conversation_id,
+                part.tool_name,
+                risk_level=risk_str or None,
+                approval_source="denied",
+                args=part.args,
+                result_status="denied",
+                duration_ms=None,
+                session_factory=session_factory,
+            )
+            recorded += 1
+    return recorded

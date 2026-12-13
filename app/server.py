@@ -21,6 +21,7 @@ from app.api.chat import router as api_router
 from app.api.ops import router as ops_router
 from app.api.sandbox import router as sandbox_router
 from app.api.sync import router as sync_router
+from app.api.tool_audit import router as tool_audit_router
 from app.api.usage import router as usage_router
 from app.config import settings
 from app.config.settings import is_production_like
@@ -605,6 +606,7 @@ def create_app() -> FastAPI:
     app.include_router(sandbox_router)
     app.include_router(admin_router)
     app.include_router(sync_router)
+    app.include_router(tool_audit_router)
     app.include_router(usage_router)
     # Ops 路由不该出现在业务 API 文档里，但仍要 tag 供分组测试检查。
     app.include_router(ops_router)

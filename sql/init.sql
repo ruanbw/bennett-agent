@@ -189,6 +189,41 @@ CREATE TABLE IF NOT EXISTS sandbox_command (
 );
 CREATE INDEX IF NOT EXISTS ix_sandbox_command_lease ON sandbox_command (lease_id, seq);
 
+-- 工具执行审计：每次受管工具调用的执行与审批结局（全部工具共走 runtime 的执行包装点）。
+-- 与 sandbox_command 分工：本表记「哪次调用、来源、结果」，不记命令正文；sandbox_command
+-- 继续记沙箱命令明细（命令文本与截断输出），两者并存、互不替代。
+-- 隐私契约（见 docs/design/security.md 日志脱敏一节）：绝不落 args 原文、命令正文或工具输出——
+-- args_hash 是规范化入参的 sha256（JSON 键排序后紧凑编码；解析失败用原始文本），
+-- arg_keys 只存顶层参数键名。哈希只防回放比对、不替代 approval_token 的 MAC 签名。
+-- approval_source × result_status 的组合由 CHECK 绑死：执行过的调用（preauthorized/approved）
+-- 只能记 success/error，denied/deferred 只与未执行对应且 duration_ms 为 NULL。
+-- 列与约束与 app/db/models/tool_audit.py 逐字一致。
+CREATE TABLE IF NOT EXISTS tool_audit (
+    id              BIGSERIAL   NOT NULL PRIMARY KEY,
+    user_id         UUID        NOT NULL REFERENCES "user" (id) ON DELETE CASCADE,
+    -- 会话标识（sess_<...>，与 conversation.id 同型）；客户端没带时为空，审计照样记。
+    conversation_id VARCHAR(64),
+    tool_name       VARCHAR(128) NOT NULL,
+    risk_level      VARCHAR(32),
+    approval_source VARCHAR(32)  NOT NULL,
+    args_hash       VARCHAR(64)  NOT NULL,
+    -- 只存参数键名（排序后的顶层键列表），绝不存值。
+    arg_keys        JSONB        NOT NULL DEFAULT '[]'::jsonb,
+    result_status   VARCHAR(16)  NOT NULL,
+    -- 实际执行时的耗时；denied/deferred 未执行故为 NULL。
+    duration_ms     INTEGER,
+    created_at      TIMESTAMPTZ  NOT NULL DEFAULT now(),
+    CONSTRAINT ck_tool_audit_source_result CHECK (
+        (approval_source IN ('preauthorized', 'approved') AND result_status IN ('success', 'error'))
+        OR (approval_source = 'denied' AND result_status = 'denied')
+        OR (approval_source = 'deferred' AND result_status = 'deferred')
+    )
+);
+-- 管理端按用户查的形状：WHERE user_id=? ORDER BY created_at DESC（见 app/api/tool_audit.py）
+CREATE INDEX IF NOT EXISTS ix_tool_audit_user_created ON tool_audit (user_id, created_at);
+-- 管理端按工具名查的形状：WHERE tool_name=? ORDER BY created_at DESC
+CREATE INDEX IF NOT EXISTS ix_tool_audit_tool_created ON tool_audit (tool_name, created_at);
+
 -- 每轮对话的 token 账本：持久化的权威用量记录（进程内计数器只作观测、重启归零）。
 -- 只记 token，不参与任何金额计算——价格在提供商侧，账本存钱数只会让两边口径对不上。
 -- prompt_tokens 是计费口径（本轮所有请求的 prompt 之和，每次请求完整计费）；

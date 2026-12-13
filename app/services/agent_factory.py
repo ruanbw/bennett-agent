@@ -90,20 +90,27 @@ def set_tool_builder_for_tests(builder: ToolBuilder | None) -> None:
     _TOOL_BUILDER = builder or _default_tool_builder
 
 
-#: 审批闸门与工具异常隔离缓存：两者都无状态可共用。少了隔离层，任意工具的普通异常都会中止
-#: 整轮生成（`app/tools/guard.py`）；审批闸门把 `RiskLevel` 从元数据变成真的执行闸门
-#: （`app/tools/approval.py`）。函数内 import 同 `_default_tool_builder`。
+#: 审批闸门、工具执行审计与异常隔离缓存：三者都无状态可共用。少了隔离层，任意工具的普通
+#: 异常都会中止整轮生成（`app/tools/guard.py`）；审批闸门把 `RiskLevel` 从元数据变成真的
+#: 执行闸门（`app/tools/approval.py`）；审计 capability 在统一执行包装点记每次真执行的
+#: 结局（`app/runtime/audit.py`）。函数内 import 同 `_default_tool_builder`。
 _TOOL_CAPABILITIES: list[AbstractCapability[Any]] | None = None
 
 
 def _tool_capabilities() -> list[AbstractCapability[Any]]:
-    """工具侧的 capability（惰性构造并缓存），同上：不在 import 期拉起 `app.tools`。"""
+    """工具侧的 capability（惰性构造并缓存），同上：不在 import 期拉起 `app.tools`。
+
+    顺序有语义：`before_tool_execute` 按列表顺序走（闸门先定暂缓/来源，审计随后暂存来源）；
+    `wrap_tool_execute` 按反序套链（列表第一个最外层），审计必须在异常隔离的**外侧**，
+    才看得到超时被改写成 `ToolFailed` 后的终态、以及隔离层不接管的失败信号。
+    """
     global _TOOL_CAPABILITIES
     if _TOOL_CAPABILITIES is None:
         from app.tools.approval import ApprovalGate
+        from app.tools.audit import ToolAuditCapability
         from app.tools.guard import ToolErrorIsolation
 
-        _TOOL_CAPABILITIES = [ApprovalGate(), ToolErrorIsolation()]
+        _TOOL_CAPABILITIES = [ApprovalGate(), ToolAuditCapability(), ToolErrorIsolation()]
     return _TOOL_CAPABILITIES
 
 
@@ -481,7 +488,8 @@ def _build_agent_cached(
         # （见 app/tools/mcp_client.py）。没配 server 时是空列表。
         toolsets=_mcp_toolsets(),
         # 工具是外部边界：一个工具抛异常不该让整轮回答作废。顺序有意义：审批闸门必须在隔离
-        # 层之前，否则 `ApprovalRequired` 会被当成工具失败降级成文案，工具照常执行（实测如此）。
+        # 层之前，否则 `ApprovalRequired` 会被当成工具失败降级成文案，工具照常执行（实测如此）；
+        # 审计层夹在两者之间（理由见 `_tool_capabilities`）。
         capabilities=_tool_capabilities(),
     )
 

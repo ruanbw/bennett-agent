@@ -436,6 +436,7 @@ X-RateLimit-Reset: 12
 | 方法 | 路径 | 鉴权 | 请求 → 响应 | 说明 |
 | --- | --- | --- | --- | --- |
 | GET | `/api/admin/usage/summary` | admin | query `month` → `AdminUsageSummaryResponse` | 全站某月合计 + 按模型 / 按用户拆分；`month` 与用户端 `/api/usage/me` 同口径（不传为当前月 UTC，非法 422） |
+| GET | `/api/admin/tool-audit` | admin | query → `ToolAuditPage` | 工具执行与审批审计分页列表（最新在前）；过滤参数 `user_id` / `tool_name` / `approval_source`（`preauthorized`\|`approved`\|`denied`\|`deferred`，非法 422）/ `created_from`（含）/ `created_to`（不含）；每行只有参数哈希与键名，无参数值 |
 
 ### MCP 测试
 

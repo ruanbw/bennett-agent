@@ -33,6 +33,7 @@ model_provider 1 ── n provider_model
 "user" 1 ── n conversation 1 ── n message
 "user" 1 ── n attachment
 "user" 1 ── n sandbox_lease 1 ── n sandbox_command
+"user" 1 ── n tool_audit
 
 app_setting      独立键值表（模型注册表初始化标记）
 ```
@@ -53,6 +54,7 @@ app_setting      独立键值表（模型注册表初始化标记）
 | `message` | 消息的服务端镜像 | `(conversation_id, seq)` 唯一；`payload` 整包 JSONB |
 | `sandbox_lease` | 一台沙箱机器的租约 | 活动状态下 `user_id` 部分唯一；`(state, hard_expires_at)` 索引 |
 | `sandbox_command` | 沙箱命令审计 | `(lease_id, seq)` 索引；删租约级联 |
+| `tool_audit` | 工具执行与审批审计（来源×结果由 CHECK 绑死；只存参数哈希与键名，无参数值/命令正文/输出） | `(user_id, created_at)`、`(tool_name, created_at)` 索引；删用户级联 |
 | `attachment` | 聊天附件的元数据（字节在对象存储） | `storage_key` 唯一；`(user_id, created_at)` 索引；`used_at IS NULL` 部分索引供孤儿回收 |
 
 ## 模型提供商与模型
