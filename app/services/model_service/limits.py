@@ -16,4 +16,14 @@ MIN_CONTEXT_WINDOW = 4096
 #: 取 1000 万作为业务上限：当前最大的商用窗口也在百万量级，超过它基本是上游脏数据。
 MAX_CONTEXT_WINDOW = 10_000_000
 
-__all__ = ["MAX_CONTEXT_WINDOW", "MIN_CONTEXT_WINDOW"]
+#: 输出上限的可用区间，与后台手填的 `Field(ge/le)` 共用：上游把输出按字节或别的量纲报出来时，
+#: 0/负值会让模型被当成「不能输出」，`2**31` 级的值会让 PG INTEGER 溢出（DataError → 500）。
+MIN_OUTPUT_TOKENS = 1024
+MAX_OUTPUT_TOKENS = 10_000_000
+
+__all__ = [
+    "MAX_CONTEXT_WINDOW",
+    "MAX_OUTPUT_TOKENS",
+    "MIN_CONTEXT_WINDOW",
+    "MIN_OUTPUT_TOKENS",
+]

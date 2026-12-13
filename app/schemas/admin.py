@@ -12,7 +12,12 @@ from typing import Literal
 from pydantic import BaseModel, Field, field_validator, model_validator
 
 from app.roles import ALL_ROLES, ROLE_USER
-from app.services.model_service.limits import MAX_CONTEXT_WINDOW, MIN_CONTEXT_WINDOW
+from app.services.model_service.limits import (
+    MAX_CONTEXT_WINDOW,
+    MAX_OUTPUT_TOKENS,
+    MIN_CONTEXT_WINDOW,
+    MIN_OUTPUT_TOKENS,
+)
 from app.services.model_service.presets import AUTH_STYLES
 
 MAX_NAME_CHARS = 80
@@ -272,7 +277,7 @@ class ModelCreate(BaseModel):
     #: 区间依据见 `MIN_CONTEXT_WINDOW` / `MAX_CONTEXT_WINDOW`：低于 4096 时预算上限会被固定开销
     #: 吃成 0（该模型 100% 不可用），高于 10M 会让 PG `INTEGER` 溢出成 500。
     context_window: int | None = Field(default=None, ge=MIN_CONTEXT_WINDOW, le=MAX_CONTEXT_WINDOW)
-    max_output_tokens: int | None = Field(default=None, ge=1024, le=10_000_000)
+    max_output_tokens: int | None = Field(default=None, ge=MIN_OUTPUT_TOKENS, le=MAX_OUTPUT_TOKENS)
     enabled: bool = True
     is_default: bool = False
 
@@ -293,7 +298,7 @@ class ModelUpdate(BaseModel):
     #: 量纲约束与 `ModelCreate` 同一套理由：低于 `MIN_CONTEXT_WINDOW` 会让该模型下每条对话都被判
     #: 超限（上限算成 0），超过 `MAX_CONTEXT_WINDOW` 会让 PG INTEGER 溢出成 500。
     context_window: int | None = Field(default=None, ge=MIN_CONTEXT_WINDOW, le=MAX_CONTEXT_WINDOW)
-    max_output_tokens: int | None = Field(default=None, ge=1024, le=10_000_000)
+    max_output_tokens: int | None = Field(default=None, ge=MIN_OUTPUT_TOKENS, le=MAX_OUTPUT_TOKENS)
     enabled: bool | None = None
     is_default: bool | None = None
 

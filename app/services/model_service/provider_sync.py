@@ -25,7 +25,12 @@ from app.services.model_service.errors import (
     ProviderNotFoundError,
 )
 from app.services.model_service.gateway import build_models_url
-from app.services.model_service.limits import MAX_CONTEXT_WINDOW, MIN_CONTEXT_WINDOW
+from app.services.model_service.limits import (
+    MAX_CONTEXT_WINDOW,
+    MAX_OUTPUT_TOKENS,
+    MIN_CONTEXT_WINDOW,
+    MIN_OUTPUT_TOKENS,
+)
 from app.services.model_service.outbound_guard import (
     _is_metadata_range,
     _warn_plaintext_key_over_public_http,
@@ -104,6 +109,26 @@ def _usable_context_window(value: int | None, *, model_id: str) -> int | None:
     return None
 
 
+def _usable_max_output_tokens(value: int | None, *, model_id: str) -> int | None:
+    """上游报的输出上限只在 `[MIN_OUTPUT_TOKENS, MAX_OUTPUT_TOKENS]` 内采信，其余当「未知」。
+
+    与手填校验同一套边界：0/负值会让模型被当成不能输出，`2**31` 级的值会溢出 PG INTEGER，
+    同步接口直接 500。缺省不影响对话（预算回退到「上游没报」的路径）。
+    """
+    if value is None or isinstance(value, bool) or not isinstance(value, int):
+        return None
+    if MIN_OUTPUT_TOKENS <= value <= MAX_OUTPUT_TOKENS:
+        return value
+    logger.info(
+        "忽略上游报的不可用 max_output_tokens（模型=%s 值=%s，应落在 %d..%d）",
+        model_id,
+        value,
+        MIN_OUTPUT_TOKENS,
+        MAX_OUTPUT_TOKENS,
+    )
+    return None
+
+
 #: 上游条目里代表「展示名」的字段，逐字对齐 `upstream._DISPLAY_NAME_KEYS` + `_DISPLAY_FALLBACK_KEYS`。
 #: 只有这些字段真的出现在原始条目里，才说明上游对展示名表过态（`name` 与 id 同源的形状由
 #: `upstream._extract_display_name` 过滤成 None，这里再叠加「字段是否存在」的判断）。
@@ -149,7 +174,9 @@ def _merge_upstream_entry(row: ProviderModel, item: UpstreamModel, *, descriptio
         if usable is not None:
             row.context_window = usable
     if item.max_output_tokens is not None:
-        row.max_output_tokens = item.max_output_tokens
+        usable_output = _usable_max_output_tokens(item.max_output_tokens, model_id=row.model_id)
+        if usable_output is not None:
+            row.max_output_tokens = usable_output
     # `raw` 只做展示（后台回答「上游到底报了什么」），永远以上游本次返回为准。
     row.raw = dict(item.raw) if item.raw else None
 
@@ -757,7 +784,7 @@ async def sync_provider_models(
                     # 钳到可用区间：上游报的 1/1024（预算上限会被算成 0）或 100 亿（PG INTEGER 溢出，
                     # asyncpg 抛 DataError → 同步 500）都按「未知」落成 NULL，见 `_usable_context_window`。
                     context_window=_usable_context_window(item.context_window, model_id=item.model_id),
-                    max_output_tokens=item.max_output_tokens,
+                    max_output_tokens=_usable_max_output_tokens(item.max_output_tokens, model_id=item.model_id),
                     raw=dict(item.raw) if item.raw else None,
                     enabled=enable_new,
                 )

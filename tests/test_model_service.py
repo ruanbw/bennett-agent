@@ -548,6 +548,21 @@ def test_upstream_context_window_inside_the_range_is_kept(value):
     assert _usable_context_window(value, model_id="vendor/model") == value
 
 
+@pytest.mark.parametrize("value", [0, -1, 1023, 10_000_001, 2**31])
+def test_upstream_output_tokens_outside_the_usable_range_is_treated_as_unknown(value):
+    """输出上限与窗口同一套边界：0/负值会让模型被当成不能输出，2**31 溢出 PG INTEGER。"""
+    from app.services.model_service.provider_sync import _usable_max_output_tokens
+
+    assert _usable_max_output_tokens(value, model_id="vendor/model") is None
+
+
+@pytest.mark.parametrize("value", [1024, 8192, 10_000_000])
+def test_upstream_output_tokens_inside_the_range_is_kept(value):
+    from app.services.model_service.provider_sync import _usable_max_output_tokens
+
+    assert _usable_max_output_tokens(value, model_id="vendor/model") == value
+
+
 def test_upstream_context_window_must_satisfy_the_manual_input_bounds():
     """同步与手填共用同一对边界：两处各写一份，就会出现「后台填 1024 被拒、同步写 1024 进库」。"""
     from app.schemas.admin import MAX_CONTEXT_WINDOW, MIN_CONTEXT_WINDOW
