@@ -88,20 +88,16 @@ def _is_dense_char(char: str) -> bool:
     )
 
 
-#: UTF-8 首字节的分类表：把「2 字节 / 3 字节 / 4 字节字符」的首字节各自映射成一个固定值，
-#: 之后用 `bytes.count` 在 C 层数个数。逐字符 Python 循环要 0.5µs/字符，10M 字符的历史
-#: 就是 6 秒——正好卡在每轮对话的预检路径上；换成「一次 translate + 三次 count」后是
-#: C 层的几个线性扫描，量级差在 20 倍以上。
+#: UTF-8 首字节的分类表：把 2/3/4 字节字符的首字节映射成固定值，之后用 `bytes.count`
+#: 在 C 层数个数。逐字符 Python 循环要 0.5µs/字符，10M 字符就是 6 秒——正好卡在每轮
+#: 对话的预检路径上。这里只用它数 4 字节字符（以及未来可能的统计），3 字节里的宽/窄
+#: 由 `_WIDE_BMP_RE` 按真实区间判定：不能假设「3 字节 = 宽字符」，U+0800–U+2E7F 等
+#: 区段（天城文/泰文/藏文）都是 3 字节窄字符。
 #:
-#: 为什么按 UTF-8 字节长度分档等价于 `_is_wide_char` / `_is_dense_char`：
-#: - 2 字节字符（U+0080–U+07FF，西里尔/希腊/带音标拉丁）在两套谓词里都算窄字符；
-#: - 3 字节字符（U+0800–U+FFFF）覆盖全部 BMP 宽字符与 BMP 密集符号，两者都是 3 字节，
-#:   所以再用一个只匹配密集区的正则把它们从 3 字节里拆出来；
-#: - 4 字节字符（U+10000 以上）**大部分**是密集档（emoji 与汉字扩展 B），但 `_is_dense_char`
-#:   只认 U+1F000–U+1FAFF 与 U+20000–U+3FFFF，其余非 BMP 段仍要扣回窄字符，见
-#:   `_NARROW_ASTRAL_RE`。
-#: 这不是「近似」：分档结果与逐字符谓词逐位一致，`tests/test_token_budget.py` 的参考实现
-#: 会对任意文本做等值断言。
+#: 4 字节字符（U+10000 以上）**大部分**是密集档（emoji 与汉字扩展 B），但 `_is_dense_char`
+#: 只认 U+1F000–U+1FAFF 与 U+20000–U+3FFFF，其余非 BMP 段仍要扣回窄字符，见
+#: `_NARROW_ASTRAL_RE`。分档结果与逐字符谓词逐位一致，`tests/test_token_budget.py`
+#: 的参考实现会对任意文本做等值断言。
 _LEAD_CLASS_TABLE = bytearray(range(256))
 for _byte in range(0xC2, 0xE0):  # 2 字节字符的首字节
     _LEAD_CLASS_TABLE[_byte] = 0xC0
@@ -111,15 +107,15 @@ for _byte in range(0xF0, 0xF5):  # 4 字节字符的首字节（UTF-8 上限 U+1
     _LEAD_CLASS_TABLE[_byte] = 0xF0
 _LEAD_CLASS = bytes(_LEAD_CLASS_TABLE)
 
-#: BMP 里的密集符号区（3 字节，必须从「3 字节 = 宽字符」里扣出来）：杂项符号、杂项符号与箭头、
-#: 变体选择符 VS16。扩展 B 及以上是 4 字节，由首字节分类归入密集档，其中的非密集段再由
-#: `_NARROW_ASTRAL_RE` 扣回。
+#: BMP 里的密集符号区：杂项符号、杂项符号与箭头、变体选择符 VS16。
 _DENSE_BMP_RE = re.compile("[\u2600-\u27bf\u2b00-\u2bff\ufe0f]")
 
-#: UTF-16 代理区（U+D800–U+DFFF）。合法 UTF-8 编码里不会出现，但 JSON 的 `"\ud800"` 会被
-#: Python 解成一个孤立代理——客户端可控。它们按 3 字节编码（surrogatepass），若不单独扣掉
-#: 就会被当成宽字符；逐字符谓词把 `ord` 落在 D800–DFFF 的值判为窄字符，这里保持一致。
-_SURROGATE_RE = re.compile("[\ud800-\udfff]")
+#: BMP 里的宽字符区，与 `_is_wide_char` 逐区间一致。不能再用「3 字节 = 宽字符」近似：
+#: U+0800–U+2E7F（天城文/泰文/藏文等）、U+3100–U+33FF（注音等）、U+D7B0–U+D7FF、
+#: U+FB00–U+FE2F、U+FF61–U+FFDF 都是 3 字节但按窄字符计，近似会高估 3~4 倍。
+_WIDE_BMP_RE = re.compile(
+    "[\u1100-\u11ff\u2e80-\u30ff\u3400-\u9fff\uac00-\ud7af\uf900-\ufaff\ufe30-\ufe4f\uff00-\uff60\uffe0-\uffe6]"
+)
 
 #: 4 字节（U+10000 以上）里**不是**密集档的那些段，必须从「4 字节 = 密集」里扣回窄字符。
 #:
@@ -155,16 +151,15 @@ def estimate_tokens(text: str) -> int:
     classes = encoded.translate(_LEAD_CLASS)
     # 2 字节字符全属窄档，不必单独数：下面的 `narrow` 用「总字符数 - 宽 - 密集」求，
     # 少一次扫描也少一处可能与 `_is_wide_char` 分叉的口径。
-    three_byte = classes.count(0xE0)
     four_byte = classes.count(0xF0)
 
-    # 3 字节里混着 BMP 宽字符、BMP 密集符号与孤立代理：后两者要单独扣出来。
+    # 宽字符直接按 `_is_wide_char` 的区间数，而不是「3 字节减去密集/代理」：
+    # 后者会把天城文、泰文等 3 字节窄字符一起算成宽字符。
     dense_bmp = len(_DENSE_BMP_RE.findall(text))
-    surrogates = len(_SURROGATE_RE.findall(text))
     # 4 字节里也混着几段窄字符（古文字、Plane 14、Plane 4 以上的私用区）：首字节分类只知道
     # 字节长度，不知道 `_is_dense_char` 的区间，所以同样要扣出来再加回窄字符。
     narrow_astral = len(_NARROW_ASTRAL_RE.findall(text))
-    wide = three_byte - dense_bmp - surrogates
+    wide = len(_WIDE_BMP_RE.findall(text))
     dense = dense_bmp + four_byte - narrow_astral
     # 窄字符 = ASCII + 2 字节字符 + 非密集的 4 字节字符；合并后再向上取整，与逐字符口径一致。
     narrow = len(text) - wide - dense

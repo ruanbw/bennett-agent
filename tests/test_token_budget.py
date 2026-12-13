@@ -1106,6 +1106,11 @@ def test_estimate_tokens_matches_per_char_reference_on_random_unicode():
         (0x80, 0x24F),  # Latin-1 / 扩展拉丁
         (0x300, 0x36F),  # 组合附加符号
         (0x400, 0x4FF),  # 西里尔
+        (0x800, 0x2E7F),  # 天城文/泰文/藏文等 3 字节窄字符（旧实现按宽字符高估）
+        (0x3100, 0x33FF),  # 注音等 3 字节窄字符
+        (0xD7B0, 0xD7FF),  # 谚文字母扩展-B（3 字节窄字符）
+        (0xFB00, 0xFE2F),  # 连字与阿拉伯表现形式（3 字节窄字符）
+        (0xFF61, 0xFFDF),  # 半角片假名/谚文（3 字节窄字符）
         (0x3040, 0x30FF),  # 假名
         (0x4E00, 0x9FFF),  # 汉字
         (0xAC00, 0xD7AF),  # 谚文
