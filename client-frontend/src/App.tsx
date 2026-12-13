@@ -5,6 +5,7 @@ import { ChatContainer } from './components/ChatContainer';
 import { ChatProvider } from './components/ChatProvider';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { LoginPage } from './components/LoginPage';
+import { ResetPasswordPage } from './components/ResetPasswordPage';
 import { Sidebar } from './components/Sidebar';
 import { Toaster } from './components/Toaster';
 import { ThemeProvider } from './context/ThemeContext';
@@ -22,6 +23,11 @@ import { describeConnectionFailure } from './lib/connection-failure';
 import { ModelListShapeError, readModelListResponse } from './lib/models-response';
 import { downloadMarkdownFile } from './lib/export-markdown';
 import { resolveDrawerRestoreTarget, trapTabIndex } from './lib/focus-trap';
+import {
+  isPasswordResetPath,
+  passwordResetSuccessMessage,
+  readResetPasswordToken,
+} from './lib/password-reset';
 import { notify } from './lib/toast';
 import { cn } from './lib/utils';
 import { startSync, stopSync } from './lib/sync/engine';
@@ -550,6 +556,19 @@ export function App() {
     return () => stopSync();
   }, [userId]);
 
+  /*
+    重置密码是唯一不用登录态的整页：管理员把完整链接（`/reset-password?token=…`）
+    线下交给用户，可能是未登录、也可能带着旧会话打开，所以路径命中时优先于三态分流
+    无条件显示（不等待登录探测）。应用没有路由库，这一条路径判定就是全部「路由」；
+    令牌只在这一帧从查询串读进重置页状态，不写任何持久化。
+    重置成功回跳登录页时查询串带 `password_reset=success`，据此给登录页一句提示。
+  */
+  const currentSearch = typeof window !== 'undefined' ? window.location.search : '';
+  const isResetRoute =
+    typeof window !== 'undefined' && isPasswordResetPath(window.location.pathname);
+  const resetToken = isResetRoute ? readResetPasswordToken(currentSearch) : null;
+  const resetNotice = passwordResetSuccessMessage(currentSearch);
+
   return (
     <ThemeProvider>
       {/* 对话显示偏好（详细/简洁）要覆盖登录页之外的整个聊天界面；
@@ -563,7 +582,9 @@ export function App() {
       <MessageQueuePrefProvider>
       {/* 动作反馈（导出完成 / 新建失败）：持久状态仍用页面内联条，不用 toast */}
       <Toaster />
-      {status === 'loading' ? (
+      {isResetRoute ? (
+        <ResetPasswordPage token={resetToken} />
+      ) : status === 'loading' ? (
         <AuthLoadingScreen />
       ) : status === 'anonymous' ? (
         <LoginPage
@@ -571,6 +592,7 @@ export function App() {
           onRegister={register}
           pending={pending}
           error={error}
+          notice={resetNotice}
           onClearError={clearError}
           probeFailed={probeFailed}
           onRetryProbe={() => void retryProbe()}

@@ -39,6 +39,20 @@ class PasswordChangeRequest(BaseModel):
     new_password: str = Field(min_length=1, max_length=128)
 
 
+class PasswordResetRequest(BaseModel):
+    """重置密码入参：管理员签发的重置令牌 + 新密码，不带 user_id / 邮箱。
+
+    消费的账号由令牌本身决定（框架从 JWT 的 `sub` 取用户）：接受客户端指定身份
+    等于让端点变成「替任意账号试令牌」。令牌是 `forgot_password` 签发的 JWT
+    （三段式，正常几百字符），上限只挡异常体积的输入；密码强度不在这里判——与
+    注册/改密同一口径，只在 `UserManager.validate_password` 里校验一次（框架的
+    `reset_password` 经 `_update` 调它），这里只挡空串与超长，避免两处规则分叉。
+    """
+
+    token: str = Field(min_length=1, max_length=2048)
+    password: str = Field(min_length=1, max_length=128)
+
+
 class StepUpRequest(BaseModel):
     """step-up 再认证入参：只带当前密码，不带 user_id / 邮箱。
 

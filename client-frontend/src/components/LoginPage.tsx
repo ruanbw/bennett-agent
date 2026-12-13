@@ -36,6 +36,11 @@ export interface LoginPageProps {
    * 完全有效，让用户重输密码是在拿一次网络抖动换一次重新登录。
    */
   probeFailed?: boolean;
+  /**
+   * 页面级成功提示（如「密码已重置，请用新密码登录」），与 `error` 的红色告警分开：
+   * 用户是完成了重置回来登录，不是出错了。缺省不显示。
+   */
+  notice?: string | null;
   /** 重新探测登录态；缺省时不显示「重试」（页面在没有 useAuth 的场景下也能渲染）。 */
   onRetryProbe?: () => void;
 }
@@ -47,6 +52,7 @@ export function LoginPage({
   error,
   onClearError,
   probeFailed = false,
+  notice = null,
   onRetryProbe,
 }: LoginPageProps) {
   const [mode, setMode] = useState<Mode>('login');
@@ -110,6 +116,15 @@ export function LoginPage({
             {isRegister ? '创建一个账号' : '登录以继续'}
           </p>
         </div>
+
+        {notice ? (
+          <p
+            role="status"
+            className="mb-4 rounded-md border border-emerald-500/30 bg-emerald-500/10 px-3 py-2.5 text-sm text-emerald-700 dark:text-emerald-300"
+          >
+            {notice}
+          </p>
+        ) : null}
 
         <form onSubmit={handleSubmit} className="space-y-4">
           <div className="space-y-1.5">

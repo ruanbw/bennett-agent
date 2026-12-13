@@ -164,6 +164,43 @@ export async function changePassword(input: ChangePasswordInput): Promise<AuthRe
   return { ok: false, message: describeAuthError(await readErrorDetail(response), response.status) };
 }
 
+export interface ResetPasswordInput {
+  token: string;
+  password: string;
+}
+
+/**
+ * 凭管理员签发的令牌重置密码。
+ *
+ * 契约：`POST /api/auth/reset-password`，JSON body `{token, password}`，成功 204。
+ * 本部署没有邮件通道：令牌由管理员线下转交（`<站点>/reset-password?token=...`），
+ * 本函数只把页面内存里的令牌放进这一次请求——不落任何持久化，调用后页面应立即清掉输入状态。
+ *
+ * 服务端对令牌无效/过期/已消费统一回 400 `RESET_PASSWORD_BAD_TOKEN`（不区分原因，
+ * 防枚举），前端就显示一句「链接无效或已过期」；强度不合规回带原因的 400，原因原样透出
+ * （与注册/改密的密码错误同口径）。`notifyUnauthorized: false`：这页本来就没有登录态，
+ * 401 只会是预期外的响应，走全局「会话失效」通知没有意义。
+ */
+export async function resetPassword(input: ResetPasswordInput): Promise<AuthResult> {
+  let response: Response;
+  try {
+    response = await apiFetch('/api/auth/reset-password', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token: input.token, password: input.password }),
+      notifyUnauthorized: false,
+      timeoutMs: AUTH_TIMEOUT_MS,
+    });
+  } catch (err) {
+    console.error('重置密码请求失败:', err);
+    return { ok: false, message: describeConnectionError(err) };
+  }
+
+  if (response.ok) return { ok: true };
+
+  return { ok: false, message: describeAuthError(await readErrorDetail(response), response.status) };
+}
+
 /** step-up 密码不正确时的兜底文案（拿不到服务端可读 detail 时用）。 */
 export const STEP_UP_BAD_PASSWORD_MESSAGE = '密码不正确';
 
@@ -464,6 +501,9 @@ const AUTH_ERROR_MESSAGES: Record<string, string> = {
   REGISTER_INVALID_PASSWORD: `密码不符合要求（至少 ${MIN_PASSWORD_LENGTH} 个字符）`,
   CHANGE_PASSWORD_BAD_CREDENTIALS: '当前密码不正确',
   CHANGE_PASSWORD_SAME: '新密码不能与当前密码相同',
+  // 服务端对无效/过期/已消费/账号封禁统一用这一个码：不区分原因正是防枚举的口径，
+  // 前端只给一句可行动的话（找管理员重新签发），不替服务端猜是哪个原因。
+  RESET_PASSWORD_BAD_TOKEN: '重置链接无效或已过期，请向管理员索取新的重置链接',
 };
 
 /** 字段路径里常见的字段名 → 中文。取不到就保留英文路径，至少能定位。 */
@@ -513,6 +553,11 @@ export function describeAuthError(detail: string, status?: number): string {
   // 把 reason 原样交给用户，别把机器码一起显示
   const invalidNewPassword = /^CHANGE_PASSWORD_INVALID:\s*(.+)$/.exec(detail);
   if (invalidNewPassword) return invalidNewPassword[1];
+
+  // 重置密码的强度错误同形状（`RESET_PASSWORD_INVALID_PASSWORD: <reason>`，与注册一致）：
+  // reason 是后端给的中文说明（如「密码至少需要 12 个字符」），原样透出、只换掉机器码。
+  const invalidResetPassword = /^RESET_PASSWORD_INVALID_PASSWORD:\s*(.+)$/.exec(detail);
+  if (invalidResetPassword) return invalidResetPassword[1];
 
   const { field, message } = splitFieldPath(detail);
   const mapped = mapValidationMessage(message);

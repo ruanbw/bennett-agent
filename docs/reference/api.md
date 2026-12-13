@@ -50,7 +50,7 @@ SSE 对话是例外：HTTP 已经返回 200，失败在流里以 `{"type":"error
 
 | 桶 | 键 | 默认配额 | 端点 |
 | --- | --- | --- | --- |
-| 认证 | 来源 IP + 路径末段（login 与 register 各自分桶） | 10 / 分钟 | `POST /api/auth/login`、`POST /api/auth/register` |
+| 认证 | 来源 IP + 路径末段（login 与 register、reset-password 各自分桶） | 10 / 分钟 | `POST /api/auth/login`、`POST /api/auth/register`、`POST /api/auth/reset-password` |
 | 对话 | `user:<id>` | 30 / 分钟 | `POST /api/chat`、`POST /api/chat/title`、`POST /api/chat/suggestions` |
 | 改密 + step-up | `change-password:user:<id>`（两端共用同一桶） | 5 / 分钟 | `POST /api/auth/change-password`、`POST /api/auth/step-up` |
 | 同步 | `user:<id>` | 120 / 分钟 | `POST /api/sync/push`、`GET /api/sync/pull` |
@@ -81,6 +81,7 @@ X-RateLimit-Reset: 12
 | POST | `/api/auth/logout` | Cookie | 无 | — → 204 | 删掉 `access_token` 表里那一行，该会话立刻失效；不带 cookie 时 401 |
 | POST | `/api/auth/register` | 无 | IP 桶 | `UserCreate` → 202 空 body | 邮箱已存在也返回 202（不做邮箱枚举）；密码不达标 400；`REGISTRATION_ENABLED=false` 时 403 |
 | POST | `/api/auth/change-password` | Cookie | 账号桶 | `PasswordChangeRequest` → 204 | 必须验证当前密码；成功后该账号全部会话（含本次）立即失效 |
+| POST | `/api/auth/reset-password` | 无（凭令牌） | IP 桶 | `PasswordResetRequest{token, password}` → 204 | 凭管理员线下转交的重置令牌设置新密码（无邮件、无按邮箱自助申请入口）；令牌无效/过期/已消费/封禁统一 400 `RESET_PASSWORD_BAD_TOKEN`，强度不合规 400 `RESET_PASSWORD_INVALID_PASSWORD: <reason>`；成功后全部会话失效；有效期 3600 秒、一次性 |
 | POST | `/api/auth/step-up` | Cookie | 账号桶（与改密共用） | `StepUpRequest` → 204 | 重新验证当前密码，成功后在 Redis 写短时 grant（TTL 默认 300 秒）；密码错 401 `LOGIN_BAD_CREDENTIALS`，Redis 不可用 503；不签发新 cookie、不刷新会话 |
 | GET | `/api/auth/me` | Cookie | 无 | — → `UserRead` | 前端启动时用它判断登录态；`role` 每次请求都从库里读 |
 

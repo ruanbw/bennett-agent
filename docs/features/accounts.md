@@ -16,10 +16,11 @@ description: fastapi-users 的 HttpOnly Cookie 会话、三档 RBAC 边界、限
 | `POST /api/auth/logout` | 登出 | 删除服务端会话行（不是「只让客户端忘掉」），幂等 |
 | `GET /api/auth/me` | 当前登录用户 | 未登录 401；`role` 每次请求都从库里读出，升降级后刷新即生效 |
 | `POST /api/auth/change-password` | 改密 | 必须验证当前密码；成功后该账号全部会话（含本次）立即失效；当前密码错返回 400 `CHANGE_PASSWORD_BAD_CREDENTIALS`，新旧相同 400 `CHANGE_PASSWORD_SAME` |
+| `POST /api/auth/reset-password` | 凭令牌重置密码 | 管理员签发的重置令牌 + 新密码（JSON）；无按邮箱自助申请入口（无邮件通道）；令牌无效/过期/已消费/账号封禁统一 400 `RESET_PASSWORD_BAD_TOKEN`，强度不合规 400 `RESET_PASSWORD_INVALID_PASSWORD: <reason>`；成功后全部会话失效 |
 
 注册返回 202 而不是 201 是刻意的：框架自带的注册路由在邮箱已存在时返回 400，等于给了邮箱枚举接口。新建成功与已存在都返回同样的 202 + 空 body，前端随后用同一组凭据登录。改密的错误码统一用 400 而不是 401：401 会被前端的全局处理当成「会话过期」直接登出，而填错当前密码不该有这种后果。
 
-没有公开的自助忘记密码与邮箱验证路由：项目未配 SMTP，挂上却不发信比没有更糟。管理员可以在后台为普通用户签发一次性重置令牌（见下方「重置链接签发」），但用户端尚没有消费该令牌的页面。超管密码丢失的恢复通道是 `scripts/seed_admin.py --force-reset`。
+没有按邮箱自助申请的忘记密码与邮箱验证路由：项目未配 SMTP，挂上却不发信比没有更糟。管理员可以在后台为普通用户签发一次性重置令牌（见下方「重置链接签发」），再把拼好的重置链接线下转交用户，用户在用户端重置页凭令牌消费（见下方「重置密码消费」）。超管密码丢失的恢复通道是 `scripts/seed_admin.py --force-reset`。
 
 ## 会话与 Cookie
 
@@ -60,7 +61,7 @@ description: fastapi-users 的 HttpOnly Cookie 会话、三档 RBAC 边界、限
 
 | 端点 | 维度 | 配置项 | 默认 |
 | --- | --- | --- | --- |
-| 注册、登录 | 来源 IP | `AUTH_RATE_LIMIT_PER_MINUTE` | 10 |
+| 注册、登录、重置密码消费 | 来源 IP（按路径末段分桶，各自计数） | `AUTH_RATE_LIMIT_PER_MINUTE` | 10 |
 | 对话（`/api/chat`、`/api/chat/title` 共用一个桶） | 账号 | `CHAT_RATE_LIMIT_PER_MINUTE` | 30 |
 | 跨设备同步（push + pull 共用一个桶） | 账号 | `SYNC_RATE_LIMIT_PER_MINUTE` | 120 |
 | 改密码 | 账号 | `CHANGE_PASSWORD_RATE_LIMIT_PER_MINUTE` | 5 |
@@ -111,9 +112,22 @@ IP 取值只采信受信代理标头：直连对端必须落在 `TRUSTED_PROXY_I
 
 令牌由框架方法签发，不自研签名格式：`BaseUserManager.forgot_password(user)` 用 `AUTH_SECRET` 生成 JWT（指纹绑定当前密码哈希），在 `on_after_forgot_password` 钩子里把令牌交给端点；端点在请求级 manager 实例上临时接住该钩子，有效期取框架的 `reset_password_token_lifetime_seconds`（默认 3600 秒），响应体回 `{reset_token, expires_in}`。审计只记 `user.password_reset_link` 动作，令牌值绝不进审计行或日志。
 
-::: warning 消费前提缺口
-框架的消费端 `UserManager.reset_password` 在 manager 上存在，但产品没有挂任何公开路由、用户端也没有重置密码页面组件，管理后台拿到令牌后只能由管理员通过安全渠道手动交给用户。令牌真正可自助消费的前提是后续接入一个改密入口（校验令牌后调用框架消费端），不在本批范围。
-:::
+## 重置密码消费
+
+完整闭环是「管理员签发 → 线下安全转交 → 用户凭令牌消费」，没有邮件通道，也不提供按邮箱自助申请令牌的入口（无发出通道时那条路只会给枚举面）：
+
+1. 管理员在管理后台调用 `POST /api/admin/users/{id}/reset-link` 拿到 `{reset_token, expires_in}` 后，把链接拼成 `<站点>/reset-password?token=<reset_token>`，通过安全渠道（当面、内网IM等）交给用户。签发端回的仍只是裸令牌，拼链接是管理员/前端一侧的人工动作，后端响应形状不变。
+2. 用户打开链接落到用户端重置页（`/reset-password`，无登录态要求，与登录三态分流无关）：页面从查询串读 `token`，填新密码 + 确认密码提交。没有 `token` 参数时页面只显示「链接不完整，请向管理员索取完整链接」并不渲染表单。令牌只存在于页面内存状态中，不进任何持久化。
+3. 前端调 `POST /api/auth/reset-password`（JSON `{token, password}`），后端走框架 `BaseUserManager.reset_password` 消费：验 JWT 签名与过期、按 `sub` 取用户、核对绑定签发时密码哈希的指纹、拒绝停用账号，再经 `_update` 按与注册相同的 `validate_password` 校验新密码强度并落库。
+
+几个刻意的口径：
+
+- **有效期与一次性**：框架默认 3600 秒；JWT 里带签发时密码哈希的指纹，密码成功变更后指纹不再匹配，同一令牌天然只能用一次。
+- **统一错误**：令牌无效、已过期、已消费、指向的用户不存在、账号被封禁，一律回同一个 400 `RESET_PASSWORD_BAD_TOKEN`，响应上不可区分，不泄露账号存在性与封禁状态。新密码强度不合规回 400 `RESET_PASSWORD_INVALID_PASSWORD: <reason>` 并带具体原因（与注册同口径），且令牌未被消费，改好强度可原地重试。
+- **封禁一致性**：签发端拒绝给封禁账号签发，消费端同样拒绝——框架对停用账号抛 `UserInactive`，端点把它并入统一 400。封禁语义是「账号不可用」，持有旧令牌也不能借重置绕过封禁登录；解封后应重新签发。重置本身不改变角色与封禁状态。
+- **旧会话全失效**：框架的 `reset_password` 走内部 `_update` 而非 `update`，不会触发 `on_after_update` 的删会话钩子（改密走的是后者），所以消费端成功后显式调用 `delete_user_access_tokens`——密码可能已泄露，旧会话必须全死，与改密一致。
+- **限流**：复用认证 IP 桶（`AUTH_RATE_LIMIT_PER_MINUTE`，默认 10/分钟），按路径末段 `reset-password` 自成分桶。JWT 空间足够大，但爆破防御层不能缺。
+- **审计**：这是自助面不是管理面，不写 `admin_audit`；成功/拒绝各记一行普通日志，只含用户 id 或异常类型，不含令牌与密码。
 
 ## 播种初始超级管理员
 
@@ -158,7 +172,7 @@ python -c 'import secrets; print(secrets.token_urlsafe(48))'
 
 - `app/roles.py` — 角色取值、等级顺序、字符串解析
 - `app/services/auth.py` — Cookie 后端、会话策略、鉴权依赖
-- `app/api/auth.py` — 注册 / 登录 / 登出 / me / 改密路由
+- `app/api/auth.py` — 注册 / 登录 / 登出 / me / 改密 / 重置密码消费路由
 - `app/api/rate_limit.py` — 滑动窗口限流与可信代理解析
 - `app/db/models/user.py` — User / AccessToken 与 token 摘要
 - `app/db/maintenance.py` — 过期会话清理、按用户踢下线

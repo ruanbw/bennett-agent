@@ -1,7 +1,8 @@
-"""认证 HTTP 接口：注册 / 登录 / 登出 / 当前用户。
+"""认证 HTTP 接口：注册 / 登录 / 登出 / 当前用户 / 改密 / 重置密码消费。
 
 登录必须发表单编码（`username` 填邮箱 + `password`），发 JSON 直接 422；凭据错误返回 400，401 专指没有有效登录态。
-没有忘记密码 / 邮箱验证路由：未配 SMTP，挂上却不发信比没有更糟；超管密码丢失只能 `seed_admin.py --force-reset`。
+没有按邮箱自助申请的忘记密码 / 邮箱验证路由：未配 SMTP，挂上却不发信比没有更糟。重置只有凭令牌消费一条路
+（令牌由管理员线下转交，无邮件通道）；超管密码丢失只能 `seed_admin.py --force-reset`。
 """
 
 import logging
@@ -9,13 +10,26 @@ import logging
 import anyio
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from fastapi.routing import APIRoute
-from fastapi_users.exceptions import InvalidPasswordException, UserAlreadyExists
+from fastapi_users.exceptions import (
+    InvalidPasswordException,
+    InvalidResetPasswordToken,
+    UserAlreadyExists,
+    UserInactive,
+    UserNotExists,
+)
 from fastapi_users.router.common import ErrorCode
 
 from app.api.rate_limit import enforce_auth_rate_limit, make_limiter, too_many
 from app.config import settings
-from app.db import User
-from app.schemas.user import PasswordChangeRequest, StepUpRequest, UserCreate, UserRead, UserUpdate
+from app.db import User, delete_user_access_tokens
+from app.schemas.user import (
+    PasswordChangeRequest,
+    PasswordResetRequest,
+    StepUpRequest,
+    UserCreate,
+    UserRead,
+    UserUpdate,
+)
 from app.services.auth import (
     MIN_PASSWORD_LENGTH,
     UserManager,
@@ -125,6 +139,76 @@ async def register_account(
             detail=f"REGISTER_INVALID_PASSWORD: {exc.reason}",
         ) from exc
     return Response(status_code=status.HTTP_202_ACCEPTED)
+
+
+# POST /api/auth/reset-password
+#
+# 令牌消费端：没有按邮箱自助申请的公开入口（无 SMTP，发不出去的申请只会给枚举面），
+# 只有管理员签发（POST /api/admin/users/{id}/reset-link）后线下转交令牌这一条闭环。
+# 限流复用认证 IP 桶 `enforce_auth_rate_limit`：它按路径末段分桶，本端点的键就是
+# 独立的 `reset-password` 作用域，不与 login/register 共用配额。JWT 令牌空间足够大、
+# 靠猜命中的概率可忽略，但爆破面不能没有防御层——同一 IP 一分钟十次的上限与登录同级，
+# 正常消费一次就够（输错新密码强度被拒后令牌未被消费，可原地重试）。
+@router.post(
+    "/reset-password",
+    status_code=status.HTTP_204_NO_CONTENT,
+    summary="重置密码（凭管理员签发的令牌）",
+    description=(
+        "凭管理员签发的重置令牌（`POST /api/admin/users/{id}/reset-link` 的响应）设置新密码。"
+        "本部署**没有邮件通道**：管理员把令牌拼成 `<站点>/reset-password?token=...` 通过安全渠道"
+        "交给用户，用户在重置页提交。本端点不提供按邮箱自助申请令牌。"
+        "令牌有效期 3600 秒且一次性（指纹绑定签发时的密码哈希，密码一变即失效）。"
+        "令牌无效/过期/已消费统一返回 400 `RESET_PASSWORD_BAD_TOKEN`，不区分原因；"
+        "新密码不合规返回 400 `RESET_PASSWORD_INVALID_PASSWORD: <reason>`。消费成功后该账号全部会话立即失效。"
+    ),
+    dependencies=[Depends(enforce_auth_rate_limit)],
+)
+async def reset_password(
+    payload: PasswordResetRequest,
+    request: Request,
+    user_manager: UserManager = Depends(get_user_manager),  # noqa: B008
+) -> Response:
+    """凭管理员签发的令牌重置密码，成功后该账号的全部会话立即失效。
+
+    消费走框架 `BaseUserManager.reset_password(token, password, request)`：它验 JWT
+    签名与过期、按 `sub` 取用户、核对指纹（绑定签发时的密码哈希，故令牌一次性）、
+    拒停用账号，再经 `_update` 校验新密码强度并落库。本项目不覆盖它，原因见各分支：
+
+    - 强度不合规（`InvalidPasswordException`）：框架在写库前校验、失败不落库也不
+      消费令牌（指纹仍与旧哈希匹配），所以回 400 带 `RESET_PASSWORD_INVALID_PASSWORD: <reason>`
+      后用户可用同一令牌原地重试——与注册的密码错误同口径（策略不是身份信息）。
+    - 令牌无效/过期/已消费（`InvalidResetPasswordToken`）、令牌指向的用户不存在
+      （`UserNotExists`，框架 `get` 抛出）、账号已封禁（`UserInactive`）：三者统一回
+      400 `RESET_PASSWORD_BAD_TOKEN`，响应上不可区分，不泄露账号是否存在、是否封禁。
+      封禁口径与签发端一致：签发端拒绝给封禁账号签发（`is_active=False` 时 400），
+      消费端同样拒绝——封禁语义是「账号不可用」，持有令牌也不能借重置绕过封禁登录；
+      若账号在签发后被封禁，解封后应重新签发而不是复用旧令牌。
+    - 会话失效必须端点层显式做：框架 `reset_password` 走 `_update` 而非 `update`，
+      不触发 `on_after_update`（改密靠后者删会话），所以这里显式对齐改密口径，重置
+      成功后删该用户全部会话行。密码重置场景恰是「密码可能已泄露」，旧会话必须全死。
+    """
+    try:
+        user = await user_manager.reset_password(payload.token, payload.password, request=request)
+    except InvalidPasswordException as exc:
+        # 与注册保持同一个错误形状（机器码前缀 + reason）：前端把 reason 直接展示给用户，
+        # 令牌没有被消费（框架写库前就抛了错），用户改正强度后可原地重试。
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"{ErrorCode.RESET_PASSWORD_INVALID_PASSWORD}: {exc.reason}",
+        ) from exc
+    except (InvalidResetPasswordToken, UserNotExists, UserInactive) as exc:
+        # 统一口径：不区分「令牌过期」「用户不存在」「账号封禁」——响应可区分即是枚举信号。
+        # 日志只记异常类型（运维定位用），不记令牌、密码或账号标识。
+        logger.warning("密码重置被拒: reason=%s", type(exc).__name__)
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=ErrorCode.RESET_PASSWORD_BAD_TOKEN,
+        ) from exc
+
+    removed = await delete_user_access_tokens(user.id)
+    # 普通日志一行收尾（自助面，不走管理面 admin_audit）；只记用户 id 与失效数，绝不记令牌/密码。
+    logger.info("密码重置成功，已失效其全部会话: id=%s 删除=%d", user.id, removed)
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
 #: 改密限流桶，按账号计数（登录是 IP 桶）：挡的是拿到会话后反复试当前密码与用 Argon2 打满 CPU。

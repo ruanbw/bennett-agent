@@ -34,6 +34,7 @@ import {
   modeAfterRegister,
   register,
   registerWithSession,
+  resetPassword,
   verifyStepUp,
   withPending,
 } from './auth'
@@ -672,6 +673,18 @@ describe('describeAuthError', () => {
     expect(describeAuthError('密码至少需要 8 个字符')).toBe('密码至少需要 8 个字符')
   })
 
+  it('重置令牌统一错误码翻成「找管理员重新签发」（不区分过期/已消费/封禁）', () => {
+    expect(describeAuthError('RESET_PASSWORD_BAD_TOKEN')).toBe(
+      '重置链接无效或已过期，请向管理员索取新的重置链接'
+    )
+  })
+
+  it('重置密码强度错误透出后端 reason，只去掉机器码前缀', () => {
+    expect(
+      describeAuthError('RESET_PASSWORD_INVALID_PASSWORD: 密码至少需要 12 个字符')
+    ).toBe('密码至少需要 12 个字符')
+  })
+
   it('未知内容补中文前缀，但原文保留（不吞可诊断信息）', () => {
     expect(describeAuthError('SOME_NEW_CODE')).toBe('认证请求失败：SOME_NEW_CODE')
   })
@@ -767,6 +780,62 @@ describe('describeStepUpError', () => {
 
   it('其余状态退回既有认证错误口径（422 字段校验映射）', () => {
     expect(describeStepUpError('password: Field required', 422)).toBe('密码为必填项')
+  })
+})
+
+// ---------------------------------------------------------------------
+// resetPassword：契约 POST /api/auth/reset-password，204 成功、400 统一 token 错误 / 强度错误
+// ---------------------------------------------------------------------
+describe('resetPassword', () => {
+  it('发 JSON {token, password} 到重置端点，带 cookie 且不触发全局 401', async () => {
+    const { calls } = stubFetch({ ok: true, status: 204 })
+    const onUnauthorized = vi.fn()
+    trackListener(onUnauthorized)
+
+    const result = await resetPassword({ token: 'tok.en.value', password: 'new-password-123' })
+
+    expect(result).toEqual({ ok: true })
+    expect(calls[0].url).toBe(`${API_BASE_URL}/api/auth/reset-password`)
+    expect(calls[0].init.method).toBe('POST')
+    expect(calls[0].init.credentials).toBe('include')
+    expect(calls[0].init.headers).toMatchObject({ 'Content-Type': 'application/json' })
+    expect(JSON.parse(calls[0].init.body as string)).toEqual({
+      token: 'tok.en.value',
+      password: 'new-password-123',
+    })
+    expect(calls[0].init.signal).toBeInstanceOf(AbortSignal)
+    expect(onUnauthorized).not.toHaveBeenCalled()
+  })
+
+  it('400 统一 token 错误显示为「无效或已过期」，强度错误透出原因', async () => {
+    stubFetch(
+      { ok: false, status: 400, json: async () => ({ detail: 'RESET_PASSWORD_BAD_TOKEN' }) },
+      {
+        ok: false,
+        status: 400,
+        json: async () => ({
+          detail: 'RESET_PASSWORD_INVALID_PASSWORD: 密码至少需要 12 个字符',
+        }),
+      },
+    )
+
+    await expect(
+      resetPassword({ token: 'bad', password: 'new-password-123' }),
+    ).resolves.toEqual({
+      ok: false,
+      message: '重置链接无效或已过期，请向管理员索取新的重置链接',
+    })
+    await expect(
+      resetPassword({ token: 'tok.en.value', password: 'short' }),
+    ).resolves.toEqual({ ok: false, message: '密码至少需要 12 个字符' })
+  })
+
+  it('网络失败给出连接提示而不是把异常抛给页面', async () => {
+    stubFetch({ error: new Error('Failed to fetch') })
+
+    await expect(
+      resetPassword({ token: 'tok.en.value', password: 'new-password-123' }),
+    ).resolves.toEqual({ ok: false, message: '无法连接服务器，请检查网络后重试' })
   })
 })
 
