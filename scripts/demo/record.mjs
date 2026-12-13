@@ -183,18 +183,105 @@ async function waitForTurnEnd(page, { timeoutMs = 300_000 } = {}) {
 }
 
 /**
- * 等「我的电脑」这一组过程行出现——它的出现意味着模型真的动过沙箱：
- * 写文件、执行命令、或重置机器。只等「思考完了」不够，思考不产生任何证据。
+ * 过程组（「思考 + 工具调用」折叠块）计数。按钮 aria-label 形如
+ * `展开过程：执行了命令` / `收起过程：…`。
+ *
+ * 不能匹配「我的电脑」：右上角的沙箱状态指示器 aria-label 也带这三个字，
+ * 它从页面加载起就存在，会把「工具还没跑」误判成「已经在沙箱里操作」。
  */
-async function waitForSandboxStep(page, { timeoutMs = 300_000, minCount = 1 } = {}) {
+async function countTraceGroups(page) {
+  return page.evaluate(
+    () =>
+      [...document.querySelectorAll('button[aria-label]')].filter(
+        (button) =>
+          button.getClientRects().length > 0 &&
+          /^(展开过程|收起过程)：/.test(button.getAttribute('aria-label') || ''),
+      ).length,
+  );
+}
+
+async function waitForTraceGroup(page, { minCount = 1, timeoutMs = 90_000 } = {}) {
   await page.waitForFunction(
     (need) =>
-      [...document.querySelectorAll('button[aria-label]')].filter((button) =>
-        /我的电脑/.test(button.getAttribute('aria-label') || ''),
+      [...document.querySelectorAll('button[aria-label]')].filter(
+        (button) =>
+          button.getClientRects().length > 0 &&
+          /^(展开过程|收起过程)：/.test(button.getAttribute('aria-label') || ''),
       ).length >= need,
     minCount,
     { timeout: timeoutMs },
   );
+}
+
+async function isTurnRunning(page) {
+  return (await page.getByLabel('停止生成').count()) > 0;
+}
+
+/**
+ * 处理审批卡：勾「批准一次」→ 提交决定 → 如有高风险二次确认再点「确认执行」。
+ *
+ * safe_write 工具（sandbox_exec / sandbox_write_file）不看会话权限，必须逐次批准；
+ * 不处理的话脚本会把审批卡误当成「这一轮结束了」，后面的过程组也点不开。
+ */
+async function hasApprovalCard(page) {
+  const card = page.getByText('需要你批准才能继续').first();
+  return (await card.count()) > 0 && (await card.isVisible());
+}
+
+async function approvePending(page) {
+  const approveButtons = page.getByRole('button', { name: '批准一次' });
+  const count = await approveButtons.count();
+  for (let i = 0; i < count; i += 1) {
+    await approveButtons.nth(i).click();
+  }
+  await page.getByRole('button', { name: '提交决定' }).click();
+  const confirm = page.getByRole('button', { name: '确认执行' });
+  if ((await confirm.count()) > 0) {
+    await confirm.click();
+  }
+}
+
+/** 等审批卡并批准；没有审批就等这一轮自己结束。返回是否出现过审批卡。 */
+async function driveThroughApproval(
+  page,
+  timeline,
+  {
+    timeoutMs = 180_000,
+    approvalMark = 'approval',
+    approvedMark = 'approved',
+    toolMark = 'tool',
+  } = {},
+) {
+  const deadline = Date.now() + timeoutMs;
+  let sawApproval = false;
+  let toolMarked = false;
+  while (Date.now() < deadline) {
+    if (await hasApprovalCard(page)) {
+      timeline.mark(approvalMark);
+      await sleep(page, 1800);
+      await approvePending(page);
+      sawApproval = true;
+      timeline.mark(approvedMark);
+      if (!toolMarked) {
+        timeline.mark(toolMark);
+        toolMarked = true;
+      }
+      await sleep(page, 900);
+      continue;
+    }
+    if (!(await isTurnRunning(page))) {
+      // 审批卡是「本轮结束」之后才渲染的：停止按钮消失和卡片出现之间有 1~2s 空档，
+      // 最多再等 6s；立刻返回会把审批卡留在页面上，后续过程组也点不开。
+      for (let i = 0; i < 12; i += 1) {
+        await sleep(page, 500);
+        if (await hasApprovalCard(page)) break;
+      }
+      if (await hasApprovalCard(page)) continue;
+      return sawApproval;
+    }
+    await sleep(page, 500);
+  }
+  throw new Error('等审批卡或这一轮结束超时');
 }
 
 /** 当前页面上「我的电脑」过程组有几个——第二轮要等**新增**的那一个，不是旧的。 */
@@ -210,13 +297,17 @@ async function showContextUsage(page) {
   return true;
 }
 
-async function countSandboxSteps(page) {
-  return page.evaluate(
-    () =>
-      [...document.querySelectorAll('button[aria-label]')].filter((button) =>
-        /我的电脑/.test(button.getAttribute('aria-label') || ''),
-      ).length,
-  );
+/**
+ * 打开「我的电脑」面板：展开会让轮询从 120s 切到 20s，并立刻补一次请求，
+ * 右上角状态才会从「还没有启动」变成「已就绪」——否则录屏里会出现
+ * 「明明已经跑完代码，状态还写着没启动」的矛盾画面。
+ */
+async function showSandboxPanel(page) {
+  const trigger = page.locator('button[aria-label*="查看我的电脑"]').first();
+  if ((await trigger.count()) === 0) return false;
+  await trigger.click();
+  await page.waitForTimeout(2600);
+  return true;
 }
 
 /**
@@ -237,8 +328,10 @@ async function showModelPicker(page) {
 /** 点开过程组（`展开过程：…`），把脚本路径、退出码、每步耗时露出来。 */
 async function expandTrace(page) {
   const toggle = page.getByRole('button', { name: /^展开过程/ }).last();
+  if ((await toggle.count()) === 0) return false;
   await toggle.click();
   await page.getByRole('button', { name: /^收起过程/ }).last().waitFor({ state: 'visible' });
+  return true;
 }
 
 async function sendPrompt(page, text, { typingDelay }) {
@@ -294,18 +387,31 @@ async function main() {
     timeline.mark('typing');
 
     let composer = await sendPrompt(page, args.prompt, args);
+    const traceBefore = await countTraceGroups(page);
     await sleep(page, 900);
     timeline.mark('submitted');
     await composer.press('Enter');
 
-    // 「已在我的电脑上操作」= 这一轮真的动了那台机器
-    await waitForSandboxStep(page);
-    timeline.mark('tool');
+    // safe_write 工具会先弹审批卡：把「停下来问你」这一段也录进去
+    const sawApproval = await driveThroughApproval(page, timeline);
+    if (!sawApproval) {
+      // 没有审批：等过程组出现再开始「执行」这一段
+      await waitForTraceGroup(page, { minCount: traceBefore + 1, timeoutMs: 60_000 }).catch(() => {});
+      timeline.mark('tool');
+    }
     await sleep(page, 900);
 
     await waitForTurnEnd(page);
     timeline.mark('answered');
     await sleep(page, 1800);
+
+    // 先打开「我的电脑」面板触发一次状态刷新，再拍过程组；否则右上角会一直停在
+    // 「还没有启动」（收起态轮询是 120s，一轮演示根本等不到）。
+    timeline.mark('sandbox');
+    await showSandboxPanel(page);
+    await sleep(page, 1200);
+    await page.keyboard.press('Escape');
+    await sleep(page, 700);
 
     // 展开过程组：这是「真的跑了」最硬的证据（脚本路径、退出码、每步耗时）
     await expandTrace(page);
@@ -325,20 +431,21 @@ async function main() {
     composer = await sendPrompt(page, args.followUp, args);
     await sleep(page, 900);
     timeline.mark('submitted2');
+    const before = await countTraceGroups(page);
     await composer.press('Enter');
 
-    // 第二轮不一定再调工具（有时它凭记忆就回答了），有就标出来，没有也继续走。
-    // 这里必须按**新增**的过程组计数等待：第一轮那个组还在 DOM 里，按「存在」判断会立刻返回。
-    //
-    // 两种结果要分别打不同的 mark：`tool2` 是有画面变化的阶段（可以慢），`wait2` 是
-    // 同屏不动的长思考（必须加速）。合成一个 mark 会让「这次没调工具」的录屏出现
-    // 半分钟的静止画面——剪辑脚本按 mark 名配速度，它没法从画面里看出该加速。
-    const before = await countSandboxSteps(page);
-    const sawTool = await Promise.race([
-      waitForSandboxStep(page, { minCount: before + 1, timeoutMs: 90_000 }).then(() => true),
-      page.waitForTimeout(25_000).then(() => false),
-    ]);
-    timeline.mark(sawTool ? 'tool2' : 'wait2');
+    // 第二轮同样可能再要一次审批（safe_write 不看会话权限）；处理好再判断有没有新过程组。
+    const hadApproval2 = await driveThroughApproval(page, timeline, {
+      approvalMark: 'approval2',
+      approvedMark: 'approved2',
+      toolMark: 'tool2',
+    });
+    if (!hadApproval2) {
+      // 没有审批：按**新增**的过程组判断这一轮有没有调工具。
+      // `tool2` 是有画面变化的阶段（可以慢），`wait2` 是同屏不动的长思考（必须加速）。
+      const after = await countTraceGroups(page);
+      timeline.mark(after > before ? 'tool2' : 'wait2');
+    }
 
     await waitForTurnEnd(page);
     timeline.mark('answered2');

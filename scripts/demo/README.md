@@ -4,7 +4,7 @@ README 开头的两段视频都由这里的脚本产出：
 
 | 物料 | 录什么 | 脚本 |
 | --- | --- | --- |
-| `docs/public/demo/demo.mp4` / `demo.gif` / `cover.png` | 用户端：对话 + 沙箱真跑代码 + 上下文预算 | `record.mjs` + `make-video.py` |
+| `docs/public/demo/demo.mp4` / `demo.gif` / `cover.png` | 用户端：审批 + 沙箱真跑代码 + 我的电脑 + 上下文预算 | `record.mjs` + `make-video.py` |
 | `docs/public/demo-admin/demo.mp4` / `cover.png` | 管理端：提供商/模型、用户与角色；后端：`/docs`、探针、指标 | `record-admin.mjs` + `make-video.py` |
 
 两组产物都由 `docs/public/demo/index.html`（GitHub Pages 播放页）引用，README 的封面图链到那一页。
@@ -39,7 +39,7 @@ DEMO_EMAIL=demo@example.com DEMO_PASSWORD='...' node record.mjs --out docs/publi
 uv run python ../../scripts/demo/make-video.py
 ```
 
-`record.mjs` 会：登录 → 打开模型选择器 → 键入提问 → 等这一轮跑完 → 展开工具轨迹 → 开上下文弹层 → 追问一句确认工作区还在。同时把每个阶段的时间戳写进 `timeline.json`。
+`record.mjs` 会：登录 → 打开模型选择器 → 键入提问 → 如果弹出审批卡就点「批准一次」并提交 → 等这一轮跑完 → 打开「我的电脑」刷新状态 → 展开工具轨迹 → 开上下文弹层 → 追问一句确认工作区还在。同时把每个阶段的时间戳写进 `timeline.json`。
 
 `make-video.py` 按阶段变速（默认值在文件顶部的 `DEFAULT_SPEEDS`）：
 
@@ -50,7 +50,10 @@ uv run python ../../scripts/demo/make-video.py
 | `models` | 打开模型选择器 | 1.0× |
 | `typing` | 键入提问 | 1.1× |
 | `submitted` | 等模型 / 建机器 | 2.5× |
+| `approval` | 审批卡停留（safe_write 每次都要批） | 1.0× |
+| `approved` | 提交审批到继续执行 | 1.5× |
 | `tool` | 执行 + 流式回答 | 1.0× |
+| `sandbox` | 打开「我的电脑」面板 | 1.0× |
 | `answered` | 结果停留 | 1.0× |
 | `expanded` | 展开工具轨迹 | 1.0× |
 | `usage` | 上下文用量弹层 | 1.0× |
@@ -61,6 +64,12 @@ uv run python ../../scripts/demo/make-video.py
 临时调参不用改代码：`make-video.py --speed submitted=4 --cut ready`。
 
 `wait2` 是分支：第二轮模型有时会凭上一轮的上下文直接回答、不再进沙箱。录屏脚本按「过程组数量是否新增」判断，没有就落 `wait2` 这个 mark——**它必须和 `tool2` 分开**，否则那段十几秒的静止画面会被当成有内容的阶段原速播放。
+
+## 审批卡：必须录，也必须点
+
+`sandbox_exec` / `sandbox_write_file` 是 `safe_write`，**不看会话权限**，每次调用都会先弹审批卡。脚本在 `driveThroughApproval` 里等卡片出现，点「批准一次」→「提交决定」→ 如有「确认执行」再点；第一轮和第二轮分开处理，避免把审批卡误当成「这一轮结束了」。
+
+审批卡是停止按钮消失后 1~2 秒才渲染的，脚本会再多等最多 6 秒；不等就会在卡片出现前继续，后面的过程组也点不开。
 
 ## 录管理端 + 后端（README 的第二段）
 
