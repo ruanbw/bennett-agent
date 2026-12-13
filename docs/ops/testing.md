@@ -13,7 +13,7 @@ description: 零基础设施的后端测试怎么跑、tests/ 与 quality/tests/
 
 | 原则 | 做法 | 反例（不要写） |
 | --- | --- | --- |
-| 不连数据库 | 直接调用服务层 / 路由处理函数，把 session、provider、redis 传替身 | 起一个 TestClient 连真库跑迁移 |
+| 不连数据库 | 直接调用服务层 / 路由处理函数，把 session、provider、redis 传替身 | 起一个 TestClient 连真库建表 |
 | 不连真实 Redis | `tests/conftest.py` 注入进程内 fakeredis | 依赖本机 6379 上有 Redis |
 | 不打真实模型 | 替身上游客户端或事件生成器 | 在用例里真的调一次 LiteLLM |
 | 不起沙箱 | 替身 provider，`SANDBOX_ENABLED=false` | 真建一台容器 |

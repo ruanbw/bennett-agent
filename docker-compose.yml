@@ -30,7 +30,7 @@
 #
 # `sql/init.sql` 整段幂等、在单个事务里执行，多实例同时启动也安全：并发 DDL 由
 # Postgres 自己的锁串行化，`CREATE ... IF NOT EXISTS` 重复执行无副作用。
-# 直接用改脚本 + 重建库的流程，不维护增量迁移（见 README「数据库结构」）。
+# 直接用改脚本 + 重建库的流程，不维护增量迁移（见 docs/guide/deployment.md「数据库结构」）。
 #
 # ## 用法
 #

@@ -15,14 +15,13 @@ docker compose down -v && docker compose up -d postgres
 
 改完跑一次 `uv run pytest tests/test_schema_guard.py`：它比对 SQLAlchemy 模型的 metadata 与 `sql/init.sql`，是漂移真正的来源（CI 是空库，走不到「库已存在」那条分支）。
 
-## 生产库升级：Alembic 增量迁移
+## 不做增量迁移
 
-生产库不能 `down -v` 重建，升级走 Alembic（`migrations/` + `alembic.ini`，`script_location` 指向前者）。它与 `init.sql` **共存而非替换**：表结构的事实来源仍是脚本，Alembic 只负责「已有库怎么从 A 挪到 B」。
+项目仍在开发阶段，改表只有一条路径：改 `sql/init.sql`，重建开发库，数据一起丢。**不维护迁移脚本**——每次改表写两遍（脚本 + 迁移）是为「已有数据不能丢」付的价钱，现在还没到需要付的时候。
 
-- 新库 / 开发库不变：启动时执行 `init.sql`，baseline（`migrations/versions/0001_baseline.py`）自动 stamp，不需要手动 `upgrade`。
-- 生产改表 = 改 `sql/init.sql` + `uv run alembic revision -m "..."` 手写一个增量脚本，两者一起提交，然后在生产跑 `uv run alembic upgrade head`。第一个可参照的实例是 `migrations/versions/0002_sync_tombstone_gc.py`（`ADD COLUMN IF NOT EXISTS` + 存量数据回填 + 部分索引）。
-- 禁用 `--autogenerate` 直出：它会把「模型与库的差」全写进脚本，包括你不打算动的历史遗留。
-- baseline 幂等：业务表已经在就只建/更新 `alembic_version`，不在则报错引导先跑 `init.sql`——首建永远归启动守卫，Alembic 只管增量。`tests/test_migrations.py` 离线锁住了这四件事（单链、stamp 分支、downgrade 只删版本行、env.py 的两个绑定）。
+真正部署过的库由启动守卫兜底：它不接受「表在、列不在」的库，会把缺的列 / 约束 / 索引渲染成可复制的 DDL，手工执行后再启动（完整流程见[部署](../guide/deployment.md)）。
+
+以后确实需要「带数据平滑升级」时再引入迁移工具，Git 历史里的旧基线仍可取回（`git log -- migrations/`）；在那之前，多一层迁移只会多一处漂移来源。
 
 ## 表关系
 
