@@ -544,16 +544,28 @@ export async function fetchChatRunSnapshot(runId: string, signal?: AbortSignal):
 }
 
 /**
+ * 取消请求的上界。
+ *
+ * 正常一次 POST 远用不了这么久；但这一跳不设上界时，连接半开 / LB 黑洞会让
+ * `stopChatRun` 一直等它，永远走不到断本地跟随那一步——停止键就被这条请求挟持了。
+ * 5s 足够宽于正常取消，又短到用户感觉不到等待。
+ */
+export const CANCEL_REQUEST_TIMEOUT_MS = 5_000;
+
+/**
  * 请求取消一个后台 run：`POST /api/chat/runs/{id}/cancel`，回快照。
  *
  * 这是「已受理」的确认而不是「已停下」的承诺：快照 state 仍在途、`cancel_requested=true`
- * 就是受理完成（执行器在分片检查点收尾）；已终态时回当前状态快照（幂等）。任何失败都回
- * null——停止动作先调它再断本地跟随时，调不通也得让用户能停下观看（服务端 run 的命运
- * 归 DB 里的取消意图，不归这一条请求的成败），日志口径在调用方。
+ * 就是受理完成（执行器在分片检查点收尾）；已终态时回当前状态快照（幂等）。任何失败
+ * （含超时）都回 null——停止动作先调它再断本地跟随时，调不通也得让用户能停下观看
+ * （服务端 run 的命运归 DB 里的取消意图，不归这一条请求的成败），日志口径在调用方。
  */
 export async function cancelChatRun(runId: string): Promise<ChatRunSnapshot | null> {
   try {
-    const response = await apiFetch(`/api/chat/runs/${encodeURIComponent(runId)}/cancel`, { method: 'POST' });
+    const response = await apiFetch(`/api/chat/runs/${encodeURIComponent(runId)}/cancel`, {
+      method: 'POST',
+      timeoutMs: CANCEL_REQUEST_TIMEOUT_MS,
+    });
     if (!response.ok) return null;
     return (await response.json()) as ChatRunSnapshot;
   } catch {

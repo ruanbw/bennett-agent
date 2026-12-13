@@ -4,6 +4,7 @@ import { TRANSPORT_INCOMPLETE, type ChatEvent } from '../types'
 import { CONNECT_TIMEOUT_MESSAGE } from './api'
 import { API_BASE_URL } from './constants'
 import {
+  CANCEL_REQUEST_TIMEOUT_MS,
   IDLE_TIMEOUT_MS,
   MAX_FRAME_CHARS,
   PRE_HEADER_TIMEOUT_MS,
@@ -1046,5 +1047,41 @@ describe('后台 run 灰度路径（响应头 run_id / 帧 seq / 续看）', () 
       }),
     )
     await expect(cancelChatRun('run_cancel1')).resolves.toBeNull()
+  })
+
+  it('cancelChatRun 请求挂住：到点中止并回 null，不让停止动作被这条 POST 挟持', async () => {
+    // 只有请求 reject 才会走到 catch；连接半开 / LB 黑洞时 fetch 永远不返回，
+    // 没有上界的话调用方会一直等在这里，断本地跟随那一步永远轮不到。
+    vi.useFakeTimers()
+    try {
+      const fetchMock = vi.fn(
+        (_url: string, init: { signal?: AbortSignal }) =>
+          new Promise((_resolve, reject) => {
+            const signal = init.signal
+            if (!signal) return
+            // connectGuard 用 TimeoutError 中止，这里原样把理由交给 fetch 的拒绝路径
+            if (signal.aborted) {
+              reject(signal.reason)
+              return
+            }
+            signal.addEventListener('abort', () => reject(signal.reason), { once: true })
+          }),
+      )
+      vi.stubGlobal('fetch', fetchMock)
+
+      let settled = false
+      const outcome = cancelChatRun('run_stuck1').then((snapshot) => {
+        settled = true
+        return snapshot
+      })
+
+      await vi.advanceTimersByTimeAsync(CANCEL_REQUEST_TIMEOUT_MS - 1)
+      expect(settled).toBe(false)
+
+      await vi.advanceTimersByTimeAsync(2)
+      await expect(outcome).resolves.toBeNull()
+    } finally {
+      vi.useRealTimers()
+    }
   })
 })
