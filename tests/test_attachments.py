@@ -70,6 +70,68 @@ def test_text_with_nul_bytes_is_rejected_as_binary() -> None:
         detect_attachment("fake.txt", b"abc\x00def")
 
 
+@pytest.mark.parametrize(
+    "extension",
+    [
+        "py",
+        "ts",
+        "tsx",
+        "js",
+        "jsx",
+        "mjs",
+        "cjs",
+        "go",
+        "rs",
+        "java",
+        "c",
+        "h",
+        "cpp",
+        "cc",
+        "hpp",
+        "cs",
+        "rb",
+        "php",
+        "swift",
+        "kt",
+        "kts",
+        "scala",
+        "sql",
+        "sh",
+        "bash",
+        "zsh",
+        "toml",
+        "ini",
+        "cfg",
+        "conf",
+        "vue",
+    ],
+)
+def test_code_and_config_text_extensions_are_accepted(extension: str) -> None:
+    detected = detect_attachment(f"main.{extension}", "第一行\nsecond line\n".encode())
+    assert detected.kind == "text"
+    assert detected.extension == extension
+    assert detected.content_type == "text/plain"
+
+
+@pytest.mark.parametrize("filename", ["main.py", "app.ts", "query.sql", "run.sh", "config.toml"])
+def test_code_text_with_nul_bytes_is_still_rejected_as_binary(filename: str) -> None:
+    with pytest.raises(AttachmentValidationError, match="二进制"):
+        detect_attachment(filename, b"abc\x00def")
+
+
+def test_code_text_with_high_control_ratio_is_still_rejected_as_binary() -> None:
+    with pytest.raises(AttachmentValidationError, match="不是可读文本"):
+        detect_attachment("run.sh", b"echo hi\n" + bytes([1, 2, 3, 4]) * 4)
+
+
+@pytest.mark.parametrize(
+    "filename", ["page.html", "page.htm", "logo.svg", ".env", "key.pem", "id.key", "server.cert", "cert.crt"]
+)
+def test_markup_and_secret_extensions_stay_rejected(filename: str) -> None:
+    with pytest.raises(AttachmentValidationError, match="不支持的文件类型"):
+        detect_attachment(filename, b"plain text\n")
+
+
 def test_unsupported_extension_lists_what_is_supported() -> None:
     with pytest.raises(AttachmentValidationError, match="不支持的文件类型") as excinfo:
         detect_attachment("report.pdf", b"%PDF-1.7")

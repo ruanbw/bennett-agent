@@ -42,7 +42,9 @@ HttpOnly Cookie 会话。这页给的是接口面的契约与约定：路径、�
 | GET | `/api/attachments/{id}` | Cookie | 按 `(id, user_id)` 鉴权后代理原件；支持图片与文本预览、`Cache-Control: private` |
 
 上传限制：图片 PNG/JPEG/GIF/WebP ≤ `ATTACHMENT_MAX_BYTES`（默认 10 MB），文本
-txt/md/csv/json/log/yml/yaml/xml/tsv ≤ `ATTACHMENT_MAX_TEXT_BYTES`（默认 256 KB，必须 UTF-8）。
+txt/md/markdown/csv/json/log/yml/yaml/xml/tsv/py/ts/tsx/js/jsx/mjs/cjs/go/rs/java/c/h/
+cpp/cc/hpp/cs/rb/php/swift/kt/kts/scala/sql/sh/bash/zsh/toml/ini/cfg/conf/vue
+≤ `ATTACHMENT_MAX_TEXT_BYTES`（默认 256 KB，必须 UTF-8）。
 扩展名与魔数必须一致；SVG/PDF/Office 文档不在白名单。错误：400 文件不合法、409 用户
 附件配额超限（总字节/条数）、413 单文件超限、429 上传过于频繁、503 对象存储不可用。
 附件是用户私有的：所有查询都带 `user_id`，不存在与不属于当前用户都返回 404

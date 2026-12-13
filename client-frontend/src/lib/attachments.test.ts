@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
 import {
+  ATTACHMENT_ACCEPT,
   ATTACHMENT_MAX_BYTES,
   ATTACHMENT_MAX_TEXT_BYTES,
   attachmentUrl,
@@ -38,6 +39,20 @@ describe('inspectAttachment', () => {
   it('文本文件接受常见后缀', async () => {
     const inspected = await inspectAttachment(file('日志.log', '第一行\n', 'text/plain'));
     expect(inspected).toMatchObject({ kind: 'text', contentType: 'text/plain' });
+  });
+
+  it('代码与配置文本接受新扩展名，且 accept 列表同步包含它们', async () => {
+    for (const name of ['main.py', 'app.ts', 'query.sql', 'run.sh', 'config.toml']) {
+      const inspected = await inspectAttachment(file(name, '第一行\n', 'text/plain'));
+      expect(inspected).toMatchObject({ kind: 'text', contentType: 'text/plain' });
+      expect(ATTACHMENT_ACCEPT).toContain(`.${name.split('.').pop()}`);
+    }
+  });
+
+  it('代码扩展名带 NUL 仍按二进制拒绝', async () => {
+    await expect(
+      inspectAttachment(file('main.py', new Uint8Array([0x61, 0x00, 0x62]), 'text/plain'))
+    ).rejects.toThrow('二进制');
   });
 
   it('带 NUL 的文本按二进制拒绝', async () => {

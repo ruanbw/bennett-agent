@@ -32,10 +32,53 @@ IMAGE_MIME_BY_EXTENSION: dict[str, str] = {
     "webp": "image/webp",
 }
 
-#: 文本附件允许的扩展名。都是「纯文本，内联进 prompt 不会误导模型」的类型；
+#: 文本附件允许的扩展名。都是「纯文本，内联进 prompt 不会误导模型」的类型，
+#: 代码与配置类扩展名同样是纯文本内联，不改变内容校验（嗅探 + UTF-8 解码仍逐项查）；
 #: HTML / SVG 明确排除：它们的文本形态是标记语言，内联后模型会把标签当内容读。
 TEXT_EXTENSIONS: frozenset[str] = frozenset(
-    {"txt", "md", "markdown", "csv", "json", "log", "yml", "yaml", "xml", "tsv"}
+    {
+        "txt",
+        "md",
+        "markdown",
+        "csv",
+        "json",
+        "log",
+        "yml",
+        "yaml",
+        "xml",
+        "tsv",
+        "py",
+        "ts",
+        "tsx",
+        "js",
+        "jsx",
+        "mjs",
+        "cjs",
+        "go",
+        "rs",
+        "java",
+        "c",
+        "h",
+        "cpp",
+        "cc",
+        "hpp",
+        "cs",
+        "rb",
+        "php",
+        "swift",
+        "kt",
+        "kts",
+        "scala",
+        "sql",
+        "sh",
+        "bash",
+        "zsh",
+        "toml",
+        "ini",
+        "cfg",
+        "conf",
+        "vue",
+    }
 )
 
 #: 展示名里允许的字符数。与 `sanitize_display_name` 的上限一致，超长时由它截断。

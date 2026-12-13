@@ -45,7 +45,9 @@ description: 一轮对话怎么跑：服务端无状态、SSE 分帧、全部事
 输入框支持选择、拖拽、粘贴图片与 UTF-8 文本文件。分两步：
 
 1. `POST /api/attachments?filename=…`，请求体就是文件的原始字节。服务端按「扩展名 + 魔数」
-   双匹配判定类型（PNG/JPEG/GIF/WebP，或 txt/md/csv/json/log/yml/yaml/xml/tsv），
+   双匹配判定类型（PNG/JPEG/GIF/WebP，或 txt/md/markdown/csv/json/log/yml/yaml/xml/tsv、
+   py/ts/tsx/js/jsx/mjs/cjs/go/rs/java/c/h/cpp/cc/hpp/cs/rb/php/swift/kt/kts/scala/sql、
+   sh/bash/zsh/toml/ini/cfg/conf/vue 等纯文本扩展名），
    流式写入临时文件后放进对象存储，返回附件 id。
 2. 发消息时，用户消息带 `"attachments": [{"id": "…"}]`。服务端取出原件：图片作为
    `BinaryContent` 交给多模态模型，文本按文件名包成文本块内联进 prompt。
