@@ -178,8 +178,7 @@ class RedisNotifier(InMemoryNotifier):
             await self._redis().publish(sync_change_channel(), str(user_id))
         except Exception:  # noqa: BLE001 - 写路径已提交，发布失败只降级不抛
             self._mark_degraded(
-                "同步唤醒 Redis 发布失败，已降级为进程内唤醒；"
-                "多 worker 下跨进程唤醒将失效，只等长轮询超时。"
+                "同步唤醒 Redis 发布失败，已降级为进程内唤醒；多 worker 下跨进程唤醒将失效，只等长轮询超时。"
             )
 
     @contextlib.asynccontextmanager
@@ -207,8 +206,7 @@ class RedisNotifier(InMemoryNotifier):
                 await pubsub.subscribe(sync_change_channel())
             except Exception:  # noqa: BLE001 - 连不上 Redis 时降级，pull 不能因为唤醒通道挂掉而 500
                 self._mark_degraded(
-                    "同步唤醒 Redis 订阅失败，已降级为进程内唤醒；"
-                    "多 worker 下跨进程唤醒将失效，只等长轮询超时。"
+                    "同步唤醒 Redis 订阅失败，已降级为进程内唤醒；多 worker 下跨进程唤醒将失效，只等长轮询超时。"
                 )
                 return False
             self._pubsub = pubsub
@@ -236,8 +234,7 @@ class RedisNotifier(InMemoryNotifier):
             raise
         except Exception:  # noqa: BLE001 - 转发断在半路与发布失败同处置：降级，只等超时
             self._mark_degraded(
-                "同步唤醒 Redis 转发中断，已降级为进程内唤醒；"
-                "多 worker 下跨进程唤醒将失效，只等长轮询超时。"
+                "同步唤醒 Redis 转发中断，已降级为进程内唤醒；多 worker 下跨进程唤醒将失效，只等长轮询超时。"
             )
         finally:
             with contextlib.suppress(Exception):  # noqa: BLE001 - 收尾失败不遮蔽取消/降级

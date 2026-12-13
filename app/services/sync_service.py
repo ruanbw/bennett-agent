@@ -640,9 +640,7 @@ async def _push_once(user_id: uuid.UUID, request: PushRequest) -> PushResult:
                     continue
                 # 墓碑不能被「未删除」的行复活：删除是单向的。
                 if current.deleted and not row.deleted:
-                    conversation_rejected.append(
-                        (position, _reject("conversation", row.id, "conversation_deleted"))
-                    )
+                    conversation_rejected.append((position, _reject("conversation", row.id, "conversation_deleted")))
                     continue
                 if current.client_rev > row.client_rev:
                     conversation_rejected.append((position, _reject("conversation", row.id, "stale")))
@@ -698,9 +696,7 @@ async def _push_once(user_id: uuid.UUID, request: PushRequest) -> PushResult:
             if deleted_conversation_ids:
                 # 墓碑留下，消息清掉：墓碑是删除信号，消息没有保留价值。一条 IN 删除清掉与
                 # 逐行版逐个删的同一批行，仍在下面查 existing_messages 之前执行。
-                await session.execute(
-                    delete(Message).where(Message.conversation_id.in_(deleted_conversation_ids))
-                )
+                await session.execute(delete(Message).where(Message.conversation_id.in_(deleted_conversation_ids)))
 
         rejected.extend(item for _position, item in sorted(conversation_rejected, key=lambda pair: pair[0]))
 
@@ -803,9 +799,7 @@ async def _push_once(user_id: uuid.UUID, request: PushRequest) -> PushResult:
             written_ids = set((await session.execute(_message_upsert(user_id, message_writes))).scalars().all())
             for row, _seq, _version in message_writes:
                 if row.id not in written_ids:
-                    message_rejected.append(
-                        (message_write_positions[row.id], _reject("message", row.id, "not_owned"))
-                    )
+                    message_rejected.append((message_write_positions[row.id], _reject("message", row.id, "not_owned")))
                     continue
                 accepted_messages += 1
                 wrote_rows = True
