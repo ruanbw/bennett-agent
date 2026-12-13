@@ -44,6 +44,11 @@ export interface ApprovalCardProps {
    */
   onSubmit: (decisions: Record<string, boolean>, grants: string[]) => Promise<boolean>;
   onDismiss?: () => void;
+  /**
+   * 只读：这张卡来自另一台设备，审批回执只留在原设备，提交必然被服务端拒绝。
+   * 只展示调用内容并提示回原设备处理，不提供任何会改动共享状态的按钮。
+   */
+  readOnly?: boolean;
 }
 
 /** 风险等级 → 给用户看的说明与配色。未知等级按最高风险呈现（宁可多提醒）。 */
@@ -87,7 +92,7 @@ function prettyArgs(argsText: string): string {
   }
 }
 
-export function ApprovalCard({ toolCalls, onSubmit, onDismiss }: ApprovalCardProps) {
+export function ApprovalCard({ toolCalls, onSubmit, onDismiss, readOnly = false }: ApprovalCardProps) {
   const titleId = useId();
   const announcementId = useId();
   const [decisions, setDecisions] = useState<Decisions>({});
@@ -224,13 +229,15 @@ export function ApprovalCard({ toolCalls, onSubmit, onDismiss }: ApprovalCardPro
         <ShieldAlert className="mt-0.5 size-4 shrink-0 text-amber-600 dark:text-amber-500" />
         <div className="min-w-0 flex-1">
           <h3 id={titleId} className="text-xs font-semibold text-foreground">
-            需要你批准才能继续
+            {readOnly ? '这批调用等待原设备批准' : '需要你批准才能继续'}
           </h3>
           <p className="mt-0.5 text-[11px] leading-relaxed text-muted-foreground">
-            以下工具调用尚未执行。逐条确认后才会执行；拒绝的调用不会运行。
+            {readOnly
+              ? '审批回执只保存在发起请求的设备上，这里无法提交。请回到原设备处理。'
+              : '以下工具调用尚未执行。逐条确认后才会执行；拒绝的调用不会运行。'}
           </p>
         </div>
-        {onDismiss && (
+        {onDismiss && !readOnly && (
           <button
             type="button"
             aria-label="暂不处理这些调用"
@@ -282,6 +289,7 @@ export function ApprovalCard({ toolCalls, onSubmit, onDismiss }: ApprovalCardPro
               <pre className="max-h-32 overflow-auto rounded bg-muted/50 p-1.5 font-mono text-[10.5px] leading-relaxed text-foreground">
                 {prettyArgs(call.argsText)}
               </pre>
+              {!readOnly && (
               <div className="flex flex-wrap gap-1.5">
                 <button
                   type="button"
@@ -329,13 +337,18 @@ export function ApprovalCard({ toolCalls, onSubmit, onDismiss }: ApprovalCardPro
                   拒绝
                 </button>
               </div>
+              )}
             </li>
           );
         })}
       </ul>
 
       {/* 高风险批准要二次确认：一次误点就执行了一个没有 undo 的操作 */}
-      {confirmingDangerous ? (
+      {readOnly ? (
+        <p className="rounded-md border border-border/70 bg-muted/40 p-2 text-[11px] leading-relaxed text-muted-foreground">
+          这张审批卡是同步过来的只读副本。请回到原设备批准或拒绝；在那边处理后，这里会自动更新。
+        </p>
+      ) : confirmingDangerous ? (
         <div className="rounded-md border border-destructive/40 bg-destructive/5 p-2 space-y-1.5">
           <p className="flex items-start gap-1.5 text-[11px] leading-relaxed text-destructive">
             <AlertTriangle className="mt-0.5 size-3 shrink-0" />

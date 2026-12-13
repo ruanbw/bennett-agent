@@ -474,6 +474,7 @@ export const Thread: FC<ThreadProps> = ({
                 toolCalls={approval.pending.toolCalls}
                 onSubmit={approval.submit}
                 onDismiss={approval.dismiss}
+                readOnly={!approval.pending.token}
               />
             )}
 

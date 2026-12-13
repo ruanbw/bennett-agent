@@ -246,6 +246,14 @@ export async function requestSessionMessagesReload(sessionId: string): Promise<v
   run.toolCalls = target.toolCalls ?? [];
   run.partOrder = target.partOrder ?? [];
   run.clarification = target.clarification ?? null;
+  // 这些字段同样决定界面：漏掉 approval 会让审批卡闪断，漏掉 error 会让「重试」按钮消失。
+  // 覆盖层要按库里那条记录完整还原，不能只填正文相关的几项。
+  run.approval = target.approval ?? null;
+  run.error = target.error ?? null;
+  run.fallback = target.fallback ?? null;
+  run.compaction = target.compaction ?? null;
+  run.usage = target.usage ?? null;
+  run.model = target.model ?? null;
   // 记录已经落库：它是否不完整按库里的取值，不能按「没收全」判成半截
   run.sawDone = true;
 

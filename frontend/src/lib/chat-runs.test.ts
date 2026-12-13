@@ -353,6 +353,9 @@ describe('跨标签失效后的消息重读', () => {
         thinkingMs: 12,
         partOrder: ['reasoning', 'text'],
         incomplete: true,
+        approval: { toolCalls: [], token: 'tok' },
+        error: { message: '上一次失败', retryable: true, code: null },
+        model: 'openai/gpt-4o',
       }),
     )
 
@@ -367,6 +370,10 @@ describe('跨标签失效后的消息重读', () => {
     expect(run.thinking).toBe('想过了')
     expect(run.thinkingMs).toBe(12)
     expect(run.partOrder).toEqual(['reasoning', 'text'])
+    // 审批卡与「重试」按钮也必须随覆盖层还原，否则另一台设备一改就闪断
+    expect(run.approval).toEqual({ toolCalls: [], token: 'tok' })
+    expect(run.error?.message).toBe('上一次失败')
+    expect(run.model).toBe('openai/gpt-4o')
     // 不完整标记按库里的取值走，不能因为「没收全」被算成半截
     expect(run.incomplete).toBe(true)
     expect(run.stopped).toBe(false)

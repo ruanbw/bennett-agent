@@ -159,3 +159,30 @@ describe('ApprovalCard', () => {
     expect(html).toContain('暂不处理这些调用');
   });
 });
+
+describe('ApprovalCard 只读副本', () => {
+  const renderWith = (readOnly: boolean) =>
+    renderToStaticMarkup(
+      createElement(ApprovalCard, {
+        toolCalls: [dangerousCall],
+        onSubmit: vi.fn(async () => true),
+        onDismiss: vi.fn(),
+        readOnly,
+      }),
+    );
+
+  it('跨设备副本不渲染提交、批准、拒绝按钮', () => {
+    const html = renderWith(true);
+
+    expect(html).toContain('原设备');
+    expect(html).not.toContain('提交决定');
+    expect(html).not.toContain('批准一次');
+    expect(html).not.toContain('全部批准');
+    // 忽略也会改动共享状态，只读副本不提供
+    expect(html).not.toContain('暂不处理这些调用');
+  });
+
+  it('正常卡片仍然提供提交按钮', () => {
+    expect(renderWith(false)).toContain('提交决定');
+  });
+});
