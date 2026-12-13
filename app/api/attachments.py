@@ -118,7 +118,7 @@ async def upload_attachment(
             declared_limit = max(settings.attachment_max_bytes, settings.attachment_max_text_bytes)
             if int(declared) > declared_limit:
                 raise HTTPException(
-                    status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                    status_code=status.HTTP_413_CONTENT_TOO_LARGE,
                     detail=f"附件超过单文件上限 {declared_limit / (1024 * 1024):.0f} MB。",
                 )
         except ValueError:
@@ -132,7 +132,7 @@ async def upload_attachment(
             chunks=request.stream(),
         )
     except AttachmentTooLarge as exc:
-        raise HTTPException(status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE, detail=str(exc)) from exc
+        raise HTTPException(status_code=status.HTTP_413_CONTENT_TOO_LARGE, detail=str(exc)) from exc
     except AttachmentQuotaExceeded as exc:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
     except AttachmentValidationError as exc:
