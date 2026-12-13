@@ -37,7 +37,8 @@ async def enforce_sync_rate_limit(user: User = Depends(current_active_user)) -> 
     """
     if settings.sync_rate_limit_per_minute <= 0:
         return
-    allowed, retry_after = await get_sync_limiter().acheck(f"user:{user.id}")
+    # 带维度前缀：与对话、改密共用 `user:{id}` 会撞同一个 Redis 键（见 chat.py 同名说明）。
+    allowed, retry_after = await get_sync_limiter().acheck(f"sync:user:{user.id}")
     if not allowed:
         raise too_many(retry_after, limit=get_sync_limiter().limit)
 

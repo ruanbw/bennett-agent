@@ -114,7 +114,9 @@ async def enforce_chat_rate_limit(user: User = Depends(current_active_user)) -> 
     if settings.chat_rate_limit_per_minute <= 0:
         return
 
-    allowed, retry_after = await get_chat_limiter().acheck(f"user:{user.id}")
+    # 键必须带维度前缀：Redis 后端只按 `{prefix}:ratelimit:{key}` 拼键，三个限流桶
+    # （对话 / 同步 / 改密）都用 `user:{id}` 时会共用同一个 ZSET，互相顶掉配额。
+    allowed, retry_after = await get_chat_limiter().acheck(f"chat:user:{user.id}")
     if not allowed:
         # 限流器不是全局单例，too_many 自己拿不到配额，不显式传就不会发 X-RateLimit-Limit。
         raise too_many(retry_after, limit=get_chat_limiter().limit)

@@ -154,7 +154,9 @@ async def enforce_change_password_rate_limit(
     """
     if settings.change_password_rate_limit_per_minute <= 0:
         return
-    allowed, retry_after = await get_change_password_limiter().acheck(f"user:{user.id}")
+    # 带维度前缀：与对话、同步共用 `user:{id}` 会撞同一个 Redis 键——改密配额只有 5 次/分钟，
+    # 任何刚聊过天的用户都会立刻收到 429。
+    allowed, retry_after = await get_change_password_limiter().acheck(f"change-password:user:{user.id}")
     if not allowed:
         raise too_many(retry_after, limit=get_change_password_limiter().limit)
 

@@ -569,3 +569,47 @@ def test_inflight_limit_must_be_positive(limit):
 
     with pytest.raises(ValueError):
         InFlightStreamLimiter(limit=limit)
+
+
+async def test_user_rate_limit_buckets_are_separated_per_endpoint(monkeypatch):
+    """回归：Redis 后端下 chat / sync / change-password 曾共用 `user:{id}` 一个键。
+
+    共用时，刚聊过天的用户改密必然 429（改密配额只有 5/分钟），一次同步风暴也能顶掉对话配额。
+    memory 后端是三个独立对象，测不到这条；这里默认走 fakeredis。
+    """
+    import uuid
+    from types import SimpleNamespace
+
+    from fastapi import HTTPException
+
+    from app.api.auth import enforce_change_password_rate_limit, reset_change_password_limiter
+    from app.api.chat import enforce_chat_rate_limit
+    from app.api.sync import enforce_sync_rate_limit
+    from app.config import settings as app_settings
+
+    monkeypatch.setattr(app_settings, "chat_rate_limit_per_minute", 2)
+    monkeypatch.setattr(app_settings, "sync_rate_limit_per_minute", 2)
+    monkeypatch.setattr(app_settings, "change_password_rate_limit_per_minute", 2)
+    reset_change_password_limiter()
+    user = SimpleNamespace(id=uuid.uuid4())
+
+    try:
+        # 对话桶耗尽
+        await enforce_chat_rate_limit(user)
+        await enforce_chat_rate_limit(user)
+        with pytest.raises(HTTPException) as excinfo:
+            await enforce_chat_rate_limit(user)
+        assert excinfo.value.status_code == 429
+
+        # 同步桶不应被对话计数拖累
+        await enforce_sync_rate_limit(user)
+        await enforce_sync_rate_limit(user)
+
+        # 改密桶同样独立：两次都必须在对话桶已满的情况下放行
+        await enforce_change_password_rate_limit(user)
+        await enforce_change_password_rate_limit(user)
+        with pytest.raises(HTTPException) as excinfo:
+            await enforce_change_password_rate_limit(user)
+        assert excinfo.value.status_code == 429
+    finally:
+        reset_change_password_limiter()
