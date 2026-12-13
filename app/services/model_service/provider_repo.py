@@ -12,6 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.db import AppSetting, ModelProvider, ProviderModel
+from app.roles import ROLE_USER
 
 #: 初始化标记，写入后永不清除：删光提供商仍维持「数据库是权威」。
 REGISTRY_MARKER_KEY = "model_registry_initialized"
@@ -187,6 +188,8 @@ async def insert_model(
     raw: dict | None = None,
     enabled: bool = True,
     is_default: bool = False,
+    min_role: str = ROLE_USER,
+    supports_vision: bool | None = None,
 ) -> ProviderModel:
     model = ProviderModel(
         provider_id=provider_id,
@@ -200,6 +203,9 @@ async def insert_model(
         raw=raw,
         enabled=enabled,
         is_default=is_default,
+        # 默认值即存量语义：同步/引导新建的行全员可用、视觉未知不拦截，不因抄目录而收紧或放宽。
+        min_role=min_role,
+        supports_vision=supports_vision,
     )
     session.add(model)
     return model

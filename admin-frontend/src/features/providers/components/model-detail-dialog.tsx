@@ -6,7 +6,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from '@/components/ui/dialog'
-import { formatContextWindow, type AdminModel } from '@/lib/admin'
+import { formatContextWindow, ROLE_LABELS, type AdminModel } from '@/lib/admin'
 
 export interface ModelDetailDialogProps {
   open: boolean
@@ -70,6 +70,16 @@ export function ModelDetailDialog({ open, onOpenChange, model, providerName }: M
                 ) : (
                   '不支持'
                 )}
+              </MetaRow>
+              <MetaRow label='可用角色'>
+                {ROLE_LABELS[model.min_role ?? 'user'] ?? model.min_role ?? '普通用户'}及以上
+              </MetaRow>
+              <MetaRow label='图片支持'>
+                {model.supports_vision === null || model.supports_vision === undefined
+                  ? '未知（不拦截带图请求）'
+                  : model.supports_vision
+                    ? '支持图片'
+                    : '不支持图片（带图请求会被拒绝）'}
               </MetaRow>
               <MetaRow label='状态'>
                 <span className='inline-flex flex-wrap items-center gap-1'>

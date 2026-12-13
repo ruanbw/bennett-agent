@@ -40,6 +40,8 @@ function modelDraft(overrides: Record<string, unknown> = {}) {
     contextWindow: '128000',
     maxOutputTokens: '',
     reasoning: false,
+    minRole: 'user',
+    supportsVision: null,
     ...overrides,
   };
 }
@@ -161,6 +163,19 @@ describe('modelDraftSchema', () => {
       modelDraft({ contextWindow: '128000', maxOutputTokens: 'x' }),
     ).error!.issues[0];
     expect(issue.path).toEqual(['maxOutputTokens']);
+  });
+
+  it('可用角色只接受三档，图片能力三态（true/false/null）都合法', () => {
+    for (const role of ['user', 'admin', 'superadmin']) {
+      expect(modelDraftSchema.safeParse(modelDraft({ minRole: role })).success, role).toBe(true);
+    }
+    const issue = modelDraftSchema.safeParse(modelDraft({ minRole: 'root' })).error!.issues[0];
+    expect(issue.path).toEqual(['minRole']);
+
+    for (const supportsVision of [true, false, null]) {
+      expect(modelDraftSchema.safeParse(modelDraft({ supportsVision })).success).toBe(true);
+    }
+    expect(modelDraftSchema.safeParse(modelDraft({ supportsVision: 'yes' })).success).toBe(false);
   });
 });
 

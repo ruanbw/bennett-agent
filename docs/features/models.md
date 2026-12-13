@@ -12,7 +12,7 @@ description: 提供商与模型的两层数据模型、OpenAI 兼容端点接入
 | 层 | 表 | 关键列 | 谁在用 |
 | --- | --- | --- | --- |
 | 提供商 | `model_provider` | `slug`、`base_url`、`api_key`、`auth_style`、`extra_headers`、`enabled` | 一次上游寻址的全部信息 |
-| 模型 | `provider_model` | `provider_id`、`model_id`、`display_name`、`context_window`、`max_output_tokens`、`reasoning`、`supported_reasoning_levels`、`enabled`、`is_default` | 一次调用的参数与可见性 |
+| 模型 | `provider_model` | `provider_id`、`model_id`、`display_name`、`context_window`、`max_output_tokens`、`reasoning`、`supported_reasoning_levels`、`enabled`、`is_default`、`min_role`、`supports_vision` | 一次调用的参数与可见性 |
 
 对外路由键是 `{provider.slug}/{model_id}`，例如 `deepseek/deepseek-chat`。`slug` 只在创建时由名称生成一次（`provider_repo.slugify_provider_name`），之后改名不改 `slug`——否则用户已经保存的模型选择会被悄悄改掉。
 
@@ -26,7 +26,7 @@ description: 提供商与模型的两层数据模型、OpenAI 兼容端点接入
 
 预设只在**创建时**把 `base_url` / `auth_style` / `extra_headers` 抄进库。运行时只读库，所以预设目录更新不会改动已有提供商——要跟进只能删掉重建。认证方式由 `auth_style` 决定 key 放在哪个头：`bearer` / `x-api-key` / `x-goog-api-key` / `none`。
 
-「同步模型」是显式动作：把 `base_url` 拼成模型列表地址请求一次。路径里已有 `v<数字>` 段（`/v1`、`/v1beta/openai`、`/api/paas/v4`）就直接拼 `/models`，否则补 `/v1/models`——重复拼 `/v1` 会让提供商返回 404，而 404 很容易被误读成「提供商不可用」。兼容裸数组、`data` 数组、`models` 数组三种形状，只识别 Anthropic 形状的分页（`has_more` + `last_id`），翻页上限 20 页、每页超时 15 秒。同步是**只增不删**：上游这次没返回的模型不会被删（可能只是一次返回不完整），已存在模型的 `enabled` 与 `is_default` 也保持不变；**新增的模型默认不启用**——「把上游目录抄下来」和「对所有用户开放」是两件事，OpenRouter 这类目录化提供商一次就是几百个模型、含按 token 计价的高价项，而启用意味着每个登录用户都能用服务端 key 调它。要一次开放就带 `enable_new=true` 同步，或在模型列表里点「全部启用」（`PATCH /api/admin/providers/{id}/models`）；只有 `context_window` / `max_output_tokens` 在上游给了非空值时才覆盖——大多数厂商的 `/v1/models` 不报窗口，无条件赋值会把 NULL 写进手填值，而 NULL 等于「不知道窗口」，上下文守卫会被永久静默关闭。
+「同步模型」是显式动作：把 `base_url` 拼成模型列表地址请求一次。路径里已有 `v<数字>` 段（`/v1`、`/v1beta/openai`、`/api/paas/v4`）就直接拼 `/models`，否则补 `/v1/models`——重复拼 `/v1` 会让提供商返回 404，而 404 很容易被误读成「提供商不可用」。兼容裸数组、`data` 数组、`models` 数组三种形状，只识别 Anthropic 形状的分页（`has_more` + `last_id`），翻页上限 20 页、每页超时 15 秒。同步是**只增不删**：上游这次没返回的模型不会被删（可能只是一次返回不完整），已存在模型的 `enabled` 与 `is_default` 也保持不变；**新增的模型默认不启用**——「把上游目录抄下来」和「对所有用户开放」是两件事，OpenRouter 这类目录化提供商一次就是几百个模型、含按 token 计价的高价项，而启用（新行 `min_role` 默认全员可用的 `user`，见下方「启用与默认」）意味着每个登录用户都能用服务端 key 调它。要一次开放就带 `enable_new=true` 同步，或在模型列表里点「全部启用」（`PATCH /api/admin/providers/{id}/models`）；只有 `context_window` / `max_output_tokens` 在上游给了非空值时才覆盖——大多数厂商的 `/v1/models` 不报窗口，无条件赋值会把 NULL 写进手填值，而 NULL 等于「不知道窗口」，上下文守卫会被永久静默关闭。
 
 首次启动时可以用 `LITELLM_API_BASE` / `MODEL_NAME` 引导出一条名为「默认网关」的提供商（`BOOTSTRAP_PROVIDER_FROM_ENV`，默认开启；只写库、不联网）。引导前会校验地址格式，失败只告警不阻止启动。
 
@@ -39,6 +39,8 @@ description: 提供商与模型的两层数据模型、OpenAI 兼容端点接入
 - 提供商 `enabled=false`：该提供商下所有模型从用户可见清单里消失。
 - 模型 `enabled=false`：该模型不可选；正在进行的对话不受影响。停用模型会连带取消它的默认标记。
 - `is_default`：全局只能有一个。设默认会清掉其他模型的默认标记；**停用的模型不能设为默认**（服务层直接拒绝，400）。
+- `min_role`：这个模型最低要什么角色才能用，取值 `user` / `admin` / `superadmin`，默认 `user`（全员可用，不改变存量行为）。对外清单（`GET /api/models`）只列当前角色有权使用的模型，默认模型也只从可见行里选；对话里显式点名一个已启用但角色不够的模型时，回复明确说「当前角色无权使用该模型，请换用可用模型」，不会误报成「已停用或不存在」。没有登录上下文的内部调用（标题生成等）按最小权限 `user` 处理。
+- `supports_vision`：这个模型是否支持图片输入，三态——`true` 支持、`false` 明确不支持、`NULL` 未知（默认）。本轮消息带图片附件、且主模型是 `false` 时，对话在调上游前直接拒绝并提示换支持视觉的模型或去掉图片；`NULL`（未知）不拦截，与思考等级「没声明就不校验」同口径，避免误杀网关自定义模型。备用模型的视觉能力未校验范围见「模型快照」。
 
 默认模型的解析顺序：先看显式 `is_default`，没有则取展示顺序第一条。展示顺序与后台同源：提供商按 `created_at`，模型按 `sort_order`、`display_name`。
 
@@ -68,7 +70,7 @@ description: 提供商与模型的两层数据模型、OpenAI 兼容端点接入
 
 ## 模型快照
 
-一轮对话解析出的模型信息是一次性快照（`ChatModelSnapshot`）：路由键、调用目标、`context_window`、`max_output_tokens`、备用模型键与它的窗口、可用模型集合、思考等级集合。
+一轮对话解析出的模型信息是一次性快照（`ChatModelSnapshot`）：路由键、调用目标、`context_window`、`max_output_tokens`、备用模型键与它的窗口、可用模型集合、思考等级集合、`supports_vision`（主模型视觉能力，`None` 为未知不拦截）与 `forbidden`（点名的模型存在但当前角色无权使用）。备用模型各自的视觉能力不在快照里：主模型能收图、备用模型未必能，切换时仍可能在上游吃 400 —— 这是已知限制，预检只管主模型。
 
 `context_window` 与备用模型的窗口分开存：备用模型接手时，用量事件必须报真正回答的那个模型的窗口，而不是主模型的。窗口为 `None` 的语义是「无法判定」，上下文守卫据此放行而不是猜一个默认值。
 

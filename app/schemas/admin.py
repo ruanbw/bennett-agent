@@ -69,6 +69,18 @@ def _reject_control_chars(value: str) -> str:
     return value
 
 
+def _validate_min_role(value: str | None) -> str | None:
+    """`min_role` 必须落在 `app.roles.ALL_ROLES` 三档内：拼错的门槛若被 `Role.parse` 静默降级为
+    `user`，管理员想收紧到 `admin` 就会变成全员可用且界面显示已保存——必须在入口 422。
+    `None` 只对更新场景合法（表示不修改，由路由层丢弃），校验器本身放行以免三处各写一遍判空。
+    """
+    if value is None:
+        return None
+    if value not in ALL_ROLES:
+        raise ValueError(f"min_role 必须是 {list(ALL_ROLES)} 之一")
+    return value
+
+
 def _validate_auth_style(value: str | None) -> str | None:
     """白名单来自 `presets.AUTH_STYLES`（单一真源）：拼错一个认证方式会让出站请求无凭据、上游 401。"""
     if value is None:
@@ -264,6 +276,11 @@ class ModelRead(BaseModel):
     max_output_tokens: int | None
     enabled: bool
     is_default: bool
+    #: 谁能用这个模型：角色等级下限（`user` = 全员，默认值即存量语义；非法存量值读出时原样带出，
+    #: 解析侧由 `Role.parse` 降级，不在这里假装归一，以免管理员看到的与库里存的不一样）。
+    min_role: str = ROLE_USER
+    #: 是否支持图片输入：`None` = 未知（不拦截带图请求），`False` = 明确不支持。
+    supports_vision: bool | None = None
     #: 最近一次同步的上游原始条目；手动添加或从未同步过为 None。
     raw: dict | None = None
 
@@ -280,6 +297,16 @@ class ModelCreate(BaseModel):
     max_output_tokens: int | None = Field(default=None, ge=MIN_OUTPUT_TOKENS, le=MAX_OUTPUT_TOKENS)
     enabled: bool = True
     is_default: bool = False
+    #: 谁能用这个模型：角色等级下限，默认 `user`（全员可用，不改变存量行为）。
+    #: 用 `Literal` 而不是裸 `str`：非法值在入口就 422，不被 `Role.parse` 悄悄降级。
+    min_role: Literal["user", "admin", "superadmin"] = ROLE_USER  # type: ignore[assignment]
+    #: 是否支持图片输入：`None` = 未知（不拦截带图请求），`False` = 明确不支持（对话预检拒绝带图）。
+    supports_vision: bool | None = None
+
+    @field_validator("min_role")
+    @classmethod
+    def _known_min_role(cls, value: str | None) -> str | None:
+        return _validate_min_role(value)
 
     @field_validator("model_id")
     @classmethod
@@ -301,6 +328,15 @@ class ModelUpdate(BaseModel):
     max_output_tokens: int | None = Field(default=None, ge=MIN_OUTPUT_TOKENS, le=MAX_OUTPUT_TOKENS)
     enabled: bool | None = None
     is_default: bool | None = None
+    #: 角色门槛：不传/显式 `null` = 不修改（列是 NOT NULL，没有「清空」一说）；取值必须在三档内。
+    min_role: Literal["user", "admin", "superadmin"] | None = None  # type: ignore[assignment]
+    #: 图片能力：不传 = 不修改，显式 `null` = 清回「未知」，`False` = 明确不支持。
+    supports_vision: bool | None = None
+
+    @field_validator("min_role")
+    @classmethod
+    def _known_min_role(cls, value: str | None) -> str | None:
+        return _validate_min_role(value)
 
 
 class ProviderSyncResult(BaseModel):

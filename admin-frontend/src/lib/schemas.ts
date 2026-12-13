@@ -90,6 +90,14 @@ export const modelDraftSchema = z.object({
     message: '最大输出 tokens 必须是 1024–10 000 000 之间的整数，或留空',
   }),
   reasoning: z.boolean(),
+  // 与后端 `app.roles.ALL_ROLES` 三档一致：谁能用这个模型（等级下限）。
+  minRole: z.enum(['user', 'admin', 'superadmin'], {
+    message: '可用角色必须是普通用户 / 管理员 / 超级管理员之一',
+  }),
+  // 图片能力三态：true=支持 / false=明确不支持（带图请求在服务端预检被拒）/ null=未知（不拦截）。
+  // 不能做成普通布尔开关：null 与 false 在界面上同为「关」，一次无关的保存就会把「未知」写成
+  // 「明确不支持」，之后所有带图请求开始被拒——排查时看起来像模型突然不能发图了。
+  supportsVision: z.boolean().nullable(),
 });
 
 export type ModelFormValues = z.infer<typeof modelDraftSchema>;

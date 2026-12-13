@@ -46,6 +46,10 @@ export interface AdminModel {
   max_output_tokens: number | null;
   enabled: boolean;
   is_default: boolean;
+  /** 谁能用这个模型：角色等级下限（`user`=全员）。可选：老后端不返回时按 `user` 处理。 */
+  min_role?: string;
+  /** 是否支持图片：`null`=未知（不拦截带图请求），`false`=明确不支持。可选：老后端按未知处理。 */
+  supports_vision?: boolean | null;
   /** 最近一次同步的上游原始条目；手动添加或从未同步过为 null。 */
   raw: Record<string, unknown> | null;
 }
@@ -366,9 +370,14 @@ export interface ModelPayload {
   max_output_tokens?: number | null;
   enabled?: boolean;
   is_default?: boolean;
+  min_role?: string;
+  supports_vision?: boolean | null;
 }
 
 export type ModelDraftField = 'displayName' | 'contextWindow' | 'maxOutputTokens';
+
+/** 模型可用角色的三档；与后端 `app.roles.ALL_ROLES` 一致（`min_role` 的合法取值）。 */
+export type ModelRole = 'user' | 'admin' | 'superadmin';
 
 export interface ModelDraft {
   displayName: string;
@@ -376,6 +385,10 @@ export interface ModelDraft {
   contextWindow: string;
   maxOutputTokens: string;
   reasoning: boolean;
+  /** 谁能用这个模型：角色等级下限；`user` = 全员可用（存量默认）。 */
+  minRole: ModelRole;
+  /** 图片能力：`null` = 未知（不拦截带图请求），`false` = 明确不支持。 */
+  supportsVision: boolean | null;
 }
 
 function parseOptionalTokenLimit(value: string): number | null {
@@ -392,6 +405,8 @@ export function buildModelPayload(draft: ModelDraft): ModelPayload {
     context_window: parseOptionalTokenLimit(draft.contextWindow),
     max_output_tokens: parseOptionalTokenLimit(draft.maxOutputTokens),
     reasoning: draft.reasoning,
+    min_role: draft.minRole,
+    supports_vision: draft.supportsVision,
   };
 }
 

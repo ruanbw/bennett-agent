@@ -117,10 +117,10 @@ X-RateLimit-Reset: 12
 
 | 方法 | 路径 | 鉴权 | 限流 | 请求 → 响应 | 说明 |
 | --- | --- | --- | --- | --- | --- |
-| GET | `/api/models` | Cookie | 无 | — → `ModelListResponse` | 库已接管时只列启用中的模型（读库、不走缓存），否则回落到网关的模型列表 |
+| GET | `/api/models` | Cookie | 无 | — → `ModelListResponse` | 库已接管时只列已启用且当前角色有权使用的模型（按各模型的 `min_role` 门槛过滤，读库、不走缓存），否则回落到网关的模型列表 |
 | POST | `/api/chat/title` | Cookie | 账号桶 | `TitleGenerateRequest` → `TitleGenerateResponse` | 由首条提示词生成极简会话标题 |
 | POST | `/api/chat/suggestions` | Cookie | 账号桶 | `StartSuggestionsRequest` → `StartSuggestionsResponse` | 按最近会话生成起步建议；没有历史或生成失败时返回空列表，前端用内置示例兜底 |
-| POST | `/api/chat` | Cookie | 账号桶 | `ChatRequest` → SSE 流 | `text/event-stream`；模型不在白名单 400，一个模型都没启用 503 |
+| POST | `/api/chat` | Cookie | 账号桶 | `ChatRequest` → SSE 流 | `text/event-stream`；模型不在白名单 400，一个模型都没启用 503；模型存在但当前角色无权使用时以 `error` 事件拒绝（「当前角色无权使用该模型」），主模型明确不支持图片且本轮带图时同样以 `error` 事件预检拒绝 |
 
 `POST /api/chat` 的响应头固定带 `Content-Type: text/event-stream`、`Cache-Control: no-store`、`X-Accel-Buffering: no`，并显式去掉 `Connection: keep-alive`（HTTP/2 禁止该标头，网关会重置流）。
 每帧是一个 JSON 对象，`type` 作判别键，事件清单见 [API 与 SSE 契约](../design/api.md)。
@@ -171,8 +171,8 @@ X-RateLimit-Reset: 12
 
 | 字段 | 类型 | 含义 |
 | --- | --- | --- |
-| `models` | `ModelItem[]` | 启用中的模型 |
-| `default_model` | str | 默认模型的路由键：后台显式设过就用它，否则取第一条启用模型；一个都没启用时是空串 |
+| `models` | `ModelItem[]` | 当前角色有权使用的已启用模型 |
+| `default_model` | str | 默认模型的路由键：后台显式设过且对当前角色可见时用它，否则取第一条可见模型；没有可见模型时是空串 |
 
 `ModelItem` 的字段：
 
@@ -527,10 +527,12 @@ X-RateLimit-Reset: 12
 | `max_output_tokens` | int \| null（1024..10000000） | 否 | 输出上限 |
 | `enabled` | bool（默认 `true`） | 否 | 是否启用 |
 | `is_default` | bool（默认 `false`） | 否 | 是否设为默认 |
+| `min_role` | `"user"` \| `"admin"` \| `"superadmin"`（默认 `"user"`） | 否 | 谁能用这个模型（角色等级下限）；非法值 422 |
+| `supports_vision` | bool \| null（默认 `null`） | 否 | 是否支持图片：`null` = 未知（不拦截带图请求），`false` = 明确不支持（带图预检拒绝） |
 
 ### `ModelUpdate`
 
-字段与 `ModelCreate` 相同但全部可选，且没有 `model_id`（上游 ID 不可改）。`display_name` 显式传 `null` 视为不修改。
+字段与 `ModelCreate` 相同但全部可选，且没有 `model_id`（上游 ID 不可改）。`display_name`、`min_role` 显式传 `null` 视为不修改；`supports_vision` 显式传 `null` 表示清回「未知」。
 
 ### `ModelRead`
 
@@ -548,6 +550,8 @@ X-RateLimit-Reset: 12
 | `max_output_tokens` | int \| null | 输出上限 |
 | `enabled` | bool | 是否启用 |
 | `is_default` | bool | 是否默认 |
+| `min_role` | str | 谁能用这个模型（角色等级下限）：`"user"` \| `"admin"` \| `"superadmin"` |
+| `supports_vision` | bool \| null | 是否支持图片；`null` = 未知 |
 | `raw` | object \| null | 最近一次同步的上游原始条目；手动添加或从未同步为 `null` |
 
 ### `ProviderTestResult` / `ProviderSyncResult`

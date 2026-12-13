@@ -168,6 +168,8 @@ describe('validateModelDraft / buildModelPayload', () => {
     contextWindow: '128000',
     maxOutputTokens: '',
     reasoning: true,
+    minRole: 'user',
+    supportsVision: null,
     ...overrides,
   });
 
@@ -202,7 +204,20 @@ describe('validateModelDraft / buildModelPayload', () => {
       context_window: 128000,
       max_output_tokens: null,
       reasoning: true,
+      min_role: 'user',
+      supports_vision: null,
     });
+  });
+
+  it('角色门槛与图片能力随请求体发送（未知保持 null，不被压成 false）', () => {
+    const payload = buildModelPayload(modelDraft({ minRole: 'admin', supportsVision: false }));
+
+    expect(payload.min_role).toBe('admin');
+    expect(payload.supports_vision).toBe(false);
+  });
+
+  it('非法可用角色被 zod 拦下并指向 minRole 字段', () => {
+    expect(validateModelDraft({ ...modelDraft(), minRole: 'root' })?.field).toBe('minRole');
   });
 });
 
@@ -414,20 +429,41 @@ describe('providerDraftSchema（zod）', () => {
 describe('modelDraftSchema（zod）', () => {
   it('两个上限留空合法', () => {
     expect(
-      validateModelDraft({ displayName: '模型', contextWindow: '', maxOutputTokens: '', reasoning: false }),
+      validateModelDraft({
+        displayName: '模型',
+        contextWindow: '',
+        maxOutputTokens: '',
+        reasoning: false,
+        minRole: 'user',
+        supportsVision: null,
+      }),
     ).toBeNull();
   });
 
   it('非正整数被拦下，且指向具体字段', () => {
     expect(
-      validateModelDraft({ displayName: '模型', contextWindow: '12a', maxOutputTokens: '', reasoning: false }),
+      validateModelDraft({
+        displayName: '模型',
+        contextWindow: '12a',
+        maxOutputTokens: '',
+        reasoning: false,
+        minRole: 'user',
+        supportsVision: null,
+      }),
     ).toEqual({ field: 'contextWindow', message: '上下文窗口必须是 1024–10 000 000 之间的整数，或留空' });
   });
 
   it('名称超长按字符数（不是字节数）判断', () => {
     const long = '模'.repeat(MAX_MODEL_DISPLAY_NAME_CHARS + 1);
     expect(
-      validateModelDraft({ displayName: long, contextWindow: '', maxOutputTokens: '', reasoning: false })?.field,
+      validateModelDraft({
+        displayName: long,
+        contextWindow: '',
+        maxOutputTokens: '',
+        reasoning: false,
+        minRole: 'user',
+        supportsVision: null,
+      })?.field,
     ).toBe('displayName');
   });
 });

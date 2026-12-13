@@ -23,14 +23,23 @@ import {
 } from '@/components/ui/form'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from '@/components/ui/select'
 import { Switch } from '@/components/ui/switch'
 import {
   buildModelPayload,
   createProviderModel,
   describeFailure,
+  ROLE_LABELS,
   updateModel,
   type AdminModel,
   type AdminProvider,
+  type ModelRole,
 } from '@/lib/admin'
 import { MAX_MODEL_DISPLAY_NAME_CHARS, type ModelFormValues } from '@/lib/schemas'
 import { modelFormSchema } from '../lib/model-form'
@@ -55,7 +64,36 @@ function draftFromModel(model: AdminModel | null): ModelFormValues {
     contextWindow: model?.context_window?.toString() ?? '',
     maxOutputTokens: model?.max_output_tokens?.toString() ?? '',
     reasoning: Boolean(model?.reasoning),
+    // 老后端/存量行读不到合法门槛时按存量默认 `user`（全员可用），不让表单因脏值卡死。
+    minRole:
+      model?.min_role === 'admin' || model?.min_role === 'superadmin' ? model.min_role : 'user',
+    // 未知就保留未知（null）：布尔开关会把「未知」与「明确不支持」都画成关，保存时误写 false。
+    supportsVision: model?.supports_vision ?? null,
   }
+}
+
+const MODEL_ROLE_OPTIONS: { value: ModelRole; label: string }[] = [
+  { value: 'user', label: `${ROLE_LABELS.user}及以上` },
+  { value: 'admin', label: `${ROLE_LABELS.admin}及以上` },
+  { value: 'superadmin', label: `${ROLE_LABELS.superadmin}及以上` },
+]
+
+/**
+ * 图片能力的三态选项与草稿值互转：`unknown` 专门留给 null（未知不拦截），
+ * 与 `false`（明确不支持、带图会被服务端预检拒绝）必须分开，否则选不出「未知」。
+ */
+const VISION_OPTIONS = [
+  { value: 'unknown', label: '未知（不拦截图片）' },
+  { value: 'true', label: '支持图片' },
+  { value: 'false', label: '不支持图片' },
+] as const
+
+function visionSelectValue(value: boolean | null): string {
+  return value === null ? 'unknown' : String(value)
+}
+
+function visionFromSelect(value: string): boolean | null {
+  return value === 'true' ? true : value === 'false' ? false : null
 }
 
 /**
@@ -260,6 +298,67 @@ function ModelForm({
             </div>
           )}
         />
+
+        <div className='grid grid-cols-1 gap-3 sm:grid-cols-2'>
+          <FormField
+            control={form.control}
+            name='minRole'
+            render={({ field }) => (
+              <FormItem>
+                <FormLabel>可用角色</FormLabel>
+                <Select value={field.value} onValueChange={field.onChange} disabled={pending}>
+                  <FormControl>
+                    <SelectTrigger className='w-full' aria-label='可用角色'>
+                      <SelectValue />
+                    </SelectTrigger>
+                  </FormControl>
+                  <SelectContent>
+                    {MODEL_ROLE_OPTIONS.map((option) => (
+                      <SelectItem key={option.value} value={option.value}>
+                        {option.label}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+                <p className='text-xs text-muted-foreground'>
+                  低于这一档的用户在模型清单里看不到它，也不能在对话里点名使用。
+                </p>
+                <FormMessage />
+              </FormItem>
+            )}
+          />
+          <FormField
+            control={form.control}
+            name='supportsVision'
+            render={({ field }) => (
+              <FormItem>
+                <FormLabel>图片支持</FormLabel>
+                <Select
+                  value={visionSelectValue(field.value)}
+                  onValueChange={(value) => field.onChange(visionFromSelect(value))}
+                  disabled={pending}
+                >
+                  <FormControl>
+                    <SelectTrigger className='w-full' aria-label='图片支持'>
+                      <SelectValue />
+                    </SelectTrigger>
+                  </FormControl>
+                  <SelectContent>
+                    {VISION_OPTIONS.map((option) => (
+                      <SelectItem key={option.value} value={option.value}>
+                        {option.label}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+                <p className='text-xs text-muted-foreground'>
+                  选「不支持」后，带图片的对话会在调模型前被直接拒绝。
+                </p>
+                <FormMessage />
+              </FormItem>
+            )}
+          />
+        </div>
 
         {submitError && (
           <Alert variant='destructive'>

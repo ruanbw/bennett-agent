@@ -9,6 +9,7 @@ from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.db.base import Base, EncryptedText, enum_check
+from app.roles import ALL_ROLES, ROLE_USER
 
 #: `auth_style` 的全部取值。必须与 `app/services/model_service/presets.AUTH_STYLES` 逐字一致；
 #: 不 import 它是因为该包初始化时会反过来 import `app.db`（模型层面不能反向依赖服务层）。
@@ -89,7 +90,11 @@ class ProviderModel(Base):
     """
 
     __tablename__ = "provider_model"
-    __table_args__ = (UniqueConstraint("provider_id", "model_id", name="uq_provider_model"),)
+    __table_args__ = (
+        UniqueConstraint("provider_id", "model_id", name="uq_provider_model"),
+        # 取值直接取 `app.roles.ALL_ROLES`（唯一事实来源），与 ck_user_role 同款写法。
+        enum_check("min_role", ALL_ROLES, name="ck_provider_model_min_role"),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(GUID, primary_key=True, default=uuid.uuid4)
     #: 不建单列索引：`uq_provider_model (provider_id, model_id)` 的前导列已覆盖同一查询形状。
@@ -111,6 +116,13 @@ class ProviderModel(Base):
     raw: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
     enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
     is_default: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    #: 谁能用这个模型：`app.roles` 三档的等级下限。默认 `user` = 全员可用，存量行为不变；
+    #: 对外清单只列等级不低于它的行（过滤在 `model_service/registry.py` 的调用侧，不在行级查询里，
+    #: 这样解析时还能区分「无权」与「不存在/已停用」）。拼错的存量值由 `Role.parse` 降级为 `user`。
+    min_role: Mapped[str] = mapped_column(String(20), nullable=False, default=ROLE_USER, server_default=ROLE_USER)
+    #: 是否支持图片输入：`False` 时带图请求在调上游前被拒；`None` = 未知，不拦截
+    #: （与 `supported_reasoning_levels` 为空时不校验等级同口径，不误杀网关自定义模型）。
+    supports_vision: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
     sort_order: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=lambda: datetime.now(timezone.utc)

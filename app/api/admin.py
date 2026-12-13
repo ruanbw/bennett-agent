@@ -110,6 +110,9 @@ def _model_read(model, provider) -> ModelRead:  # noqa: ANN001
         max_output_tokens=model.max_output_tokens,
         enabled=model.enabled,
         is_default=model.is_default,
+        # getattr 兜底：滚动升级期间读到尚未加列的旧行（或测试替身）时按存量语义展示，不让列表 500。
+        min_role=getattr(model, "min_role", None) or Role.USER.value_str,
+        supports_vision=getattr(model, "supports_vision", None),
         raw=model.raw,
     )
 
@@ -238,9 +241,10 @@ async def sync_provider(
 ):
     """把上游模型列表抄进库。
 
-    `enable_new` 默认 **false**：新模型默认不启用。启用即意味着每个登录用户都能用服务端 key
-    调它，而目录化提供商一次同步就是几百个模型、含高价项——「开放整个目录」应当是独立决定，
-    不是同步的副作用。要一次开放就带 `enable_new=true`，或在模型列表里用批量启用。
+    `enable_new` 默认 **false**：新模型默认不启用。启用（新行的 `min_role` 默认全员可用的
+    `user`）即意味着每个登录用户都能用服务端 key 调它，而目录化提供商一次同步就是几百个模型、
+    含高价项——「开放整个目录」应当是独立决定，不是同步的副作用。要一次开放就带
+    `enable_new=true`，或在模型列表里用批量启用。
     """
     try:
         fetched, created, updated = await model_service.sync_provider_models(
@@ -322,6 +326,8 @@ async def create_provider_model(
             max_output_tokens=payload.max_output_tokens,
             enabled=payload.enabled,
             is_default=payload.is_default,
+            min_role=payload.min_role,
+            supports_vision=payload.supports_vision,
             actor=admin.id,
         )
     except DuplicateModelError:
@@ -341,6 +347,10 @@ async def update_model(
     # 展示名不允许显式清成 null；空字符串由服务层回退成 model_id
     if fields.get("display_name") is None:
         fields.pop("display_name", None)
+    # min_role 同理：列是 NOT NULL，显式 null 表示「不修改」而不是清空（supports_vision 的 null 例外，
+    # 表示清回未知，故不在这里丢弃）。
+    if fields.get("min_role") is None:
+        fields.pop("min_role", None)
 
     try:
         model = await model_service.update_provider_model(model_uuid, actor=admin.id, **fields)

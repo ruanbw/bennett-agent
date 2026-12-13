@@ -41,13 +41,24 @@ CREATE TABLE IF NOT EXISTS provider_model (
     raw                        JSONB,
     enabled                    BOOLEAN      NOT NULL,
     is_default                 BOOLEAN      NOT NULL,
+    -- 谁能用这个模型：角色等级下限（取值见 app/roles.py）。默认 'user' = 全员可用，存量行不改变现有行为。
+    min_role                   VARCHAR(20)  NOT NULL DEFAULT 'user',
+    -- 是否支持图片输入：NULL = 未知（不拦截带图请求）；FALSE = 明确不支持，对话预检直接拒绝。
+    supports_vision            BOOLEAN,
     sort_order                 INTEGER      NOT NULL,
     created_at                 TIMESTAMPTZ  NOT NULL,
     updated_at                 TIMESTAMPTZ  NOT NULL,
-    CONSTRAINT uq_provider_model UNIQUE (provider_id, model_id)
+    CONSTRAINT uq_provider_model UNIQUE (provider_id, model_id),
+    CONSTRAINT ck_provider_model_min_role CHECK (min_role IN ('user', 'admin', 'superadmin'))
 );
 -- 不再单独建 ix_provider_model_provider_id：上面前导列已覆盖，同列索引是纯写放大。
 -- （存量库可能还留着这条索引，DROP INDEX 随时可做，不影响正确性。）
+-- min_role / supports_vision 是这次新增的两列：CREATE TABLE IF NOT EXISTS 对存量表是 no-op，不会补列，
+-- 存量库需手工 ALTER 后再用新代码：
+--   ALTER TABLE provider_model ADD COLUMN min_role VARCHAR(20) NOT NULL DEFAULT 'user';
+--   ALTER TABLE provider_model ADD COLUMN supports_vision BOOLEAN;
+--   ALTER TABLE provider_model ADD CONSTRAINT ck_provider_model_min_role
+--       CHECK (min_role IN ('user', 'admin', 'superadmin'));
 
 -- is_active = false 即封禁
 CREATE TABLE IF NOT EXISTS "user" (

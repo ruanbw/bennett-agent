@@ -15,6 +15,7 @@ from sqlalchemy.exc import IntegrityError
 
 from app.config import settings
 from app.db import ModelProvider, ProviderModel, async_session_maker
+from app.roles import ALL_ROLES, ROLE_USER
 from app.services.admin_audit import record_admin_audit
 from app.services.http_client import get_http_client
 from app.services.model_service import provider_repo
@@ -79,6 +80,19 @@ _BOOTSTRAP_ALLOWED_SCHEMES = frozenset({"http", "https"})
 def _default_display_name(model_id: str) -> str:
     """上游没给展示名时取 id 最后一段（`openai/gpt-4o` -> `gpt-4o`）。"""
     return model_id.rsplit("/", 1)[-1] or model_id
+
+
+def _validate_min_role(value: object) -> str:
+    """校验 `min_role` 必须落在 `app.roles` 三档内并返回归一后的字符串。
+
+    管理端 schema 已先挡一道（422），这里是服务层兜底：直接调服务层（脚本、评测装配）
+    传错一个字母时抛 `InvalidModelStateError`（路由层映射 400），而不是交给 `Role.parse`
+    静默降级为 `user`——管理员想设 `admin` 却拼错成 `admni`，静默变全员可用比报错危险得多。
+    """
+    cleaned = str(value).strip().lower() if value is not None else ""
+    if cleaned not in ALL_ROLES:
+        raise InvalidModelStateError(f"min_role 必须是 {list(ALL_ROLES)} 之一（收到 {value!r}）")
+    return cleaned
 
 
 def _usable_context_window(value: int | None, *, model_id: str) -> int | None:
@@ -448,11 +462,14 @@ async def create_provider_model(
     max_output_tokens: int | None = None,
     enabled: bool = True,
     is_default: bool = False,
+    min_role: str = ROLE_USER,
+    supports_vision: bool | None = None,
     actor: uuid.UUID | None = None,
 ) -> ProviderModel:
     """手动添加一个模型（同步上游之外的补充途径）。
 
     并发添加同一 `model_id` 会撞 `uq_provider_model`，翻译成 `DuplicateModelError`（路由层已映射 409）。
+    `min_role` 默认全员可用、`supports_vision` 默认未知不拦截，与存量行语义一致（见 `_validate_min_role`）。
     """
     cleaned = model_id.strip()
     async with async_session_maker() as session:
@@ -461,6 +478,7 @@ async def create_provider_model(
         duplicate = await provider_repo.find_duplicate_model_id(session, provider_id, cleaned)
         if duplicate is not None:
             raise DuplicateModelError(cleaned)
+        validated_min_role = _validate_min_role(min_role)
         if is_default and not enabled:
             raise InvalidModelStateError("停用的模型不能设为默认模型")
         if is_default:
@@ -478,6 +496,8 @@ async def create_provider_model(
             max_output_tokens=max_output_tokens,
             enabled=enabled,
             is_default=is_default,
+            min_role=validated_min_role,
+            supports_vision=None if supports_vision is None else bool(supports_vision),
         )
         try:
             await session.commit()
@@ -501,6 +521,9 @@ async def create_provider_model(
                     "max_output_tokens": max_output_tokens,
                     "enabled": enabled,
                     "is_default": is_default,
+                    # 默认全员可用不算「设了门槛」，只在收紧时才记进审计字段名。
+                    "min_role": validated_min_role if validated_min_role != ROLE_USER else None,
+                    "supports_vision": supports_vision,
                 }
             ),
         )
@@ -518,9 +541,15 @@ async def update_provider_model(
     max_output_tokens: object = _UNSET,
     enabled: object = _UNSET,
     is_default: object = _UNSET,
+    min_role: object = _UNSET,
+    supports_vision: object = _UNSET,
     actor: uuid.UUID | None = None,
 ) -> ProviderModel | None:
-    """更新模型字段；切换默认时全局只保留一个默认模型。"""
+    """更新模型字段；切换默认时全局只保留一个默认模型。
+
+    `min_role` 不接受 `None`（列为 NOT NULL，路由层已把显式 null 当「不修改」丢掉）；
+    `supports_vision` 传 `None` 表示清回「未知」，与 `reasoning=None` 清回未声明同义。
+    """
     async with async_session_maker() as session:
         model = await provider_repo.get_model(session, model_uuid)
         if model is None:
@@ -543,6 +572,10 @@ async def update_provider_model(
             model.max_output_tokens = int(max_output_tokens) if max_output_tokens is not None else None
         if enabled is not _UNSET:
             model.enabled = bool(enabled)
+        if min_role is not _UNSET:
+            model.min_role = _validate_min_role(min_role)
+        if supports_vision is not _UNSET:
+            model.supports_vision = bool(supports_vision) if supports_vision is not None else None
 
         if is_default is not _UNSET:
             if is_default:
@@ -572,6 +605,8 @@ async def update_provider_model(
                     "max_output_tokens": max_output_tokens,
                     "enabled": enabled,
                     "is_default": is_default,
+                    "min_role": min_role,
+                    "supports_vision": supports_vision,
                 }
             ),
         )
@@ -762,8 +797,9 @@ async def sync_provider_models(
     上游重复 id 与并发同步都会撞 `uq_provider_model`：循环里跳过重复，提交处把冲突翻译成可重试提示。
 
     **新模型默认不启用**（`enable_new=False`）。同步是「把上游目录抄下来」，不是「对所有用户开放」：
-    OpenRouter 这类目录化提供商一次就是几百个模型，含按 token 计价的高价项，而启用即意味着
-    每个登录用户都能用服务端 key 调它。开放整个目录必须是一次独立的决定（「全部启用」或逐个打开），
+    OpenRouter 这类目录化提供商一次就是几百个模型，含按 token 计价的高价项，而启用（新行
+    `min_role` 默认全员可用的 `user`）即意味着每个登录用户都能用服务端 key 调它。开放整个目录
+    必须是一次独立的决定（「全部启用」或逐个打开），
     不能是同步的副作用。
     """
     provider = await get_provider(provider_id)

@@ -41,6 +41,7 @@ from app.services.approval_flow import (
 )
 from app.services.approval_token import verify_approvals
 from app.services.attachments import (
+    KIND_IMAGE,
     KIND_TEXT,
     AttachmentValidationError,
     ResolvedAttachment,
@@ -420,6 +421,18 @@ async def stream_chat_events(
     # 预检异常不能突破生成器：传输层先发响应头再拉第一个事件，此时 200 已不可撤回，
     # 抛异常只会让客户端看到「200 + 断流」，连 error_id 都留不下。
     try:
+        # 权限拒绝要先于「模型不可用」：模型是存在的、只是当前角色用不了。若落到下面那条老路，
+        # 用户会去刷新模型列表找一个根本不会出现的模型。分类沿用 model_unavailable
+        # （对这个用户而言该模型确实不可用），具体原因是角色门槛，由文案说清。
+        if getattr(snapshot, "forbidden", False):
+            _record_rejected_stream("model_forbidden")
+            yield StreamError(
+                message="当前角色无权使用该模型，请换用可用模型",
+                retryable=False,
+                code="model_unavailable",
+            )
+            return
+
         # 解析失败要明确拒绝，不能退回环境变量里的旧网关——用户会以为自己在用已被停用的模型。
         if target is None and snapshot.registry_managed:
             _record_rejected_stream("model_unavailable")
@@ -427,6 +440,24 @@ async def stream_chat_events(
                 message="模型已停用或不存在，请刷新模型列表后重试",
                 retryable=False,
                 code="model_unavailable",
+            )
+            return
+
+        # 视觉预检：本轮带图片附件、而主模型明确声明不支持图片时，在调上游前拒绝（上游 400 只会
+        # 被译成含混的「模型不可用」）。`supports_vision` 为 `None`（未知，含环境变量网关路径）
+        # 不拦截——与 `reasoning_levels` 为空不校验等级同口径，不误杀网关自定义模型。
+        # 这是预检形状（拒绝记账 + 一个 retryable=False 的 StreamError）与上下文预算拒绝一致，
+        # 但不带 `code`：既有的 context_overflow（上下文已满）/ model_unavailable（模型不可用）/
+        # internal_error（服务端错误）三个前端标签哪一个都对不上这个事实，贴错分类比不分类更误导，
+        # 语义由文案本身承担。备用模型的视觉能力与主模型不一致时不在这道预检范围内（已知限制）：
+        # 主模型能收图、备用未必能，切换时仍可能在上游吃 400，本批不处理。
+        if getattr(snapshot, "supports_vision", None) is False and any(
+            row.kind == KIND_IMAGE for row in attachment_rows.values()
+        ):
+            _record_rejected_stream("vision_unsupported")
+            yield StreamError(
+                message="当前模型不支持图片，请换支持视觉的模型或去掉图片",
+                retryable=False,
             )
             return
 

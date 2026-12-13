@@ -11,6 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
 from app.db import ModelProvider, ProviderModel, async_session_maker
+from app.roles import ROLE_USER, Role
 from app.schemas.chat import ModelItem, ModelListResponse
 from app.services.fallback_config import configured_fallback_name, warn_fallback_unavailable
 from app.services.model_service import gateway, outbound_guard
@@ -23,6 +24,38 @@ logger = logging.getLogger(__name__)
 def make_model_key(provider_slug_value: str, model_id: str) -> str:
     """对外路由键：`{provider.slug}/{model_id}`。"""
     return f"{provider_slug_value}/{model_id}"
+
+
+def _effective_role(role: str | Role | None = ROLE_USER, user_role: str | Role | None = None) -> Role:
+    """把调用方传的角色（字符串或枚举）归一成等级；`user_role` 只是 `role` 的别名，传了优先。
+
+    默认值就是最小权限 `user`：没有用户上下文的内部调用（标题生成之外的脚本、评测装配）
+    不传参时看不到任何受限模型，而不是因为「不知道是谁」就放行到最高档。
+    无法识别的字符串由 `Role.parse` 降级为 `user`，与 `user.role` 的开放存储口径一致。
+    """
+    chosen = user_role if user_role is not None else role
+    if isinstance(chosen, Role):
+        return chosen
+    return Role.parse(chosen if isinstance(chosen, str) else None)
+
+
+def _visible_model_rows(
+    rows: list[tuple[ProviderModel, ModelProvider]],
+    role: str | Role | None = ROLE_USER,
+    user_role: str | Role | None = None,
+) -> list[tuple[ProviderModel, ModelProvider]]:
+    """从已启用行里挑出当前角色有权使用的：`Role.parse(model.min_role) <= 当前等级`。
+
+    过滤放在调用侧而不是 `enabled_model_rows` 的行级查询里：解析对话模型时还要靠全量行
+    区分「模型存在但无权」（`forbidden`）与「不存在/已停用」，行级先滤掉就只剩后者一种说法。
+    行对象上没有 `min_role`（测试替身、滚动升级读到旧行）时按默认 `user` 处理，即存量语义。
+    """
+    level = _effective_role(role, user_role)
+    return [
+        (model, provider)
+        for model, provider in rows
+        if Role.parse(getattr(model, "min_role", None) or ROLE_USER) <= level
+    ]
 
 
 async def _build_target(model: ProviderModel, provider: ModelProvider) -> ModelTarget:
@@ -64,6 +97,9 @@ class ChatModelSnapshot:
 
     `context_window` 与 `fallback_*` 分开存：备用模型接手时用量事件必须报真正回答的模型窗口。
     `key` 为空串 = 库已接管但无启用模型，调用方必须拒绝；`reasoning_levels` 为空 = 无法校验，不用于拒绝。
+    `forbidden` 只在「显式请求的模型已启用、只是当前角色等级不够」时为真，与未知/停用
+    （`target=None` 且 `forbidden=False`）分开，调用方据此给「无权使用」的明确文案，
+    而不是把权限问题误报成「模型已停用」。
     """
 
     key: str
@@ -75,6 +111,10 @@ class ChatModelSnapshot:
     known_ids: frozenset[str] | None
     registry_managed: bool
     reasoning_levels: frozenset[str] = frozenset()
+    #: 主模型是否支持图片输入：`False` = 明确不支持（带图预检要拦），`None` = 未知/网关兜底（不拦，
+    #: 与 `reasoning_levels` 为空不校验的口径一致）。备用模型各自的视觉能力不在快照里，见对话预检处注释。
+    supports_vision: bool | None = None
+    forbidden: bool = False
 
     def context_window_for(self, answered_by: str) -> int | None:
         """本轮实际回答的模型对应的上下文窗口。"""
@@ -89,11 +129,22 @@ async def provider_config_exists() -> bool:
         return await registry_configured(session)
 
 
-async def resolve_chat_model(requested_key: str | None) -> ChatModelSnapshot:
+async def resolve_chat_model(
+    requested_key: str | None,
+    *,
+    role: str | Role | None = ROLE_USER,
+    user_role: str | Role | None = None,
+) -> ChatModelSnapshot:
     """解析本轮对话的模型：白名单 + 目标 + 窗口/输出上限，一次读库。
 
     `requested_key` 为 None 取后台默认；库路径下未知或已停用的模型返回 `target=None`，调用方必须拒绝而不是退回环境变量。
     备用模型只在同一提供商内找：跨提供商的参数兼容性无法保证（如思考等级词表不同）。
+
+    `role` 是当前用户角色（`user_role` 为同义别名），默认最小权限 `user`：没有用户上下文的
+    内部调用（如不带登录态的标题生成、脚本装配）不传参就按普通用户处理，受限模型不可见、
+    显式点名也拿不到目标。显式请求的模型已启用但角色等级不够时返回 `forbidden=True`（`target=None`），
+    调用方必须给明确的「无权使用」文案，而不是落到「模型已停用或不存在」那条老路；
+    未知/已停用模型保持 `forbidden=False` 的原行为。默认模型的选取同样只在对当前角色可见的行里挑。
     """
     async with async_session_maker() as session:
         # 先取可用模型：有行就已经能确定「库接管了」，不必再查 registry 标记与"存在任意提供商"
@@ -106,8 +157,11 @@ async def resolve_chat_model(requested_key: str | None) -> ChatModelSnapshot:
     if not registry_managed:
         return await _resolve_from_gateway(requested_key)
 
-    by_key = {make_model_key(provider.slug, model.model_id): (model, provider) for model, provider in rows}
-    key = requested_key or _default_key_of(rows) or ""
+    # 全量行只用来区分「无权」与「不存在」；对外白名单（known_ids）与实际目标都只认对当前角色可见的行。
+    all_by_key = {make_model_key(provider.slug, model.model_id): (model, provider) for model, provider in rows}
+    visible_rows = _visible_model_rows(rows, role, user_role)
+    by_key = {make_model_key(provider.slug, model.model_id): (model, provider) for model, provider in visible_rows}
+    key = requested_key or _default_key_of(visible_rows) or ""
     match = by_key.get(key)
     if match is None:
         return ChatModelSnapshot(
@@ -119,6 +173,9 @@ async def resolve_chat_model(requested_key: str | None) -> ChatModelSnapshot:
             fallback_context_window=None,
             known_ids=frozenset(by_key),
             registry_managed=True,
+            # 只在「点名的模型确实启用、只是角色不够」时为真；不传模型而当前角色无任何可见模型时
+            # key 为空串，不冒充无权——那是「没有可用模型」的原拒绝路径。
+            forbidden=bool(key) and key in all_by_key,
         )
 
     model, provider = match
@@ -129,7 +186,9 @@ async def resolve_chat_model(requested_key: str | None) -> ChatModelSnapshot:
     fallback_name = _configured_fallback_name(target.upstream_model)
     if fallback_name is not None:
         matched = False
-        for candidate_model, candidate_provider in rows:
+        # 备用也只在当前角色可见的行里找：主模型可见不代表兜底模型对这个人开放，
+        # 静默切到一个无权模型等于绕过刚查过的角色门槛。
+        for candidate_model, candidate_provider in visible_rows:
             if candidate_provider.id == provider.id and candidate_model.model_id == fallback_name:
                 fallback = await _build_target(candidate_model, candidate_provider)
                 target = replace(target, fallback=fallback)
@@ -141,7 +200,7 @@ async def resolve_chat_model(requested_key: str | None) -> ChatModelSnapshot:
             warn_fallback_unavailable(
                 target.upstream_model,
                 fallback_name,
-                "同一提供商内没有这个已启用的模型（跨提供商的参数兼容性无法保证，因此不做跨提供商兜底）",
+                "同一提供商内没有这个对当前角色可用的已启用模型（跨提供商的参数兼容性无法保证，因此不做跨提供商兜底）",
             )
 
     return ChatModelSnapshot(
@@ -154,6 +213,8 @@ async def resolve_chat_model(requested_key: str | None) -> ChatModelSnapshot:
         known_ids=frozenset(by_key),
         registry_managed=True,
         reasoning_levels=frozenset(str(level).strip().lower() for level in (model.supported_reasoning_levels or [])),
+        # 旧行/测试替身没有这列时按未知处理（getattr 兜底），未知不拦截带图请求。
+        supports_vision=getattr(model, "supports_vision", None),
     )
 
 
@@ -219,12 +280,22 @@ def _default_key_of(rows: list[tuple[ProviderModel, ModelProvider]]) -> str | No
     return None
 
 
-async def _public_models(session: AsyncSession | None = None) -> ModelListResponse:
+async def _public_models(
+    session: AsyncSession | None = None,
+    *,
+    role: str | Role | None = ROLE_USER,
+    user_role: str | Role | None = None,
+) -> ModelListResponse:
+    """对外模型清单（库路径）：只列已启用且当前角色有权使用的模型，默认也只从可见行里选。
+
+    `role` 默认最小权限 `user`：无用户上下文的内部调用看不到受限模型。注意受限模型不在清单里
+    不等于不存在——显式点名时的「无权」区分在 `resolve_chat_model` 的 `forbidden` 上。
+    """
     if session is None:
         async with async_session_maker() as own_session:
-            return await _public_models(own_session)
+            return await _public_models(own_session, role=role, user_role=user_role)
 
-    rows = await enabled_model_rows(session)
+    rows = _visible_model_rows(await enabled_model_rows(session), role, user_role)
 
     if not rows:
         return ModelListResponse(models=[], default_model="")
@@ -257,24 +328,37 @@ async def _public_models(session: AsyncSession | None = None) -> ModelListRespon
     return ModelListResponse(models=items, default_model=default_key)
 
 
-async def fetch_available_models(*, use_cache: bool = True) -> ModelListResponse:
-    """获取可用模型列表：库已接管时只看后台开关（不缓存），否则走环境变量兜底网关。
+async def fetch_available_models(
+    *,
+    use_cache: bool = True,
+    role: str | Role | None = ROLE_USER,
+    user_role: str | Role | None = None,
+) -> ModelListResponse:
+    """获取可用模型列表：库已接管时只看后台开关与当前角色（不缓存），否则走环境变量兜底网关。
+
+    `role`（别名 `user_role`）默认 `user`，即最小权限：内部无上下文调用只能看到全员模型。
+    环境变量兜底路径没有库里的角色门槛列，清单仍是网关的全部模型（部署侧用环境变量决定给了什么）。
 
     只开一个 session：原先 `provider_config_exists()` 与 `_public_models()` 各开一个，
     同样的探测做两遍，而这是每次页面加载都会打的端点。
     """
     async with async_session_maker() as session:
         if await registry_configured(session):
-            return await _public_models(session)
+            return await _public_models(session, role=role, user_role=user_role)
 
     result, _ = await gateway._load_models(use_cache=use_cache)
     return result
 
 
-async def get_default_model_key() -> str | None:
-    """当前默认模型的路由键。
+async def get_default_model_key(
+    *,
+    role: str | Role | None = ROLE_USER,
+    user_role: str | Role | None = None,
+) -> str | None:
+    """当前角色可见范围内的默认模型路由键（`role` 默认最小权限 `user`，见 `fetch_available_models`）。
 
-    无提供商配置时返回 `MODEL_NAME`；有配置但没有启用模型时返回 None，调用方应明确拒绝而不是回退环境变量。
+    无提供商配置时返回 `MODEL_NAME`；有配置但没有启用模型（或当前角色一个都看不到）时返回 None，
+    调用方应明确拒绝而不是回退环境变量。
     """
     async with async_session_maker() as session:
         if not await registry_configured(session):
@@ -282,19 +366,26 @@ async def get_default_model_key() -> str | None:
 
         rows = await enabled_model_rows(session)
 
-    return _default_key_of(rows)
+    return _default_key_of(_visible_model_rows(rows, role, user_role))
 
 
-async def get_known_model_ids() -> set[str]:
-    """可用模型的路由键集合，任何路径都不返回 None。
+async def get_known_model_ids(
+    *,
+    role: str | Role | None = ROLE_USER,
+    user_role: str | Role | None = None,
+) -> set[str]:
+    """当前角色可用模型的路由键集合，任何路径都不返回 None（`role` 默认最小权限 `user`）。
 
-    库路径下一个模型都没启用也是确定的空集合，调用方必须拒绝所有显式模型。
+    库路径下一个模型都没启用（或当前角色无权使用任何已启用模型）也是确定的空集合，调用方必须拒绝所有显式模型。
     旧网关兜底时收敛为 `MODEL_NAME` / `FALLBACK_MODEL_NAME`，否则上游一抖动任意模型名都能用服务端 key。
     """
     if await provider_config_exists():
         async with async_session_maker() as session:
             rows = await enabled_model_rows(session)
-        return {make_model_key(provider.slug, model.model_id) for model, provider in rows}
+        return {
+            make_model_key(provider.slug, model.model_id)
+            for model, provider in _visible_model_rows(rows, role, user_role)
+        }
 
     result, is_fallback = await gateway._load_models(use_cache=True)
     if is_fallback:
@@ -306,16 +397,24 @@ async def get_known_model_ids() -> set[str]:
     return {model.id for model in result.models}
 
 
-async def get_model_limits(model_id: str) -> tuple[int | None, int | None]:
+async def get_model_limits(
+    model_id: str,
+    *,
+    role: str | Role | None = ROLE_USER,
+    user_role: str | Role | None = None,
+) -> tuple[int | None, int | None]:
     """取某个模型的 `(context_window, max_output_tokens)`。
 
     返回 None 的语义是「无法判定」，调用方（上下文预算）据此放行而不是猜默认窗口：兜底网关条目不伪造窗口，
     未知 id 也已被白名单放行过。库路径按启用状态查找；对话路径改用 `resolve_chat_model`，本函数留给 token_budget。
+
+    `role` 默认最小权限 `user`：无上下文的预算回退查不到受限模型的窗口时按「无法判定」放行，
+    不把管理员模型的窗口信息当通用值用；对话主路径把快照里的窗口直接传进预算，不走这里。
     """
     if await provider_config_exists():
         async with async_session_maker() as session:
             rows = await enabled_model_rows(session)
-        for model, provider in rows:
+        for model, provider in _visible_model_rows(rows, role, user_role):
             if make_model_key(provider.slug, model.model_id) == model_id:
                 return model.context_window, model.max_output_tokens
         return None, None
@@ -330,13 +429,20 @@ async def get_model_limits(model_id: str) -> tuple[int | None, int | None]:
     return None, None
 
 
-async def resolve_model_target(key: str) -> ModelTarget | None:
-    """把对外路由键解析成完整调用目标；不存在/已停用时返回 None。
+async def resolve_model_target(
+    key: str,
+    *,
+    role: str | Role | None = ROLE_USER,
+    user_role: str | Role | None = None,
+) -> ModelTarget | None:
+    """把对外路由键解析成完整调用目标；不存在/已停用/当前角色无权时返回 None。
 
     不带白名单与窗口上限，且每次都要自己查库：一个请求里同时要目标和预算时应改用 `resolve_chat_model`。
+    `role` 默认最小权限 `user`：内部无上下文调用拿不到受限模型的目标（与需区分「无权」文案的
+    对话路径不同，这里只有一个「拿不到」的结果，所以不设 `forbidden`）。
     """
     async with async_session_maker() as session:
-        rows = await enabled_model_rows(session)
+        rows = _visible_model_rows(await enabled_model_rows(session), role, user_role)
 
     match: tuple[ProviderModel, ModelProvider] | None = None
     for model, provider in rows:
@@ -359,6 +465,6 @@ async def resolve_model_target(key: str) -> ModelTarget | None:
     warn_fallback_unavailable(
         target.upstream_model,
         fallback_name,
-        "同一提供商内没有这个已启用的模型（跨提供商的参数兼容性无法保证，因此不做跨提供商兜底）",
+        "同一提供商内没有这个对当前角色可用的已启用模型（跨提供商的参数兼容性无法保证，因此不做跨提供商兜底）",
     )
     return target

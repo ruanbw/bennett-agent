@@ -13,7 +13,7 @@ from sse_starlette.sse import EventSourceResponse
 from app.api.rate_limit import inflight_stream_slot, make_limiter, too_many
 from app.config import settings
 from app.db import User, async_session_maker
-from app.roles import Role
+from app.roles import ROLE_USER, Role
 from app.schemas.chat import (
     ChatRequest,
     ModelListResponse,
@@ -171,14 +171,21 @@ def to_sse_frame(event: ChatEvent) -> ServerSentEvent:
     return ServerSentEvent(data=event.model_dump_json())
 
 
-async def resolve_request_model(model: str | None) -> ChatModelSnapshot:
+async def resolve_request_model(model: str | None, *, role: str = ROLE_USER) -> ChatModelSnapshot:
     """解析本轮实际使用的模型：白名单 + 目标 + 窗口上限，一次读库。
     不传 model 取后台默认；一个启用模型都没有时返回 503 而不回退 `MODEL_NAME`（否则停用全部模型看起来像没生效）；
     显式 model 必须在 `known_ids` 里（`model` 只是转发给上游的字符串，不校验就能用服务端 key 调任意模型）。
+
+    `role` 是当前登录用户角色，默认最小权限 `user`（无上下文的内部调用走这里时受限模型不可见）。
+    显式请求的模型存在但角色不够（`snapshot.forbidden`）时不抛「不在可用列表」的 400：放行快照让
+    对话流给出明确的「当前角色无权使用该模型」错误事件；标题/建议路径则走它们各自的降级
+    （`target=None` + 库已接管时回退截断/空列表），同样不会真的调到那个模型。
     """
-    snapshot = await resolve_chat_model(model)
+    snapshot = await resolve_chat_model(model, role=role)
 
     if model:
+        if snapshot.forbidden:
+            return snapshot
         if snapshot.known_ids is not None and model not in snapshot.known_ids:
             raise HTTPException(status_code=400, detail=f"模型 {model} 不在可用模型列表中，请从模型列表中选择。")
         return snapshot
@@ -212,9 +219,13 @@ def validate_reasoning_effort(snapshot: ChatModelSnapshot, reasoning_effort: str
     summary="获取可用大模型列表",
     dependencies=[Depends(current_active_user)],
 )
-async def get_models():
-    """获取系统支持的所有大模型列表，包含是否支持思考链、上下文窗口等元数据。"""
-    return await fetch_available_models()
+async def get_models(user: User = Depends(current_active_user)):  # noqa: B008
+    """获取当前角色可用的模型列表，包含是否支持思考链、上下文窗口等元数据。
+
+    清单按登录用户角色过滤（`min_role` 门槛）：普通用户看不到仅管理员可用的模型，
+    它们也不参与默认模型的选取。
+    """
+    return await fetch_available_models(role=user.role)
 
 
 @router.post(
@@ -223,9 +234,12 @@ async def get_models():
     summary="根据提示词意向生成会话标题",
     dependencies=[Depends(current_active_user), Depends(enforce_chat_rate_limit)],
 )
-async def generate_title(request: TitleGenerateRequest):
+async def generate_title(
+    request: TitleGenerateRequest,
+    user: User = Depends(current_active_user),  # noqa: B008
+):
     """提取首条用户提示词的意向，调用模型生成极简会话标题"""
-    snapshot = await resolve_request_model(request.model)
+    snapshot = await resolve_request_model(request.model, role=user.role)
     title = await generate_title_from_prompt(snapshot, request.prompt)
     return TitleGenerateResponse(title=title)
 
@@ -245,7 +259,7 @@ async def generate_suggestions(
     空列表不是错误：前端会用内置示例兜底。这里不回 5xx 也不抛错——建议只是装饰，
     它的失败不该变成一屏报错，更不该挡住用户开始对话。
     """
-    snapshot = await resolve_request_model(request.model)
+    snapshot = await resolve_request_model(request.model, role=user.role)
     suggestions = await generate_start_suggestions(
         snapshot,
         request.recent,
@@ -267,7 +281,7 @@ async def chat_stream(request: ChatRequest, user: User = Depends(current_active_
     # 月度预算在解析模型/开流之前拦（限流依赖已在上面先跑）：已超限时连一次模型解析
     # 都不做。前置拒绝走 HTTPException，与下面 resolve_request_model 的 400/503 同一形状。
     await enforce_monthly_token_budget(user)
-    snapshot = await resolve_request_model(request.model)
+    snapshot = await resolve_request_model(request.model, role=user.role)
     validate_reasoning_effort(snapshot, request.reasoning_effort)
 
     # 在途名额必须在返回响应之前占到：SSE 响应头一发出，超限就只能变成 200 + 断流（见
