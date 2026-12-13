@@ -44,6 +44,7 @@ from app.services.http_client import close_http_client
 from app.services.model_service import seed_default_provider
 from app.services.redis_client import close_redis
 from app.services.sandbox.reaper import run_reaper
+from app.services.sync_notifier import close_notifier
 from app.services.system_config_service import load_and_apply, overridden_count, run_config_refresher
 from app.version import APP_VERSION
 
@@ -251,6 +252,11 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
             await aclose_agent_clients()
         except Exception:  # noqa: BLE001 - 同上，互不遮蔽
             logger.warning("关闭装配期的 HTTP 客户端失败", exc_info=True)
+        try:
+            # 同步唤醒的转发任务要先停，再关 Redis 连接池：顺序反了任务会在已关连接上报错刷日志。
+            await close_notifier()
+        except Exception:  # noqa: BLE001 - 同上
+            logger.warning("关闭同步唤醒订阅失败", exc_info=True)
         try:
             await close_redis()
         except Exception:  # noqa: BLE001 - 同上，几个清理动作互不遮蔽

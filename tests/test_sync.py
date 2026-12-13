@@ -128,7 +128,7 @@ async def test_too_many_rows_is_a_request_error(monkeypatch):
 
 
 def test_reset_notifier_puts_a_fresh_single_process_notifier_back():
-    """旧入口仍管用：注入的 notifier 被丢掉，下次取到的是全新的单进程实现。"""
+    """旧入口仍管用：注入的 notifier 被丢掉，下次取到的是全新的默认实现（RedisNotifier）。"""
     injected = sync_notifier.InMemoryNotifier()
     sync_notifier.set_notifier_for_tests(injected)
 

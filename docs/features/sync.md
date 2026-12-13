@@ -151,7 +151,7 @@ description: IndexedDB 本地优先 + 服务端权威日志的同步协议：行
 - `has_more=true`——还有下一页要拉；
 - 本次已经拉到数据。
 
-唤醒信号当前是进程内实现（每用户一个 `asyncio.Event`）。**多 worker 部署时 A 进程的写入唤不醒 B 进程的等待方**：它不报错也不告警，只会静默等到长轮询超时。要支持多 worker 必须换成 Redis pub/sub，且订阅要在查版本号之前完成。
+唤醒信号走 Redis pub/sub（频道 `<redis_key_prefix>:sync_changes`，payload 是 user_id）：每个进程先在进程内保留每用户一个 `asyncio.Event` 的本地等待表，再用一条常驻转发任务把任意进程发布的消息按 user_id 路由回本地等待者，所以 **多 worker 部署时 A 进程的写入能唤醒 B 进程的等待方**。订阅仍须在查版本号之前完成。Redis 连不上或发布/订阅失败时，该进程的 notifier 失败即降级为纯进程内唤醒并打告警（计入 `redis_unavailable_total{reason="sync_notifier"}`）——此时多 worker 退化为等长轮询超时，但不再静默；恢复需重启进程或重置 notifier。
 
 ## 错误分类
 
@@ -196,7 +196,7 @@ description: IndexedDB 本地优先 + 服务端权威日志的同步协议：行
 - `app/services/sync_service.py` — push / pull、发号、游标、拒绝判定
 - `app/api/sync.py` — 两个端点与错误映射
 - `app/schemas/sync.py` — 请求响应形状与拒绝原因枚举
-- `app/services/sync_notifier.py` — 长轮询唤醒端口与进程内实现
+- `app/services/sync_notifier.py` — 长轮询唤醒端口、进程内实现与 Redis pub/sub 实现
 - `app/db/models/sync.py` — conversation / message / sync_counter 表
 - `client-frontend/src/lib/sync/engine.ts` — 同步引擎主循环
 - `client-frontend/src/lib/sync/mapping.ts` — 批次组装与远端覆盖判定

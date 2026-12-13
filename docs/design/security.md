@@ -436,8 +436,11 @@ Redis 不可用时的三种降级都会告警并计入 `redis_unavailable_total`
    仍依赖部署形态（前后端是否同源、后端是否发出页面）。
 4. **没有忘记密码与邮箱验证**。未配 SMTP，挂上路由却不发信比没有更糟；
    超管密码丢失只能 `scripts/seed_admin.py --force-reset`。
-5. **多 worker 部署会削弱同步唤醒**。长轮询唤醒表在进程内存里，
-   跨进程的写入唤不醒等待方，只会静默等到超时。需要换成 Redis pub/sub。
+5. **同步唤醒的跨进程路径原限制已解决，残余是 Redis 不可用时的降级**。长轮询唤醒现走
+   Redis pub/sub（频道 `<redis_key_prefix>:sync_changes`）：每个进程保留本地等待表，
+   转发任务按 payload 的 user_id 路由，多 worker 下跨进程写入能唤醒等待方。Redis 发布/
+   订阅失败时进程降级为纯进程内唤醒并告警计数（`redis_unavailable_total{reason="sync_notifier"}`），
+   此时跨进程唤醒退化为等长轮询超时——不再静默，但要靠修 Redis 或重启进程恢复。
 6. **沙箱隔离强度取决于 provider**。本地是 Docker 运行时，生产是 K8s + Firecracker；
    `prompt-lab` 的沙箱只是解释器，不测隔离强度。
 7. **限流不是配额系统，月度预算只是可选兜底**。默认 30 次/分钟挡的是失控客户端；

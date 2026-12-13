@@ -65,7 +65,7 @@ description: 启动自检、认证、上游、沙箱、同步、限流的真实�
 | 同步 push 返回 400，`code=too_many_rows` | 单次 push 超过 `SYNC_PUSH_MAX_ROWS`（默认 200 行，会话 + 消息合计） | 响应体 `detail` 末尾带 `（code=too_many_rows）`；服务端不为此打日志 | 客户端分批推 |
 | 同步 pull 返回 400，`code=invalid_cursor` | 游标格式不对或为负 | 响应体 `detail` 末尾带 `（code=invalid_cursor）` | 客户端丢弃游标，重拉全量 |
 | 同步 pull 返回 410，`code=resync_required` | 游标版本超过服务端当前版本（服务端数据被重置过） | 响应体 `detail` 末尾带 `（code=resync_required）` | 客户端丢弃游标全量重拉。410 与 400 对客户端动作相同：丢弃游标重拉 |
-| 同步迟迟不更新，但没报错 | 长轮询是**单进程**唤醒：多进程时 A 进程的写入唤不醒 B 进程的等待方 | 确认部署是不是多进程；看 `SYNC_LONG_POLL_SECONDS`（默认 25 秒） | 单进程部署，或把唤醒换成 Redis pub/sub；否则只能等挂起超时 |
+| 同步迟迟不更新，但没报错 | notifier 的 Redis 发布/订阅失败后已降级为进程内唤醒：多进程时 A 进程的写入唤不醒 B 进程的等待方（降级有日志与指标，不再静默） | `grep -n "同步唤醒" 日志` 看降级告警；`/api/metrics` 看 `redis_unavailable_total{reason="sync_notifier"}` 是否增长；看 `SYNC_LONG_POLL_SECONDS`（默认 25 秒） | 修 Redis 连通性并重启进程（降级后不自动恢复，要等一轮长轮询超时）；单进程部署则不受影响 |
 | 同步 push 返回 413 `请求体过大，已拒绝` | 整批 body 超过 `MAX_REQUEST_BODY_BYTES`（默认 32 MB），`MaxBodySizeMiddleware` 在读完之前就拒 | 响应体是 `{"detail": "请求体过大，已拒绝"}`；这个中间件不打日志 | 客户端减小批次；单条 `payload` 上限是 `SYNC_PAYLOAD_MAX_BYTES`（默认 256 KB） |
 | 同步请求 429 | 同步桶按账号限流，`SYNC_RATE_LIMIT_PER_MINUTE`（默认 120，push + pull 共用） | 响应头 `Retry-After` | 客户端按 `Retry-After` 退避 |
 
