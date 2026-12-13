@@ -115,6 +115,10 @@ http://127.0.0.1:8000/docs
 
 ## 步骤 6：播种初始超级管理员
 
+开发环境**不需要这一步**：`sql/init.sql` 末尾会建好两个账号（口令写在那一节的注释里）——
+`admin@example.com`（superadmin，管理后台 5174 端口）和 `user@example.com`（普通用户，用户端 5173 端口）。
+`APP_ENV=production` / `staging` 时这段 INSERT 命中不了 WHERE，不会插入，生产仍需下面的脚本。
+
 ```bash
 uv run python scripts/seed_admin.py --email admin@example.com
 ```
