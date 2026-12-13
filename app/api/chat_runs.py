@@ -318,6 +318,12 @@ async def follow_run_events(
 
     async def follow_generator():
         cursor = after_seq
+        # 读到终态后必须再读一次 List：`read_events_after` 与 `get_owned_run` 之间有两次
+        # await，executor 恰好在这段窗口里 append 终态事件（done / 审批卡）并迁移状态时，
+        # 上面那批是空的，直接 return 会把这条事件永久丢掉——客户端拿到没有 done 的流，
+        # 或看不到审批卡，且不触发 410（设计要求「不重不丢」，§4.2）。停止条件改为
+        # 「终态 + 再来一轮仍为空」：中间有新事件就继续冲，冲空之后才收尾。
+        drained_after_final_state = False
         try:
             while True:
                 try:
@@ -329,7 +335,10 @@ async def follow_run_events(
                     yield ServerSentEvent(data=payload, id=str(seq))
                     cursor = seq
                 if batch:
+                    drained_after_final_state = False
                     continue  # 存量没冲完就不睡：先把 backlog 读干净再进入轮询
+                if drained_after_final_state:
+                    return
                 try:
                     current = await runs.get_owned_run(run_id, user.id)
                 except runs.RunNotFoundError:
@@ -338,7 +347,9 @@ async def follow_run_events(
                     "waiting_approval",
                     "paused",
                 ):
-                    return
+                    # 不立刻 return：先回上面把窗口里可能刚落下的事件读干净。
+                    drained_after_final_state = True
+                    continue
                 # 进程内滞留面：executor 所在进程已死而行卡在 running 时，这里会一直等到客户端
                 # 断开——启动清扫（`sweep_orphaned_runs_on_startup`）按 worker 存活键判死，但只在
                 # 下次启动时跑；常驻判死循环仍是后续演进（设计 §5.5）。

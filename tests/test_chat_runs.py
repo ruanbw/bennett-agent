@@ -620,6 +620,49 @@ async def test_follow_replays_then_ends_at_terminal(db_factory, monkeypatch):
     assert frames2[0]["id"] == "3"
 
 
+async def test_follow_drains_events_written_after_the_terminal_probe(db_factory, monkeypatch):
+    """终态探测之后才落进 List 的事件也要发出去。
+
+    跟随循环先 `read_events_after` 得空批，再读快照；executor 恰在这两次 await 之间 append
+    终态事件并迁移时，旧实现看到终态直接 return，客户端拿到没有 done 的流（或看不到审批卡），
+    且不触发 410。这里把「读状态时补写一条事件」塞进那个窗口，断言它仍被下发。
+    """
+    user_id = uuid.uuid4()
+    await _seed_user(db_factory, user_id)
+
+    async def make_gen(kwargs) -> AsyncIterator:  # noqa: ANN001
+        yield ContentDelta(delta="a")
+        yield Done()
+
+    _install_fake_stream(monkeypatch, make_gen)
+    created = await runs.create_and_start_segment(
+        user_id=user_id, snapshot=SimpleNamespace(key="test/model"), request=_request()
+    )
+    assert await _wait_segment(created.run_id) == "completed"
+    last_seq = (await runs.get_owned_run(created.run_id, user_id)).last_seq
+    assert last_seq == 2
+
+    real_get = runs.get_owned_run
+    calls = 0
+
+    async def get_owned_then_append(run_id: str, owner_id: uuid.UUID):  # noqa: ANN202
+        nonlocal calls
+        snapshot = await real_get(run_id, owner_id)
+        calls += 1
+        # 第 1 次调用来自端点入口的归属校验；第 2 次才是跟随循环里那次「读到空批之后」的探测，
+        # 事件必须恰好在这两次 await 之间落下才复刻出丢事件的交错。
+        if calls == 2:
+            event = StreamError(message="收尾补写", retryable=False)
+            await get_redis().rpush(runs.events_key(run_id), event.model_dump_json())
+        return snapshot
+
+    monkeypatch.setattr(runs, "get_owned_run", get_owned_then_append)
+    response = await chat_runs_api.follow_run_events(created.run_id, after_seq=last_seq, user=_user(user_id))
+    frames = await _consume_sse_response(response)
+    assert _frame_types(frames) == ["error"]
+    assert frames[0]["id"] == str(last_seq + 1)
+
+
 async def test_follow_live_then_resume_segment_appends(db_factory, monkeypatch):
     """活着的 run 上开续看：先回放已发生的、再等新事件；段停在审批时连接结束，
     续跑后的事件续写同一序列，再开一条续看能从游标处接着看。"""
