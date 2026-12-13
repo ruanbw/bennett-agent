@@ -19,6 +19,19 @@ import {
  */
 export const DEFAULT_SYSTEM_CONFIG_GROUP = 'model'
 
+/**
+ * 这一组是否可以由当前角色编辑。
+ *
+ * 后端对安全组（`PERMISSION_CEILING`、登录限流等）要求 superadmin，前端提前禁用，
+ * 避免「填完点保存才 403」。其余分组 admin 即可。
+ */
+export function canEditSystemConfigGroup(
+  groupKey: string,
+  role: string | null | undefined
+): boolean {
+  return groupKey !== 'security' || role === 'superadmin'
+}
+
 /** 按 key 找分组；地址里的分组名不存在时返回 undefined。 */
 export function findSystemConfigGroup(
   catalog: AdminSystemConfigCatalog,

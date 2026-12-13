@@ -1,6 +1,6 @@
 import { useCallback, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
-import { getRouteApi, Link } from '@tanstack/react-router'
+import { getRouteApi, Link, useRouteContext } from '@tanstack/react-router'
 import { AlertTriangle, Inbox } from 'lucide-react'
 import { toast } from 'sonner'
 import {
@@ -28,7 +28,11 @@ import { ProfileDropdown } from '@/components/profile-dropdown'
 import { Search } from '@/components/search'
 import { ThemeSwitch } from '@/components/theme-switch'
 import { ConfigItemCard } from './components/config-item-card'
-import { findSystemConfigGroup, replaceSystemConfigItem } from './lib/catalog'
+import {
+  canEditSystemConfigGroup,
+  findSystemConfigGroup,
+  replaceSystemConfigItem,
+} from './lib/catalog'
 
 const systemConfigRoute = getRouteApi('/_authenticated/system-config/$group')
 
@@ -54,6 +58,8 @@ const systemConfigRoute = getRouteApi('/_authenticated/system-config/$group')
  */
 export function SystemConfig() {
   const { group: groupKey } = systemConfigRoute.useParams()
+  const { user } = useRouteContext({ from: '/_authenticated' })
+  const readOnly = !canEditSystemConfigGroup(groupKey, user.role)
   const queryClient = useQueryClient()
   /** 同一时间只允许一个配置项落库；值是 key，用来只禁用正在写的那一行。 */
   const [busyKey, setBusyKey] = useState<string | null>(null)
@@ -217,6 +223,7 @@ export function SystemConfig() {
                     }:${String(item.value)}`}
                     item={item}
                     busy={busyKey !== null}
+                    readOnly={readOnly}
                     onSave={saveConfig}
                     onReset={resetConfig}
                   />

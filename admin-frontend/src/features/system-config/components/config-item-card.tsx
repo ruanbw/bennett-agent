@@ -42,6 +42,11 @@ export interface ConfigItemCardProps {
   ) => Promise<boolean>
   /** 恢复默认；返回是否成功。 */
   onReset: (item: AdminSystemConfigItem) => Promise<boolean>
+  /**
+   * 只读：安全组仅 superadmin 可写（后端已 403）。这里禁用输入与保存，
+   * 并在卡片上说明原因，避免管理员点了保存才发现没权限。
+   */
+  readOnly?: boolean
 }
 
 /** 待确认的一次写入：`caution` 项在落库前要先过确认框。 */
@@ -71,6 +76,7 @@ export function ConfigItemCard({
   busy,
   onSave,
   onReset,
+  readOnly = false,
 }: ConfigItemCardProps) {
   const [draft, setDraft] = useState(() => configDraftFromItem(item))
   const [error, setError] = useState<string | null>(null)
@@ -80,7 +86,7 @@ export function ConfigItemCard({
   )
   const [secretOpen, setSecretOpen] = useState(false)
 
-  const disabled = pending || busy
+  const disabled = pending || busy || readOnly
   const dirty = draft !== configDraftFromItem(item)
   const controlId = `system-config-${item.key}`
   const hintId = `${controlId}-hint`
@@ -307,6 +313,11 @@ export function ConfigItemCard({
         </div>
 
         <p className='text-xs text-muted-foreground'>{item.help}</p>
+        {readOnly && (
+          <p className='text-xs text-amber-600 dark:text-amber-400'>
+            安全与权限配置仅超级管理员可修改。
+          </p>
+        )}
         {/* 环境变量名给运维对照 `.env` 与日志，不需要他再去翻代码 */}
         <code className='block truncate font-mono text-xs text-muted-foreground/70'>
           {item.key}
