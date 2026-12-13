@@ -3,8 +3,10 @@
 才要求 `superadmin`，且没有任何接口能给自己提权；封禁 = `is_active=False` + 删该用户全部 token 行。
 """
 
+import asyncio
 import logging
 import uuid
+from dataclasses import replace
 from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
@@ -15,6 +17,8 @@ from app.config.system_config import GROUP_ORDER, SPEC_BY_KEY, SPECS, SettingSpe
 from app.db import User, delete_user_access_tokens, get_async_session
 from app.roles import Role
 from app.schemas.admin import (
+    McpTestRequest,
+    McpTestResult,
     ModelBulkResult,
     ModelBulkUpdate,
     ModelCreate,
@@ -51,6 +55,7 @@ from app.services.model_service import (
     ProviderNotFoundError,
 )
 from app.services.model_service.presets import list_presets
+from app.tools import mcp_client
 
 logger = logging.getLogger(__name__)
 
@@ -679,3 +684,82 @@ async def reset_system_config(
     _require_config_authority(spec, admin)
     await system_config_service.clear_value(session, spec.key)
     return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+# ---------------------------------------------------------------------
+# MCP server 连接测试（纯探测：不落库、不改 MCP_SERVERS、不触发工具重发现）
+# ---------------------------------------------------------------------
+#: 测试探测比启动发现更短的超时（秒）。启动发现用 `DISCOVERY_TIMEOUT_SECONDS`（5s），
+#: 那是 lifespan 里跑的；这里是请求路径，叠加守卫的 DNS 解析后管理员要久等，故取更短
+#: 的显式值并写在端点旁——免得日后把发现超时改大时把测试端点一起拖长。
+MCP_TEST_TIMEOUT_SECONDS = 3.0
+
+#: 响应里回的工具名上限：server 声明的工具总数仍在 `tool_count` 里，`tools` 只回前 N 个。
+MCP_TEST_MAX_TOOLS = 100
+
+#: 临时单 server 配置的专用名：只用于建 toolset 的标识，不进运行期注册表、不会成为
+#: 模型可见的工具前缀（这里只取原始工具名列表）。
+MCP_TEST_SERVER_NAME = "admin-test"
+
+
+@router.post("/mcp/test", response_model=McpTestResult, summary="测试 MCP server 连通性")
+async def test_mcp_server(
+    payload: McpTestRequest,
+    admin: User = Depends(current_admin),  # noqa: B008
+):
+    """探测一个 `url:` 型 MCP server 是否可达并列得出工具名。
+
+    守卫与配置写入同级：整个 admin router 已挂 router 级 `current_admin`，本函数签名
+    再声明同款显式依赖（同 `update_system_config` 的写法）。理由是本端点会让服务进程
+    主动外连管理员给的任意 URL——对普通登录用户开放就等于任意 URL 探测器。纯探测：
+    不落库、不改 `MCP_SERVERS` 配置、不触发注册表重发现。
+
+    口径分工：地址形状不合法在 schema 层 422（stdio 型尤其明确拒绝）；目标不合法
+    （出站守卫拦下）在本层 400；连通性失败（含超时）沿提供商测试连接端点的先例
+    （`test_provider`）返回 200 + `ok=false`，让管理界面把原因显示在按钮旁边。
+    `error` 一律是写死的类别短语，绝不回显上游响应原文、URL 中的凭据或异常栈。
+    """
+    # 与启动加载同一道解析：`load_server_configs` 逐条走的正是 `parse_server_spec`，这里
+    # 把请求里的地址拼成一条临时 `url:` 声明复用它，不自己再写一份 URL 校验。stdio 型
+    # 已在 schema 层拒绝，不会走到这里。
+    try:
+        parsed = mcp_client.parse_server_spec(f"url:{payload.url}")
+    except ValueError:
+        # 不回显 `str(exc)`：其文案带地址原文，可能含 URL 里的凭据。
+        raise HTTPException(
+            status_code=400,
+            detail="MCP server 地址不合法，请填写以 http:// 或 https:// 开头的完整地址",
+        ) from None
+    config = replace(parsed, name=mcp_client.validate_server_name(MCP_TEST_SERVER_NAME))
+    assert config.url is not None  # `url:` 型声明保证有 url（见 parse_server_spec）
+
+    # 与启动时 `McpRegistry._screen_outbound` 同一道出站守卫：先于建 toolset 与取工具
+    # 列表拦下元数据族等不允许的目标，命中时连列表函数都不调。
+    try:
+        await mcp_client.reject_unsafe_target(config.url)
+    except mcp_client.UnsafeOutboundTargetError:
+        raise HTTPException(status_code=400, detail="出站地址被拒绝：目标指向不允许的地址") from None
+
+    try:
+        binding = mcp_client.build_toolset(config)
+    except Exception as exc:  # noqa: BLE001 - 构造失败多半是守卫未覆盖的畸形地址，按地址不合法回 400
+        logger.warning("MCP 连接测试构造失败（%s）", type(exc).__name__)
+        raise HTTPException(
+            status_code=400,
+            detail="MCP server 地址不合法，请填写以 http:// 或 https:// 开头的完整地址",
+        ) from None
+
+    try:
+        discovered = await asyncio.wait_for(
+            mcp_client._list_server_tools(binding.raw), timeout=MCP_TEST_TIMEOUT_SECONDS
+        )
+    except asyncio.TimeoutError:
+        logger.warning("MCP 连接测试超时（%ss）", MCP_TEST_TIMEOUT_SECONDS)
+        return McpTestResult(ok=False, error="连接超时")
+    except Exception as exc:  # noqa: BLE001 - 任何上游失败都只译成类别短语，不回显原文
+        # 只记异常类型：异常原文可能带 URL 与凭据，进响应或日志都多一分泄露面。
+        logger.warning("MCP 连接测试失败（%s）", type(exc).__name__)
+        return McpTestResult(ok=False, error="连接失败")
+
+    names = [name for name, _description in discovered]
+    return McpTestResult(ok=True, tool_count=len(names), tools=names[:MCP_TEST_MAX_TOOLS])

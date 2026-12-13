@@ -9,7 +9,7 @@ import uuid
 from datetime import datetime
 from typing import Literal
 
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from app.roles import ALL_ROLES, ROLE_USER
 from app.services.model_service.limits import (
@@ -325,6 +325,53 @@ class ModelBulkResult(BaseModel):
 class ProviderTestResult(BaseModel):
     ok: bool
     model_count: int
+    error: str | None = None
+
+
+class McpTestRequest(BaseModel):
+    """`POST /api/admin/mcp/test` 的请求体：只测一个 streamable HTTP 型 MCP server。
+
+    `McpServerConfig` 还支持 `stdio:` 本地命令，但本端点**明确不支持**：stdio 是在服务
+    进程权限下执行本地程序，不是一次网络连通性探测。含糊接受会假装测过了，明确拒绝
+    （schema 层 422）让管理员知道要改用 `url` 型。`extra="forbid"` 同理挡掉用
+    `command` 等字段冒充 stdio 输入的写法。
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    url: str = Field(
+        ...,
+        min_length=1,
+        max_length=MAX_URL_CHARS,
+        description="streamable HTTP MCP server 地址（http:// 或 https:// 开头）；不支持 stdio 本地命令",
+    )
+
+    @field_validator("url")
+    @classmethod
+    def _validate_url(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("不能为空白")
+        _reject_control_chars(cleaned)
+        if cleaned.lower().startswith("stdio:"):
+            raise ValueError("测试端点只支持 streamable HTTP 地址（url），不支持 stdio 本地命令")
+        if not cleaned.startswith(("http://", "https://")):
+            raise ValueError("必须以 http:// 或 https:// 开头的 streamable HTTP 地址；不支持 stdio 本地命令")
+        return cleaned
+
+
+class McpTestResult(BaseModel):
+    """`POST /api/admin/mcp/test` 的响应：与 `ProviderTestResult` 同一口径。
+
+    连接失败/超时是预期结果，端点返回 HTTP 200 + `ok=false`（见 `admin.py` 提供商测试
+    端点的先例），`error` 只是管理员可读的类别短语——绝不回显上游响应原文、URL 中的
+    凭据或异常栈。`tool_count` 是上游声明的工具总数；`tools` 只回前若干个名字
+    （上限在端点模块的 `MCP_TEST_MAX_TOOLS`），避免一个多工具 server 把响应撑爆。
+    """
+
+    ok: bool
+    tool_count: int = 0
+    tools: list[str] = Field(default_factory=list)
     error: str | None = None
 
 

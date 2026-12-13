@@ -437,6 +437,14 @@ X-RateLimit-Reset: 12
 | --- | --- | --- | --- | --- |
 | GET | `/api/admin/usage/summary` | admin | query `month` → `AdminUsageSummaryResponse` | 全站某月合计 + 按模型 / 按用户拆分；`month` 与用户端 `/api/usage/me` 同口径（不传为当前月 UTC，非法 422） |
 
+### MCP 测试
+
+| 方法 | 路径 | 鉴权 | 请求 → 响应 | 说明 |
+| --- | --- | --- | --- | --- |
+| POST | `/api/admin/mcp/test` | admin | `McpTestRequest` → `McpTestResult` | 单个 streamable HTTP MCP server 连通性探测（3 秒超时，纯探测不落库、不触发重发现）；目标被出站守卫拒 400；连接失败/超时 200 + `ok=false`；`stdio:` 型在 schema 层拒绝（422） |
+
+`McpTestRequest` 只有一个字段 `url`（str，≤500）：streamable HTTP 地址，必须以 `http://` 或 `https://` 开头，多传字段 422。`McpTestResult` 四个字段：`ok`（bool）、`tool_count`（int，上游工具总数，失败 0）、`tools`（str[]，前 100 个工具名）、`error`（str \| null，失败时的类别短语，不含上游原文或 URL 凭据）。
+
 ### `ProviderCreate`
 
 | 字段 | 类型 | 必填 | 含义 |

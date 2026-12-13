@@ -169,6 +169,8 @@ MCP_SERVERS=filesystem=url:https://mcp.example.com/mcp;local=stdio:/usr/local/bi
 
 发现发生在应用启动的 lifespan 里（`app/server.py:_discover_mcp_tools`），不在请求路径上——发现要建连，放到第一轮会撞上 SSE 的 600 秒总预算。
 
+管理端另有单个 server 的连通性测试：`POST /api/admin/mcp/test`（`admin` 守卫，与配置写入同级），请求体只给一个 streamable HTTP 的 `url`。它复用启动加载的同一道解析与出站守卫、用比发现更短的超时（3 秒）去取工具列表，成功返回工具总数与前 100 个工具名，失败返回 `ok=false` 加类别短语（不回显上游原文或 URL 凭据）。这只是纯探测——不落库、不改 `MCP_SERVERS`、不触发重发现，测通之后仍要把声明写进配置并重启进程才生效；`stdio:` 型 server 不支持用这个端点测试。
+
 ### 结果处理
 
 `make_result_processor` 钩子做三件事：
