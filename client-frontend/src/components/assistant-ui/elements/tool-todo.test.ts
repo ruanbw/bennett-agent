@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { parseTodoArgs, todoSummary, deriveLatestTodos } from './tool-todo.aui';
+import { parseTodoArgs, todoSummary, deriveLatestTodos } from './tool-todo';
 
 describe('parseTodoArgs', () => {
   it('解析合法快照（整表替换的参数）', () => {
