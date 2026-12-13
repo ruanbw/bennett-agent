@@ -13,8 +13,10 @@ import { Route as AuthenticatedRouteRouteImport } from './routes/_authenticated/
 import { Route as ForbiddenRouteImport } from './routes/forbidden'
 import { Route as authSignInRouteImport } from './routes/(auth)/sign-in'
 import { Route as AuthenticatedIndexRouteImport } from './routes/_authenticated/index'
+import { Route as AuthenticatedAuditRouteImport } from './routes/_authenticated/audit'
 import { Route as AuthenticatedOverviewRouteImport } from './routes/_authenticated/overview'
 import { Route as AuthenticatedProvidersRouteImport } from './routes/_authenticated/providers'
+import { Route as AuthenticatedToolAuditRouteImport } from './routes/_authenticated/tool-audit'
 import { Route as AuthenticatedSystemConfigIndexRouteImport } from './routes/_authenticated/system-config/index'
 import { Route as AuthenticatedSystemConfigGroupRouteImport } from './routes/_authenticated/system-config/$group'
 import { Route as AuthenticatedUsersIndexRouteImport } from './routes/_authenticated/users/index'
@@ -38,6 +40,11 @@ const AuthenticatedIndexRoute = AuthenticatedIndexRouteImport.update({
   path: '/',
   getParentRoute: () => AuthenticatedRouteRoute,
 } as any)
+const AuthenticatedAuditRoute = AuthenticatedAuditRouteImport.update({
+  id: '/audit',
+  path: '/audit',
+  getParentRoute: () => AuthenticatedRouteRoute,
+} as any)
 const AuthenticatedOverviewRoute = AuthenticatedOverviewRouteImport.update({
   id: '/overview',
   path: '/overview',
@@ -46,6 +53,11 @@ const AuthenticatedOverviewRoute = AuthenticatedOverviewRouteImport.update({
 const AuthenticatedProvidersRoute = AuthenticatedProvidersRouteImport.update({
   id: '/providers',
   path: '/providers',
+  getParentRoute: () => AuthenticatedRouteRoute,
+} as any)
+const AuthenticatedToolAuditRoute = AuthenticatedToolAuditRouteImport.update({
+  id: '/tool-audit',
+  path: '/tool-audit',
   getParentRoute: () => AuthenticatedRouteRoute,
 } as any)
 const AuthenticatedSystemConfigIndexRoute =
@@ -70,8 +82,10 @@ export interface FileRoutesByFullPath {
   '/': typeof AuthenticatedIndexRoute
   '/forbidden': typeof ForbiddenRoute
   '/sign-in': typeof authSignInRoute
+  '/audit': typeof AuthenticatedAuditRoute
   '/overview': typeof AuthenticatedOverviewRoute
   '/providers': typeof AuthenticatedProvidersRoute
+  '/tool-audit': typeof AuthenticatedToolAuditRoute
   '/system-config/$group': typeof AuthenticatedSystemConfigGroupRoute
   '/system-config/': typeof AuthenticatedSystemConfigIndexRoute
   '/users/': typeof AuthenticatedUsersIndexRoute
@@ -79,8 +93,10 @@ export interface FileRoutesByFullPath {
 export interface FileRoutesByTo {
   '/forbidden': typeof ForbiddenRoute
   '/sign-in': typeof authSignInRoute
+  '/audit': typeof AuthenticatedAuditRoute
   '/overview': typeof AuthenticatedOverviewRoute
   '/providers': typeof AuthenticatedProvidersRoute
+  '/tool-audit': typeof AuthenticatedToolAuditRoute
   '/': typeof AuthenticatedIndexRoute
   '/system-config/$group': typeof AuthenticatedSystemConfigGroupRoute
   '/system-config': typeof AuthenticatedSystemConfigIndexRoute
@@ -91,8 +107,10 @@ export interface FileRoutesById {
   '/_authenticated': typeof AuthenticatedRouteRouteWithChildren
   '/forbidden': typeof ForbiddenRoute
   '/(auth)/sign-in': typeof authSignInRoute
+  '/_authenticated/audit': typeof AuthenticatedAuditRoute
   '/_authenticated/overview': typeof AuthenticatedOverviewRoute
   '/_authenticated/providers': typeof AuthenticatedProvidersRoute
+  '/_authenticated/tool-audit': typeof AuthenticatedToolAuditRoute
   '/_authenticated/': typeof AuthenticatedIndexRoute
   '/_authenticated/system-config/$group': typeof AuthenticatedSystemConfigGroupRoute
   '/_authenticated/system-config/': typeof AuthenticatedSystemConfigIndexRoute
@@ -104,8 +122,10 @@ export interface FileRouteTypes {
     | '/'
     | '/forbidden'
     | '/sign-in'
+    | '/audit'
     | '/overview'
     | '/providers'
+    | '/tool-audit'
     | '/system-config/$group'
     | '/system-config/'
     | '/users/'
@@ -113,8 +133,10 @@ export interface FileRouteTypes {
   to:
     | '/forbidden'
     | '/sign-in'
+    | '/audit'
     | '/overview'
     | '/providers'
+    | '/tool-audit'
     | '/'
     | '/system-config/$group'
     | '/system-config'
@@ -124,8 +146,10 @@ export interface FileRouteTypes {
     | '/_authenticated'
     | '/forbidden'
     | '/(auth)/sign-in'
+    | '/_authenticated/audit'
     | '/_authenticated/overview'
     | '/_authenticated/providers'
+    | '/_authenticated/tool-audit'
     | '/_authenticated/'
     | '/_authenticated/system-config/$group'
     | '/_authenticated/system-config/'
@@ -168,6 +192,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AuthenticatedIndexRouteImport
       parentRoute: typeof AuthenticatedRouteRoute
     }
+    '/_authenticated/audit': {
+      id: '/_authenticated/audit'
+      path: '/audit'
+      fullPath: '/audit'
+      preLoaderRoute: typeof AuthenticatedAuditRouteImport
+      parentRoute: typeof AuthenticatedRouteRoute
+    }
     '/_authenticated/overview': {
       id: '/_authenticated/overview'
       path: '/overview'
@@ -180,6 +211,13 @@ declare module '@tanstack/react-router' {
       path: '/providers'
       fullPath: '/providers'
       preLoaderRoute: typeof AuthenticatedProvidersRouteImport
+      parentRoute: typeof AuthenticatedRouteRoute
+    }
+    '/_authenticated/tool-audit': {
+      id: '/_authenticated/tool-audit'
+      path: '/tool-audit'
+      fullPath: '/tool-audit'
+      preLoaderRoute: typeof AuthenticatedToolAuditRouteImport
       parentRoute: typeof AuthenticatedRouteRoute
     }
     '/_authenticated/system-config/': {
@@ -207,8 +245,10 @@ declare module '@tanstack/react-router' {
 }
 
 interface AuthenticatedRouteRouteChildren {
+  AuthenticatedAuditRoute: typeof AuthenticatedAuditRoute
   AuthenticatedOverviewRoute: typeof AuthenticatedOverviewRoute
   AuthenticatedProvidersRoute: typeof AuthenticatedProvidersRoute
+  AuthenticatedToolAuditRoute: typeof AuthenticatedToolAuditRoute
   AuthenticatedIndexRoute: typeof AuthenticatedIndexRoute
   AuthenticatedSystemConfigGroupRoute: typeof AuthenticatedSystemConfigGroupRoute
   AuthenticatedSystemConfigIndexRoute: typeof AuthenticatedSystemConfigIndexRoute
@@ -216,8 +256,10 @@ interface AuthenticatedRouteRouteChildren {
 }
 
 const AuthenticatedRouteRouteChildren: AuthenticatedRouteRouteChildren = {
+  AuthenticatedAuditRoute: AuthenticatedAuditRoute,
   AuthenticatedOverviewRoute: AuthenticatedOverviewRoute,
   AuthenticatedProvidersRoute: AuthenticatedProvidersRoute,
+  AuthenticatedToolAuditRoute: AuthenticatedToolAuditRoute,
   AuthenticatedIndexRoute: AuthenticatedIndexRoute,
   AuthenticatedSystemConfigGroupRoute: AuthenticatedSystemConfigGroupRoute,
   AuthenticatedSystemConfigIndexRoute: AuthenticatedSystemConfigIndexRoute,

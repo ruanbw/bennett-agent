@@ -2,19 +2,21 @@ import {
   Box,
   Cpu,
   Gauge,
+  History,
   LayoutDashboard,
   Plug,
   ScrollText,
   Server,
   ShieldCheck,
   Users,
+  Wrench,
 } from 'lucide-react'
 import { type SidebarData } from '../types'
 
 /**
  * 侧边栏导航表。
  *
- * 两组：「管理」是日常操作（看概览、配提供商、管用户），「系统配置」是按领域分组的
+ * 两组：「管理」是日常操作（看概览、配提供商、管用户、查审计），「系统配置」是按领域分组的
  * 运行时开关。配置那六项对应后端 `/api/admin/system-config` 的固定分组，**菜单项在
  * 这里静态声明**，不跟着接口返回什么就渲染什么：菜单要在目录接口回来之前就能渲染，而且
  * 配置项本身会随部署增删——入口数量跟着抖动的话，管理员第二天发现少了一个菜单项，只会
@@ -48,6 +50,16 @@ export const sidebarData: SidebarData = {
           title: '用户管理',
           url: '/users',
           icon: Users,
+        },
+        {
+          title: '管理审计',
+          url: '/audit',
+          icon: History,
+        },
+        {
+          title: '工具审计',
+          url: '/tool-audit',
+          icon: Wrench,
         },
       ],
     },

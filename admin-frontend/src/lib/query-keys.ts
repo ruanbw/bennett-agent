@@ -4,6 +4,8 @@
  * 单独一个文件（而不是跟 Provider 放一起）：组件文件只导出组件，Fast Refresh 才不会
  * 因为「混着导出常量」而整页重挂。
  */
+import type { AdminAuditParams, ToolAuditParams } from './admin';
+
 export const queryKeys = {
   providers: ['admin', 'providers'] as const,
   // 刻意**不**以 `providers` 为前缀：react-query 的 `invalidateQueries` 默认按前缀匹配，
@@ -22,4 +24,8 @@ export const queryKeys = {
   systemConfig: ['admin', 'system-config'] as const,
   /** 全站本月用量汇总（概览页统计卡；窗口月份由后端默认，键里不带月份参数）。 */
   usageSummary: ['admin', 'usage-summary'] as const,
+  /** 管理动作审计分页：参数对象整体进键，筛选/翻页变化即换键重取。 */
+  adminAudit: (params: AdminAuditParams) => ['admin', 'audit', params] as const,
+  /** 工具审计分页：参数对象整体进键，与管理审计互不相干，故前缀分开。 */
+  toolAudit: (params: ToolAuditParams) => ['admin', 'tool-audit', params] as const,
 };

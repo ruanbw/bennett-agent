@@ -99,6 +99,95 @@ export interface AdminUserPage {
 }
 
 /**
+ * 管理动作审计一行（`GET /api/admin/audit`，后端 `AdminAuditRead`）。
+ *
+ * 字段与后端逐字对齐（snake_case，不在前端改名）：`actor_email` 是落库时快照，
+ * 操作者被删后仍在；无操作者身份的写入（环境变量引导/脚本）两者为 `null`。
+ * `changed_fields` 只含字段名数组，绝不含值。
+ */
+export interface AdminAuditRead {
+  id: number;
+  actor_user_id: string | null;
+  actor_email: string | null;
+  action: string;
+  target_type: string;
+  target_id: string | null;
+  changed_fields: string[];
+  ip: string | null;
+  created_at: string;
+}
+
+/** `GET /api/admin/audit` 的分页响应：`total` 是筛选后总数。 */
+export interface AdminAuditPage {
+  items: AdminAuditRead[];
+  total: number;
+  limit: number;
+  offset: number;
+}
+
+/**
+ * 管理动作审计的筛选参数，与后端 query 参数同名：`start` 含、`end` 不含（半开区间）。
+ * 本批页面只暴露 action/target_type/start/end 的控件；`actor_user_id` 在数据层保留，
+ * 供将来按操作者筛选用（UUID 文本框输错会直接 422，先不放进界面）。
+ */
+export interface AdminAuditParams {
+  action?: string;
+  target_type?: string;
+  actor_user_id?: string;
+  start?: string;
+  end?: string;
+  limit?: number;
+  offset?: number;
+}
+
+/**
+ * 工具审计的审批来源（`approval_source` 过滤取值，后端 pattern 校验、拼错 422）。
+ * 语义见 `app/db/models/tool_audit.py`：预授权直行 / 续跑批准 / 续跑拒绝 / 本轮暂缓。
+ */
+export type ToolApprovalSource = 'preauthorized' | 'approved' | 'denied' | 'deferred';
+
+/**
+ * 工具审计一行（`GET /api/admin/tool-audit`，后端 `ToolAuditRead`）。
+ *
+ * 隐私契约：只有 `args_hash`（规范化入参 sha256 hex，前端只显示前 8 位）与
+ * `arg_keys`（顶层参数键名），后端根本不存参数值，前端绝不能期待有值字段。
+ * `approval_source`/`result_status` 后端是裸 `str`（另有 CHECK 约束取值），这里
+ * 同样按 `string` 收，展示层对已知取值给中文标签、未知取值原样显示。
+ */
+export interface ToolAuditRead {
+  id: number;
+  user_id: string;
+  conversation_id: string | null;
+  tool_name: string;
+  risk_level: string | null;
+  approval_source: string;
+  args_hash: string;
+  arg_keys: string[];
+  result_status: string;
+  duration_ms: number | null;
+  created_at: string;
+}
+
+/** `GET /api/admin/tool-audit` 的分页响应：`total` 是筛选后总数。 */
+export interface ToolAuditPage {
+  items: ToolAuditRead[];
+  total: number;
+  limit: number;
+  offset: number;
+}
+
+/** 工具审计筛选参数，与后端 query 同名：`created_from` 含、`created_to` 不含。 */
+export interface ToolAuditParams {
+  user_id?: string;
+  tool_name?: string;
+  approval_source?: ToolApprovalSource;
+  created_from?: string;
+  created_to?: string;
+  limit?: number;
+  offset?: number;
+}
+
+/**
  * 一个窗口内的 token 合计。字段名与后端 `app/schemas/usage.py` 的 `TokenTotals`
  * 同名（snake_case 线上契约），不在前端改名。
  *
@@ -480,6 +569,50 @@ export function listUsers(params: {
 
   const suffix = search.toString() ? `?${search.toString()}` : '';
   return request<AdminUserPage>(`/api/admin/users${suffix}`);
+}
+
+/**
+ * 管理动作审计的查询串构造（纯函数，便于单测）：文本参数 trim 后为空不发送，
+ * `limit`/`offset` 仅在显式给出时发送（不传由后端默认 50/0）。
+ * 返回带 `?` 前缀的串；没有参数时返回空串。
+ */
+export function buildAdminAuditQuery(params: AdminAuditParams): string {
+  const search = new URLSearchParams();
+  if (params.action?.trim()) search.set('action', params.action.trim());
+  if (params.target_type?.trim()) search.set('target_type', params.target_type.trim());
+  if (params.actor_user_id?.trim()) search.set('actor_user_id', params.actor_user_id.trim());
+  if (params.start?.trim()) search.set('start', params.start.trim());
+  if (params.end?.trim()) search.set('end', params.end.trim());
+  if (params.limit !== undefined) search.set('limit', String(params.limit));
+  if (params.offset !== undefined) search.set('offset', String(params.offset));
+
+  const query = search.toString();
+  return query ? `?${query}` : '';
+}
+
+/** 分页查询管理动作审计（最新在前；筛选后总数在响应的 `total` 里）。只读，无写接口。 */
+export function listAdminAudit(params: AdminAuditParams = {}): Promise<AdminAuditPage> {
+  return request<AdminAuditPage>(`/api/admin/audit${buildAdminAuditQuery(params)}`);
+}
+
+/** 工具审计的查询串构造（纯函数）：与 `buildAdminAuditQuery` 同口径，空文本不发送。 */
+export function buildToolAuditQuery(params: ToolAuditParams): string {
+  const search = new URLSearchParams();
+  if (params.user_id?.trim()) search.set('user_id', params.user_id.trim());
+  if (params.tool_name?.trim()) search.set('tool_name', params.tool_name.trim());
+  if (params.approval_source) search.set('approval_source', params.approval_source);
+  if (params.created_from?.trim()) search.set('created_from', params.created_from.trim());
+  if (params.created_to?.trim()) search.set('created_to', params.created_to.trim());
+  if (params.limit !== undefined) search.set('limit', String(params.limit));
+  if (params.offset !== undefined) search.set('offset', String(params.offset));
+
+  const query = search.toString();
+  return query ? `?${query}` : '';
+}
+
+/** 分页查询工具执行与审批审计（最新在前）。只读；响应里仍只有参数哈希与键名，没有参数值。 */
+export function listToolAudit(params: ToolAuditParams = {}): Promise<ToolAuditPage> {
+  return request<ToolAuditPage>(`/api/admin/tool-audit${buildToolAuditQuery(params)}`);
 }
 
 /**
