@@ -336,26 +336,50 @@ async def _append_terminal_error_event(run_id: str, *, message: str, retryable: 
         warn_throttled("chat_run_event_store", f"run {run_id} {label}终态事件补写失败")
 
 
+#: 占续看名额：`INCR` 与补 TTL 必须在同一次脚本里完成。
+#:
+#: 拆成两条命令时，进程恰好在 `INCR` 之后、`EXPIRE` 之前被杀（或 `EXPIRE` 抛错），计数键就
+#: **永不过期**且从 1 起算：后续归还只 `DECR` 回 1，`release_follower` 永远删不掉它，该 run
+#: 永久少一个续看名额、攒满上限后一直回 429——与 inflight 的 `_ACQUIRE_SCRIPT` 是同一类泄漏。
+#: TTL 是整轮总窗，只在键新建（或遇到历史泄漏的无 TTL 键）时补一次，不随每次占位续期。
+_ACQUIRE_FOLLOWER_SCRIPT = """
+local key = KEYS[1]
+local limit = tonumber(ARGV[1])
+local ttl = tonumber(ARGV[2])
+
+local count = redis.call('INCR', key)
+-- 已有 TTL 的键不再续期：同一 run 的所有 follower 共用一个总窗
+if redis.call('TTL', key) < 0 then
+  redis.call('EXPIRE', key, ttl)
+end
+if count > limit then
+  -- 先自增再判断，被拒的那次必须减回去，否则计数只增不减
+  redis.call('DECR', key)
+  return 0
+end
+return 1
+"""
+
+
 async def acquire_follower(run_id: str) -> bool:
     """占一个续看连接名额（设计 §5.1：单 run 上限默认 3，超限回 429）。
 
-    计数键的 TTL 只在第一个连接时设总窗（时限+保留期+余量）：计数靠连接结束时的 DECR 归还，
+    计数键的 TTL 只在建键时设总窗（时限+保留期+余量）：计数靠连接结束时的 DECR 归还，
     进程死掉时靠这个 TTL 兜底回收（与 inflight 计数同一套思路）。
     """
-    client = get_redis()
-    key = _followers_key(run_id)
-    count = int(await client.incr(key))
-    if count == 1:
-        ttl = (
-            int(settings.chat_background_run_max_seconds)
-            + int(settings.chat_background_run_event_retention_seconds)
-            + 3600
-        )
-        await client.expire(key, ttl)
-    if count > settings.chat_background_run_max_followers:
-        await client.decr(key)
-        return False
-    return True
+    ttl = (
+        int(settings.chat_background_run_max_seconds)
+        + int(settings.chat_background_run_event_retention_seconds)
+        + 3600
+    )
+    allowed = await get_redis().eval(
+        _ACQUIRE_FOLLOWER_SCRIPT,
+        1,
+        _followers_key(run_id),
+        int(settings.chat_background_run_max_followers),
+        ttl,
+    )
+    return bool(int(allowed))
 
 
 async def release_follower(run_id: str) -> None:

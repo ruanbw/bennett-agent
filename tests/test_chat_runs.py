@@ -798,6 +798,61 @@ async def test_follow_connection_cap(db_factory, monkeypatch):
     assert await runs.acquire_follower(row.run_id)
 
 
+def _followers_ttl_window() -> int:
+    """续看计数键的总窗：与 `acquire_follower` 的实现同式（时限+保留期+余量）。"""
+    return (
+        int(settings.chat_background_run_max_seconds)
+        + int(settings.chat_background_run_event_retention_seconds)
+        + 3600
+    )
+
+
+async def test_follow_connection_cap_sets_total_window_ttl(db_factory):
+    """首次占位就给计数键设总窗 TTL：进程中途被杀时靠它回收名额（设计 §5.1）。"""
+    user_id = uuid.uuid4()
+    await _seed_user(db_factory, user_id)
+    row = await runs.create_run_row(
+        user_id=user_id, conversation_id="sess_a", model_key="test/model", client_message_id=None
+    )
+    assert await runs.acquire_follower(row.run_id)
+    ttl = int(await get_redis().ttl(runs._followers_key(row.run_id)))
+    assert 0 < ttl <= _followers_ttl_window()
+
+
+async def test_follow_connection_rejected_acquire_does_not_leak_slot(db_factory, monkeypatch):
+    """超限被拒的那次必须 DECR 回原值：否则计数只增不减，release 永远还不清。"""
+    monkeypatch.setattr(settings, "chat_background_run_max_followers", 2)
+    user_id = uuid.uuid4()
+    await _seed_user(db_factory, user_id)
+    row = await runs.create_run_row(
+        user_id=user_id, conversation_id="sess_a", model_key="test/model", client_message_id=None
+    )
+    key = runs._followers_key(row.run_id)
+    assert await runs.acquire_follower(row.run_id)
+    assert await runs.acquire_follower(row.run_id)
+    assert not await runs.acquire_follower(row.run_id)
+    assert int(await get_redis().get(key)) == 2
+
+
+async def test_follow_connection_acquire_repairs_legacy_key_without_ttl(db_factory, monkeypatch):
+    """历史泄漏的无 TTL 键（INCR 后、EXPIRE 前进程被杀）在下次占位时补总窗，即使这次被拒。"""
+    monkeypatch.setattr(settings, "chat_background_run_max_followers", 2)
+    user_id = uuid.uuid4()
+    await _seed_user(db_factory, user_id)
+    row = await runs.create_run_row(
+        user_id=user_id, conversation_id="sess_a", model_key="test/model", client_message_id=None
+    )
+    key = runs._followers_key(row.run_id)
+    # 模拟旧实现留下的键：值已到上限、没有任何 TTL
+    await get_redis().set(key, "2")
+    assert int(await get_redis().ttl(key)) == -1
+
+    assert not await runs.acquire_follower(row.run_id)
+    ttl = int(await get_redis().ttl(key))
+    assert 0 < ttl <= _followers_ttl_window()
+    assert int(await get_redis().get(key)) == 2
+
+
 # ---------------------------------------------------------------------
 # API 层：开关开时 /api/chat 走后台路径、开关关时端点 404
 # ---------------------------------------------------------------------
