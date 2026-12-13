@@ -1,4 +1,5 @@
 import {
+  AttachmentUI,
   ComposerAddAttachment,
   ComposerAttachments,
 } from "@/components/assistant-ui/elements/attachment.aui";
@@ -73,14 +74,13 @@ import { useApproval } from "@/context/approval-context";
 import { useClarification } from "@/context/clarification-context";
 import { useChatSessionId, useChatSessionMessagesLoaded } from "@/context/chat-session";
 import { getDraftStorage, readDraft, shouldClearDraft, writeDraft } from "@/lib/composer-draft";
-import { attachmentUnsupportedMessage } from "@/lib/attachment-labels";
+import { ATTACHMENT_MAX_PER_MESSAGE } from "@/lib/attachments";
 import { contextExhausted } from "@/lib/chat-message";
 import { resolveSendGate } from "@/lib/composer-send";
 import { useMessageQueuePref } from "@/context/message-queue-pref-context";
 import { formatMessageTime, formatMessageTimeFull } from "@/lib/message-time";
 import { readUsageTiming } from "@/lib/usage-timing";
 import { formatRunDurationText, type TurnEndReason } from "@/lib/step-process";
-import { notify } from "@/lib/toast";
 import {
   availableStartSuggestions,
   pickStartSuggestions,
@@ -648,10 +648,17 @@ const Composer: FC<{
   // `ComposerStats` 内部做一次遍历（它拿到的也是这个原数组）。
   const messages = useAuiState((s) => s.thread.messages);
 
-  // 本项目暂未开放附件上传。有附件时直接禁用发送，
-  // 使「贴了图然后被静默丢掉」不可能发生——只靠提示语容易被忽略。
+  // 附件可以单独发送（没有文字也行）；真正要拦的是上传失败与超过上限。
+  // 上传发生在点发送时，所以 pending 状态不算阻塞——assistant-ui 会先等上传完成再派发。
   const attachmentCount = useAuiState((s) => s.composer.attachments.length);
-  const blockedByAttachments = attachmentCount > 0;
+  const attachmentError = useAuiState((s) =>
+    s.composer.attachments.some(
+      (attachment) =>
+        attachment.status.type === "incomplete" && attachment.status.reason === "error",
+    ),
+  );
+  const attachmentOverLimit = attachmentCount > ATTACHMENT_MAX_PER_MESSAGE;
+  const blockedByAttachments = attachmentError || attachmentOverLimit;
   const composerEmpty = useAuiState((s) => s.composer.isEmpty);
   // 发送成功后 assistant-ui 是**程序化**清空输入框的：那条路径不一定触发一次真实的
   // `input` 事件，于是 `onChange` 里写的草稿还留在 localStorage 里，切走再切回来就被
@@ -680,14 +687,18 @@ const Composer: FC<{
     ? "本会话上下文已满，请新建会话继续"
     : approvalPending
       ? "请先处理上方的工具审批，再继续提问"
-      : "问点什么吧...";
+      : attachmentError
+        ? "有附件上传失败，请移除后重试"
+        : "问点什么吧...";
   // 生成中：插队档下发送可用（入队），否则按 runtime 能力走旧有禁用逻辑。
   const isRunning = useAuiState((s) => s.thread.isRunning);
   // 空输入也要禁用：ComposerPrimitive.Send 内部会拒绝发送，但 asChild 会把按钮
   // 自身的 disabled 保留下来，不显式传就渲染成「看起来能点、点了没反应」。
   const sendGate = resolveSendGate({
     contextLocked,
-    hasAttachments: blockedByAttachments,
+    attachmentCount,
+    attachmentError,
+    attachmentLimit: ATTACHMENT_MAX_PER_MESSAGE,
     isEmpty: composerEmpty,
     pendingApproval: approvalPending,
     queueInsert,
@@ -712,15 +723,19 @@ const Composer: FC<{
         // 回到输入框」。
         clearDraft(sessionId);
       }}
-      // 附件入口已禁用，但拖拽/粘贴仍可能绕过按钮；不要静默丢弃，也不让浏览器直接
-      // 打开被拖进来的文件。真正支持附件时，这里要改成交给 AttachmentDropzone。
+      // 拖进输入框的文件直接加为附件。必须 preventDefault：否则浏览器会导航到那个
+      // 文件，整页被替换，正在生成的回答与草稿一起丢。
       onDragOver={(e) => {
         if (Array.from(e.dataTransfer.types).includes("Files")) e.preventDefault();
       }}
       onDrop={(e) => {
         if (e.dataTransfer.files.length === 0) return;
         e.preventDefault();
-        notify("info", attachmentUnsupportedMessage(e.dataTransfer.files.length));
+        // 适配器里的校验失败会自己弹提示；这里逐个小口吞掉 rejection，避免一个坏文件
+        // 让剩下的文件都不再添加。
+        for (const file of Array.from(e.dataTransfer.files)) {
+          void aui.composer.addAttachment(file).catch(() => {});
+        }
       }}
     >
       {/*
@@ -759,13 +774,8 @@ const Composer: FC<{
           className="max-h-48 min-h-12 w-full resize-none bg-transparent px-4 pt-3 pb-2 text-base leading-relaxed outline-none placeholder:text-muted-foreground/60 disabled:cursor-not-allowed disabled:opacity-60 md:text-sm"
           rows={1}
           aria-label="输入消息"
-          onPaste={(e) => {
-            // assistant-ui 默认只在运行时声明支持附件时才接管粘贴；这里在输入框这一层
-            // 直接拦文件，避免「贴了图什么都没发生」。
-            if (e.clipboardData.files.length === 0) return;
-            e.preventDefault();
-            notify("info", attachmentUnsupportedMessage(e.clipboardData.files.length));
-          }}
+          // 粘贴文件由 assistant-ui 的 ComposerPrimitive.Input 接管（运行时声明了附件
+          // 适配器后 `addAttachmentOnPaste` 才生效）；这里不再拦，否则贴图没有任何反应。
           onChange={(e) => {
             // 防抖落草稿（清空即删除条目）；发送成功与切会话会立刻 flush
             scheduleDraft(sessionId, e.target.value);
@@ -1210,10 +1220,22 @@ const UserMessage: FC = () => {
       data-role="user"
       className="flex flex-col justify-end w-full pt-8"
     >
-      <div className="flex justify-end w-full">
-        <div className="bg-muted text-foreground max-w-[85%] rounded-2xl rounded-tr-xs px-4 py-2.5 text-sm leading-relaxed wrap-break-word">
-          <MessagePrimitive.Parts components={USER_PART_COMPONENTS} />
-        </div>
+      <div className="flex w-full flex-col items-end gap-1.5">
+        {/* 附件单独渲染在气泡上方：图片按缩略图展示、点开可放大；文本文件是带图标的
+            可下载条目。它们不在 `content` 里（assistant-ui 的附件模型就是分开的）。 */}
+        <MessagePrimitive.Attachments>
+          {() => (
+            <div className="flex max-w-[85%] flex-wrap justify-end gap-1.5">
+              <AttachmentUI />
+            </div>
+          )}
+        </MessagePrimitive.Attachments>
+        {/* 只发附件时没有正文：不渲染一个空的灰色气泡。 */}
+        <AuiIf condition={(s) => s.message.content.length > 0}>
+          <div className="bg-muted text-foreground max-w-[85%] rounded-2xl rounded-tr-xs px-4 py-2.5 text-sm leading-relaxed wrap-break-word">
+            <MessagePrimitive.Parts components={USER_PART_COMPONENTS} />
+          </div>
+        </AuiIf>
       </div>
       <div className="mt-1 flex justify-end pr-1">
         <MessageTimestamp />

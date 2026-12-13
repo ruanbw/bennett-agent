@@ -12,6 +12,7 @@ import type {
   ClarificationState,
   CompactionState,
   FallbackState,
+  MessageAttachment,
   MessageRecord,
   PartKind,
   RunError,
@@ -82,6 +83,7 @@ const MESSAGE_PAYLOAD_KEYS = [
   'usage',
   'error',
   'partOrder',
+  'attachments',
   'model',
   'stopped',
   'incomplete',
@@ -400,7 +402,44 @@ export function sanitizeMessagePayload(value: unknown): Partial<MessageRecord> {
       PART_KINDS.includes(kind as PartKind),
     );
   }
+  const attachments = sanitizeAttachments(raw.attachments);
+  if (attachments !== undefined) sanitized.attachments = attachments;
   return sanitized;
+}
+
+/**
+ * 附件元数据的形状守卫。
+ *
+ * 与其它字段同一条理由：payload 来自另一台设备，`attachments` 完全可能是字符串、
+ * 对象或包含畸形 id 的数组。只保留能安全渲染/能作为请求 id 的条目——`id` 走服务端
+ * 的 `ID_PATTERN` 字符集，拼错一条就让整轮聊天 422，不如在这里丢掉。
+ *
+ * 不校验「id 是否存在」：那需要网络请求，而这层是纯函数；服务端解析附件时会按
+ * `(id, user_id)` 校验，缺失会给出明确错误。
+ */
+export function sanitizeAttachments(value: unknown): MessageAttachment[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const attachments: MessageAttachment[] = [];
+  for (const item of value.slice(0, 20)) {
+    const raw = asRecord(item);
+    if (!raw) continue;
+    const id = typeof raw.id === 'string' ? raw.id : '';
+    if (!/^[A-Za-z0-9_-]{1,64}$/.test(id)) continue;
+    attachments.push({
+      id,
+      name:
+        typeof raw.name === 'string' && raw.name.trim()
+          ? raw.name.slice(0, 200)
+          : '附件',
+      contentType: typeof raw.contentType === 'string' ? raw.contentType.slice(0, 100) : '',
+      kind: raw.kind === 'image' ? 'image' : 'text',
+      size:
+        typeof raw.size === 'number' && Number.isFinite(raw.size) && raw.size >= 0
+          ? raw.size
+          : 0,
+    });
+  }
+  return attachments;
 }
 
 /** 服务端行 → 本地消息。 */

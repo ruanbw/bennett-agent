@@ -620,3 +620,22 @@ describe('导出不写入正文里的系统提示', () => {
     expect(markdown).toContain('半截')
   })
 })
+
+describe('导出附件', () => {
+  const attachments = [
+    { id: 'att_1', name: '图.png', contentType: 'image/png', kind: 'image' as const, size: 10 },
+    { id: 'att_2', name: '日志.log', contentType: 'text/plain', kind: 'text' as const, size: 20 },
+  ];
+
+  it('附件名写进归档，不带会失效的登录 URL', () => {
+    const md = buildConversationMarkdown(session, [userMessage({ attachments })]);
+
+    expect(md).toContain('> 附件：🖼 图.png、📄 日志.log');
+    expect(md).not.toContain('/api/attachments/');
+  });
+
+  it('只带附件、没有正文的消息也要导出', () => {
+    const md = buildConversationMarkdown(session, [userMessage({ content: '', attachments })]);
+    expect(md).toContain('图.png');
+  });
+});

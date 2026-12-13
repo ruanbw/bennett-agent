@@ -37,10 +37,8 @@ import {
   attachmentPreviewTitle,
   attachmentRemoveLabel,
   attachmentTileLabel,
-  attachmentUnsupportedMessage,
   attachmentUploadError,
 } from "@/lib/attachment-labels";
-import { notify } from "@/lib/toast";
 import { useAttachmentSrc } from "@/hooks/use-attachment-src";
 import { cn } from "@/lib/utils";
 
@@ -118,7 +116,7 @@ const AttachmentThumb: FC<{ src: string | undefined }> = ({ src }) => {
   );
 };
 
-const AttachmentUI: FC = () => {
+export const AttachmentUI: FC = () => {
   const aui = useAui();
   const isComposer = aui.attachment.source !== "message";
   const src = useAttachmentSrc();
@@ -241,35 +239,10 @@ const AttachmentRemove: FC<{ name: string }> = ({ name }) => {
 };
 
 /**
- * 附件暂不支持的显式提示。
+ * 输入框上方的附件缩略图。
  *
- * 这套 UI 曾经能贴图、能预览，但发送时被静默丢弃（`onNew` 只保留 text 分片，
- * 后端 `ChatMessage` 也没有附件字段）。接受输入然后丢掉比没有 UI 更糟。
- *
- * 现在把「不支持」写在用户能看见的地方，并在 Composer 里禁用发送（见 thread.aui.tsx），
- * 使丢弃根本不可能发生——而不是只加一句容易被忽略的提示。
- */
-const AttachmentUnsupportedNotice: FC<{ count: number }> = ({ count }) => (
-  <div
-    role="status"
-    className="aui-composer-attachments-notice flex items-start gap-1.5 rounded-md border border-amber-500/30 bg-amber-500/10 px-2 py-1 text-[11px] leading-snug text-amber-700 dark:text-amber-400"
-  >
-    <AlertCircleIcon className="mt-px size-3 shrink-0" aria-hidden="true" />
-    <span>
-      本项目暂未开放附件上传，这 {count} 个文件不会被发送。
-      点缩略图右上角的 × 移除后即可发送。
-    </span>
-  </div>
-);
-
-/**
- * 输入框上方的附件缩略图 + 不支持提示。
- *
- * 无附件时整体不渲染（此前靠 `empty:hidden` 撑一个空容器）。
- *
- * 注：不再提供 `UserMessageAttachments`（展示已发送消息上的附件）——发送被阻断后
- * 附件永远不会进入消息记录，那个组件是可证明不可达的死代码。
- * 将来后端支持多模态时，需要同时恢复它。
+ * 无附件时整体不渲染。上传中/失败的状态由 `AttachmentUI` 自己叠加图标与 tooltip；
+ * 这里不再放「不支持」提示——附件现在是真能发出去的。
  */
 export const ComposerAttachments: FC = () => {
   const count = useAuiState((s) => s.composer.attachments.length);
@@ -282,39 +255,30 @@ export const ComposerAttachments: FC = () => {
           {() => <AttachmentUI />}
         </ComposerPrimitive.Attachments>
       </div>
-      <AttachmentUnsupportedNotice count={count} />
     </div>
   );
 };
 
 /**
- * 附件入口：当前版本不开放附件上传，因此不打开文件选择器。
+ * 附件入口：打开文件选择器（accept 来自运行时声明的附件适配器）。
  *
- * 用 `aria-disabled` 而不是原生 `disabled`：原生 disabled 按钮不进 Tab 顺序，
- * 键盘/读屏用户根本发现不了这个入口，也听不到「为什么不能用」。保留可聚焦，
- * 点击（或 Enter/Space）只弹一条说明，既阻止了白选文件，也让原因可被发现。
- *
- * 文案不提「后端只接受文本」：那句话会让用户以为部署有缺陷。后端拒绝非文本消息是
- * 正确的协议边界，这里只是这个产品还没开放该功能（见 `attachmentUnsupportedMessage`）。
- * 入口本身保留：以后接多模态时直接接上，不用再把它加回来。
+ * `asChild` 把 `ComposerPrimitive.AddAttachment` 的点击处理合并到自己的按钮上：
+ * 这样保留项目统一的 tooltip / 键盘焦点样式，又不用在手写按钮里再造一次隐藏
+ * `<input type="file">` 与 accept 过滤。
  */
 export const ComposerAddAttachment: FC = () => {
   return (
-    <TooltipIconButton
-      tooltip="本项目暂未开放附件上传"
-      title="本项目暂未开放附件上传"
-      side="bottom"
-      variant="ghost"
-      size="icon"
-      aria-disabled="true"
-      onClick={(event) => {
-        event.preventDefault();
-        notify("info", attachmentUnsupportedMessage(1));
-      }}
-      className="aui-composer-add-attachment text-muted-foreground hover:text-foreground hover:bg-muted-foreground/15 dark:border-muted-foreground/15 dark:hover:bg-muted-foreground/30 size-7 pointer-coarse:size-8 rounded-full opacity-40 hover:opacity-60 focus-visible:opacity-100 active:scale-[0.96] motion-reduce:transition-none cursor-not-allowed"
-      aria-label="本项目暂未开放附件上传"
-    >
-      <PlusIcon className="aui-attachment-add-icon size-4" />
-    </TooltipIconButton>
+    <ComposerPrimitive.AddAttachment multiple asChild>
+      <TooltipIconButton
+        tooltip="添加图片或文本文件"
+        side="bottom"
+        variant="ghost"
+        size="icon"
+        className="aui-composer-add-attachment text-muted-foreground hover:text-foreground hover:bg-muted-foreground/15 dark:border-muted-foreground/15 dark:hover:bg-muted-foreground/30 size-7 pointer-coarse:size-8 rounded-full hover:opacity-100 focus-visible:opacity-100 active:scale-[0.96] motion-reduce:transition-none"
+        aria-label="添加图片或文本文件"
+      >
+        <PlusIcon className="aui-attachment-add-icon size-4" />
+      </TooltipIconButton>
+    </ComposerPrimitive.AddAttachment>
   );
 };

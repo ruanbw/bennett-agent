@@ -11,7 +11,7 @@ import { db } from '../db';
 import { requestPush } from './sync/engine';
 import { isRunIncomplete, type RunState } from './chat-store';
 import { stripNotices } from './message-copy';
-import type { ClarificationState, MessageRecord, Run } from '../types';
+import type { ClarificationState, MessageAttachment, MessageRecord, Run } from '../types';
 
 type MessageChanges = Partial<Omit<MessageRecord, 'id' | 'sessionId'>>;
 
@@ -161,6 +161,8 @@ export interface PendingExchange {
   userMsgId: string;
   assistantMsgId: string;
   userText: string;
+  /** 本轮用户消息携带的附件元数据；没有附件时缺省。 */
+  attachments?: MessageAttachment[];
   userCreatedAt: number;
   assistantCreatedAt: number;
 }
@@ -177,6 +179,7 @@ export async function createPendingExchange({
   userMsgId,
   assistantMsgId,
   userText,
+  attachments,
   userCreatedAt,
   assistantCreatedAt,
 }: PendingExchange): Promise<number> {
@@ -189,6 +192,8 @@ export async function createPendingExchange({
       role: 'user',
       content: userText,
       thinking: null,
+      // 缺省而不是空数组：老记录与新记录「没有附件」的形状保持一致，同步载荷也不多一个字段。
+      ...(attachments && attachments.length > 0 ? { attachments } : {}),
       createdAt: userCreatedAt,
     });
 
@@ -229,6 +234,12 @@ export interface ContextToolCall {
 export interface ContextMessage {
   role: string;
   content: string;
+  /**
+   * 用户消息引用的附件（只带 id，线上形状）。
+   *
+   * 只在有附件时出现：老会话的历史与普通纯文本消息都不多这个字段，请求体保持原样。
+   */
+  attachments?: Array<{ id: string; size?: number; kind?: 'image' | 'text' }>;
   /** 仅在续跑审批时出现；其余情况不带（多带会白白放大每轮请求体）。 */
   tool_calls?: ContextToolCall[];
 }
@@ -321,6 +332,72 @@ export function clampContextMessages<T extends ContextMessage>(
   return clamped;
 }
 
+/** 整份回放历史里最多携带的附件数。与后端 `settings.attachment_max_per_request` 的默认值一致。 */
+export const CONTEXT_MAX_ATTACHMENTS = 24;
+
+/**
+ * 整份回放历史里附件的总字节上限。后端默认 40MB，这里留 8MB 余量。
+ * 服务端会把附件一次性读进内存再交给模型；只有条数限制时，24 张 10MB 图片就是 240MB。
+ */
+export const CONTEXT_MAX_ATTACHMENT_BYTES = 32 * 1024 * 1024;
+
+/**
+ * 整份回放历史里**文本附件**的总字节上限。后端默认 256KB：文本会被内联进 prompt，
+ * 没有降采样的余地。与总字节分开算，否则 24 个 200KB 的日志会在服务端被整轮拒绝。
+ */
+export const CONTEXT_MAX_TEXT_ATTACHMENT_BYTES = 256 * 1024;
+
+/**
+ * 把附件引用总数压进上限，从**最新**的消息往前保留。
+ *
+ * 为什么必须做：后端对整份历史有 24 个附件的硬上限，而历史只增不减。一条长会话里
+ * 发过 5 张图之后，第 25 个附件会让**之后每一轮**都 422——用户没有任何自救入口。
+ * 这里按「越旧越不重要」丢弃旧消息的附件；丢空的 user 消息写入一句占位文本，
+ * 不直接删除（删掉会让相邻的 assistant 变成同角色，形状又要重排）。
+ *
+ * 纯函数：不改入参。
+ */
+export function clampContextAttachments<T extends ContextMessage>(
+  messages: readonly T[],
+  max = CONTEXT_MAX_ATTACHMENTS,
+  maxBytes = CONTEXT_MAX_ATTACHMENT_BYTES,
+  maxTextBytes = CONTEXT_MAX_TEXT_ATTACHMENT_BYTES,
+): T[] {
+  if (!messages.some((message) => (message.attachments?.length ?? 0) > 0)) return [...messages];
+
+  const out = [...messages];
+  let budget = Math.max(0, max);
+  let byteBudget = Math.max(0, maxBytes);
+  let textByteBudget = Math.max(0, maxTextBytes);
+  for (let index = out.length - 1; index >= 0; index -= 1) {
+    const attachments = out[index].attachments;
+    if (!attachments || attachments.length === 0) continue;
+
+    const bytes = attachments.reduce((total, attachment) => total + (attachment.size ?? 0), 0);
+    const textBytes = attachments.reduce(
+      (total, attachment) =>
+        total + (attachment.kind === 'text' ? (attachment.size ?? 0) : 0),
+      0,
+    );
+    if (attachments.length <= budget && bytes <= byteBudget && textBytes <= textByteBudget) {
+      budget -= attachments.length;
+      byteBudget -= bytes;
+      textByteBudget -= textBytes;
+      continue;
+    }
+
+    // 一条消息的附件放不下就整条丢弃：只保留其中几张会让用户以为图都发出去了，
+    // 而模型看到的少了一张——这种半截状态比明确省略更难发现。预算不扣，让更旧的
+    // 小批量附件仍有机会用满配额。
+    out[index] = {
+      ...out[index],
+      content: out[index].content.trim() || '（早期消息附带的文件已省略）',
+      attachments: undefined,
+    } as T;
+  }
+  return out;
+}
+
 /**
  * 把带 clarification 的助手轮合成为可回放的文本。
  *
@@ -387,7 +464,22 @@ function toReplayable(message: MessageRecord): ReplayableMessage {
       ? message.usage.contextTokens
       : undefined;
 
-  return { role: message.role, content, anchorTokens };
+  // 附件只挂在 user 消息上；assistant 记录即便有同名残留字段也不回放。
+  const attachments =
+    message.role === 'user' && message.attachments && message.attachments.length > 0
+      ? message.attachments.map((attachment) => ({
+          id: attachment.id,
+          size: attachment.size,
+          kind: attachment.kind,
+        }))
+      : undefined;
+
+  return {
+    role: message.role,
+    content,
+    ...(attachments ? { attachments } : {}),
+    anchorTokens,
+  };
 }
 
 /**
@@ -424,8 +516,10 @@ export function shapeContextMessages(
   const out: ReplayableMessage[] = [];
 
   for (const message of messages) {
-    // 空白 user 消息一定会被后端拒（422），留着就是给这个会话埋一颗永久地雷
-    if (message.role === 'user' && !message.content.trim()) continue;
+    // 空白 user 消息一定会被后端拒（422），留着就是给这个会话埋一颗永久地雷。
+    // 只发附件、没有正文的消息是合法的（后端同样按 attachments 放行），不能在这里丢掉。
+    const hasAttachments = Boolean(message.attachments && message.attachments.length > 0);
+    if (message.role === 'user' && !message.content.trim() && !hasAttachments) continue;
 
     const last = out[out.length - 1];
     if (last && last.role === message.role) {
@@ -444,6 +538,11 @@ export function shapeContextMessages(
         // 带上工具调用，丢掉的是一条无结果的调用，服务端会按非法历史拒掉。
         ...(last.tool_calls || message.tool_calls
           ? { tool_calls: [...(last.tool_calls ?? []), ...(message.tool_calls ?? [])] }
+          : {}),
+        // 同角色相邻合并时附件也要合并：丢掉这条的一份附件，模型就少看到一张图，
+        // 而用户界面上那条消息明明还在（后端会按「附件未引用」正常放行，没有任何报错）。
+        ...(last.attachments || message.attachments
+          ? { attachments: [...(last.attachments ?? []), ...(message.attachments ?? [])] }
           : {}),
       };
       continue;
@@ -489,8 +588,9 @@ export async function loadContextMessages(
 
   const shaped = shapeContextMessages(replayable);
   const clamped = clampContextMessages(shaped);
-  // 裁剪可能又吃掉开头的几条：形状必须在**最终数组**上成立，否则前面两步都白做
-  const finalMessages = shapeContextMessages(clamped);
+  // 附件总数同样有硬上限，且丢弃旧消息的附件可能把一条附件-only 消息变成空正文
+  // （已在函数内补占位文本），形状仍需再对齐一次。
+  const finalMessages = shapeContextMessages(clampContextAttachments(clamped));
 
   // 锚点在**裁剪之后**算：下标要对应真正发出去的那个数组。
   // 从这里往回找最后一条带真实用量的助手消息——它的 `contextTokens` 覆盖了它之前的
@@ -506,9 +606,13 @@ export async function loadContextMessages(
 
   // 只把协议字段交出去：`anchorTokens` 是本地推导用的，不跟着发上游
   return {
-    messages: finalMessages.map(({ role, content, tool_calls }) => ({
+    messages: finalMessages.map(({ role, content, attachments, tool_calls }) => ({
       role,
       content,
+      // 只交协议字段：`size` 是本机裁剪用的，服务端的 AttachmentRef extra=forbid 会拒它。
+      ...(attachments && attachments.length > 0
+        ? { attachments: attachments.map(({ id }) => ({ id })) }
+        : {}),
       ...(tool_calls ? { tool_calls } : {}),
     })),
     anchor,

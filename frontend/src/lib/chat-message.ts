@@ -10,6 +10,7 @@
  */
 
 import { newId } from './constants';
+import { toRuntimeAttachments } from './attachments';
 import { toolResultForDisplay } from './tool-call-view';
 import type {
   ApprovalState,
@@ -168,6 +169,7 @@ export function buildParts({
  * IndexedDB 记录 → runtime 消息（已完成的轮次）。
  */
 export function toRuntimeMessage(record: MessageRecord): RuntimeMessage {
+  const attachments = record.role === 'user' ? toRuntimeAttachments(record.attachments) : [];
   return {
     id: record.id,
     role: record.role,
@@ -180,6 +182,9 @@ export function toRuntimeMessage(record: MessageRecord): RuntimeMessage {
       textStatus: 'complete',
     }),
     createdAt: new Date(record.createdAt),
+    // 用户消息的附件单独走 `attachments`：assistant-ui 的附件缩略图/预览按这个数组渲染，
+    // 塞进 content 会被当成普通部件而拿不到 AttachmentPrimitive 的上下文。
+    ...(attachments.length > 0 ? { attachments } : {}),
     // `reason` 是 `MessageStatus` 的必填字段：只写 `{ type: 'complete' }` 会被运行时
     // 当作无效形状（旧代码就是这么写的，而 TS 从未检查过它）。
     status: record.role === 'assistant' ? { type: 'complete', reason: 'stop' } : undefined,

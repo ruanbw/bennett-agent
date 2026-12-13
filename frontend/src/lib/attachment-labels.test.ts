@@ -1,11 +1,11 @@
 import { describe, expect, it } from 'vitest';
 
 import {
+  attachmentCountLimitMessage,
   attachmentPreviewTitle,
   attachmentRemoveLabel,
   attachmentTileLabel,
   attachmentTypeLabel,
-  attachmentUnsupportedMessage,
   attachmentUploadError,
 } from './attachment-labels';
 
@@ -63,15 +63,7 @@ describe('附件操作文案', () => {
     expect(attachmentUploadError('磁盘已满')).toBe('磁盘已满');
   });
 
-  it('粘贴/拖入文件的提示带上文件数', () => {
-    expect(attachmentUnsupportedMessage(1)).toContain('暂未开放');
-    expect(attachmentUnsupportedMessage(3)).toContain('3 个文件');
-  });
-
-  it('不把原因说成「后端只接受文本」：那是把功能缺失说成部署缺陷', () => {
-    for (const count of [1, 2, 5]) {
-      expect(attachmentUnsupportedMessage(count)).not.toContain('后端');
-      expect(attachmentUnsupportedMessage(count)).toContain('暂未开放');
-    }
+  it('超限提示说清上限，用户不用猜剩几个位置', () => {
+    expect(attachmentCountLimitMessage(6)).toBe('一条消息最多 6 个附件，请先移除多余的再发送。');
   });
 });

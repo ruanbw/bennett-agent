@@ -6,6 +6,7 @@ import { toRuntimeMessage } from './chat-message'
 import {
   CONTEXT_MAX_MESSAGE_CHARS,
   CONTEXT_MAX_TOTAL_CHARS,
+  clampContextAttachments,
   clampContextMessages,
   loadContextMessages,
   loadSessionMessages,
@@ -846,3 +847,99 @@ describe('忽略审批后 push payload 带的是 approval: null', () => {
     })
   })
 })
+
+describe('回放附件', () => {
+  it('只带附件的 user 消息不会被空白过滤掉，且只回传 id', async () => {
+    dbMock.records = [
+      record({
+        id: 'u1',
+        role: 'user',
+        content: '',
+        attachments: [
+          { id: 'att_1', name: '图.png', contentType: 'image/png', kind: 'image', size: 10 },
+        ],
+        createdAt: 1,
+      }),
+      record({ id: 'a1', role: 'assistant', content: '这是一只猫', createdAt: 2 }),
+      record({ id: 'u2', role: 'user', content: '什么颜色', createdAt: 3 }),
+    ]
+
+    const { messages } = await loadContextMessages('s1', { excludeId: 'current', limit: 30 })
+
+    expect(messages[0]).toEqual({ role: 'user', content: '', attachments: [{ id: 'att_1' }] })
+  })
+
+  it('同角色相邻合并时两边的附件都保留', async () => {
+    dbMock.records = [
+      record({
+        id: 'u1',
+        role: 'user',
+        content: '先看这张',
+        attachments: [{ id: 'att_1', name: 'a.png', contentType: 'image/png', kind: 'image', size: 1 }],
+        createdAt: 1,
+      }),
+      record({
+        id: 'u2',
+        role: 'user',
+        content: '再看这张',
+        attachments: [{ id: 'att_2', name: 'b.png', contentType: 'image/png', kind: 'image', size: 1 }],
+        createdAt: 2,
+      }),
+    ]
+
+    const { messages } = await loadContextMessages('s1', { excludeId: 'current', limit: 30 })
+
+    expect(messages).toHaveLength(1)
+    expect(messages[0].attachments).toEqual([{ id: 'att_1' }, { id: 'att_2' }])
+  })
+})
+
+describe('clampContextAttachments', () => {
+  const withAtt = (id: string, count: number, content = '看图', size = 0): ContextMessage => ({
+    role: 'user',
+    content,
+    attachments: Array.from({ length: count }, (_, index) => ({ id: `${id}_${index}`, size })),
+  });
+
+  it('未超限时原样返回（不改引用内容）', () => {
+    const input = [withAtt('u1', 2)];
+    expect(clampContextAttachments(input, 24)[0].attachments).toHaveLength(2);
+  });
+
+  it('从最新往前保留，旧的整条丢弃附件', () => {
+    const input = [withAtt('old', 2), { role: 'assistant', content: '嗯' }, withAtt('new', 2)];
+    const output = clampContextAttachments(input as ContextMessage[], 2);
+
+    expect(output[0].attachments).toBeUndefined();
+    expect(output[2].attachments).toHaveLength(2);
+  });
+
+  it('按总字节裁剪：条数没超但体积过大时，同样从旧消息开始丢', () => {
+    const input = [withAtt('old', 2, '看图', 60), { role: 'assistant', content: '嗯' }, withAtt('new', 1, '看图', 60)];
+    const output = clampContextAttachments(input as ContextMessage[], 24, 100);
+
+    expect(output[0].attachments).toBeUndefined();
+    expect(output[2].attachments).toHaveLength(1);
+  });
+
+  it('文本附件按独立预算裁剪：两个 200KB 日志不会一起发出去', () => {
+    const text = (id: string, size: number): ContextMessage => ({
+      role: 'user',
+      content: '看日志',
+      attachments: [{ id, size, kind: 'text' }],
+    });
+    const input = [text('old', 200_000), { role: 'assistant', content: '嗯' }, text('new', 200_000)];
+    const output = clampContextAttachments(input as ContextMessage[], 24, 32 * 1024 * 1024, 256 * 1024);
+
+    expect(output[0].attachments).toBeUndefined();
+    expect(output[2].attachments).toHaveLength(1);
+  });
+
+  it('附件丢弃后没有正文的 user 消息补占位文本，不留下空消息', () => {
+    const input = [withAtt('old', 2, ''), { role: 'assistant', content: '嗯' }];
+    const output = clampContextAttachments(input as ContextMessage[], 0);
+
+    expect(output[0].content).toBe('（早期消息附带的文件已省略）');
+    expect(output[0].attachments).toBeUndefined();
+  });
+});

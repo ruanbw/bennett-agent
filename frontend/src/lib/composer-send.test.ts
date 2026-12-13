@@ -7,7 +7,7 @@ import {
 } from './composer-send';
 
 const gate = (overrides: Partial<Parameters<typeof resolveSendGate>[0]> = {}) =>
-  resolveSendGate({ contextLocked: false, hasAttachments: false, isEmpty: false, ...overrides });
+  resolveSendGate({ contextLocked: false, attachmentCount: 0, isEmpty: false, ...overrides });
 
 describe('resolveSendGate', () => {
   it('有内容且无阻塞时可发送', () => {
@@ -18,22 +18,30 @@ describe('resolveSendGate', () => {
     expect(gate({ isEmpty: true })).toEqual({ disabled: true, tooltip: '输入内容后发送' });
   });
 
-  it('附件阻塞优先于空输入：告诉用户移除附件而不是催他打字', () => {
-    expect(gate({ hasAttachments: true, isEmpty: true })).toEqual({
-      disabled: true,
-      tooltip: '本项目暂未开放附件上传，请先移除',
+  it('只带附件、没有文字也能发送', () => {
+    expect(gate({ attachmentCount: 1, isEmpty: true })).toEqual({
+      disabled: false,
+      tooltip: '发送消息',
     });
   });
 
-  it('附件提示不提「后端」：这是功能未开放，不是部署故障', () => {
-    const { tooltip } = gate({ hasAttachments: true });
+  it('附件上传失败时禁用：先移除，不能把少文件的消息发出去', () => {
+    expect(gate({ attachmentCount: 1, attachmentError: true })).toEqual({
+      disabled: true,
+      tooltip: '有附件上传失败，请移除后重试',
+    });
+  });
 
-    expect(tooltip).not.toContain('后端');
-    expect(tooltip).toContain('暂未开放');
+  it('附件超过单条上限时禁用，并说清上限', () => {
+    expect(gate({ attachmentCount: 7, attachmentLimit: 6 })).toEqual({
+      disabled: true,
+      tooltip: '一条消息最多 6 个附件，请先移除多余的',
+    });
+    expect(gate({ attachmentCount: 6, attachmentLimit: 6 }).disabled).toBe(false);
   });
 
   it('上下文锁优先于附件与空输入', () => {
-    expect(gate({ contextLocked: true, hasAttachments: true, isEmpty: true })).toEqual({
+    expect(gate({ contextLocked: true, attachmentCount: 1, isEmpty: true })).toEqual({
       disabled: true,
       tooltip: '本会话上下文已满，请新建会话',
     });
@@ -53,14 +61,14 @@ describe('resolveSendGate', () => {
     });
   });
 
-  it('插队模式的硬闸门不变：上下文锁、附件、空输入仍然禁用', () => {
+  it('插队模式的硬闸门不变：上下文锁、空输入、附件失败仍然禁用', () => {
     expect(gate({ queueInsert: true, isRunning: true, isEmpty: true })).toEqual({
       disabled: true,
       tooltip: '输入内容后发送',
     });
-    expect(gate({ queueInsert: true, isRunning: true, hasAttachments: true })).toEqual({
+    expect(gate({ queueInsert: true, isRunning: true, attachmentError: true, attachmentCount: 1 })).toEqual({
       disabled: true,
-      tooltip: '本项目暂未开放附件上传，请先移除',
+      tooltip: '有附件上传失败，请移除后重试',
     });
     expect(gate({ queueInsert: true, isRunning: true, contextLocked: true })).toEqual({
       disabled: true,
@@ -81,7 +89,7 @@ describe('resolveSendGate', () => {
   });
 
   it('审批优先于附件与空输入，但让位于上下文锁', () => {
-    expect(gate({ pendingApproval: true, hasAttachments: true, isEmpty: true })).toEqual({
+    expect(gate({ pendingApproval: true, attachmentCount: 1, isEmpty: true })).toEqual({
       disabled: true,
       tooltip: PENDING_APPROVAL_TOOLTIP,
     });

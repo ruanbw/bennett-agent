@@ -1,21 +1,20 @@
 /**
  * 发送按钮的可发送判定与提示文案。
  *
- * 抽成纯函数的理由：三个禁用理由的优先级会直接影响用户看到什么——上下文满了
- * 却提示「附件未开放」等于指错方向；空输入时按钮仍可点则像坏了。组件只负责读数。
+ * 抽成纯函数的理由：多个禁用理由的优先级会直接影响用户看到什么——上下文满了
+ * 却提示「先移除附件」等于指错方向；空输入时按钮仍可点则像坏了。组件只负责读数。
  *
- * ## 为什么附件文案不提「后端」
+ * ## 附件只影响「能不能发」，不再直接禁用
  *
- * 后端拒绝非文本消息是**正确的协议边界**，不是缺陷；但把原因说成「后端只接受文本」
- * 会让用户以为部署出了问题、去催运维。真实情况是这个产品本身还没开放附件上传。
- * 文案只陈述「暂未开放」（与 `lib/attachment-labels.ts` 的
- * `attachmentUnsupportedMessage` 保持一致），不暗示任何一方坏了。
+ * 附件本身是合法内容：一张图不配文字也能发。真正该拦的是「附件还在上传/上传失败」
+ * ——那时点发送要么等，要么把失败的文件当成功发出去。数量上限也在这里挡一道，
+ * 避免用户选了 10 个文件后才在服务端 422。
  *
  * ## 插队模式
  *
  * `queueInsert`（「生成中发送」= 插入排队）改变**生成期间**的发送语义：不再禁用，
  * 消息进队列等本轮结束。这只影响提示文案——能否真的入队由 runtime 的 queue 能力
- * 判定；空闲时的发送（以及上下文锁、附件、空输入三个硬闸门）与普通模式完全一致。
+ * 判定；空闲时的发送（以及上下文锁、附件失败、空输入三个硬闸门）与普通模式完全一致。
  *
  * ## 待审批为什么也是硬闸门
  *
@@ -32,9 +31,13 @@ export const PENDING_APPROVAL_TOOLTIP = '请先处理待审批的工具调用';
 export interface SendGateInput {
   /** 本会话上下文已满（服务端已经会拒绝，这里只是不让人白点）。 */
   contextLocked: boolean;
-  /** 贴了/选了附件，但当前版本不接受附件。 */
-  hasAttachments: boolean;
-  /** 输入框没有有效内容（只有空白也算空）。 */
+  /** 输入框里已选的附件数（只算数量；内容上传在发送时进行）。 */
+  attachmentCount: number;
+  /** 已有附件上传失败：必须先移除，否则发出去的消息会少文件。 */
+  attachmentError?: boolean;
+  /** 单条消息的附件上限；缺省表示不检查。 */
+  attachmentLimit?: number;
+  /** 输入框没有文字（只有附件时仍可发送）。 */
   isEmpty: boolean;
   /** 仍有未处理的工具审批：先处理卡片，否则那批调用永久失去入口。 */
   pendingApproval?: boolean;
@@ -52,7 +55,9 @@ export interface SendGate {
 
 export function resolveSendGate({
   contextLocked,
-  hasAttachments,
+  attachmentCount,
+  attachmentError = false,
+  attachmentLimit,
   isEmpty,
   pendingApproval = false,
   queueInsert = false,
@@ -62,8 +67,11 @@ export function resolveSendGate({
   if (contextLocked) return { disabled: true, tooltip: '本会话上下文已满，请新建会话' };
   // 审批排在附件前面：附件可以自己移除，审批必须由用户做出决定
   if (pendingApproval) return { disabled: true, tooltip: PENDING_APPROVAL_TOOLTIP };
-  if (hasAttachments) return { disabled: true, tooltip: '本项目暂未开放附件上传，请先移除' };
-  if (isEmpty) return { disabled: true, tooltip: '输入内容后发送' };
+  if (attachmentError) return { disabled: true, tooltip: '有附件上传失败，请移除后重试' };
+  if (attachmentLimit !== undefined && attachmentCount > attachmentLimit) {
+    return { disabled: true, tooltip: `一条消息最多 ${attachmentLimit} 个附件，请先移除多余的` };
+  }
+  if (isEmpty && attachmentCount === 0) return { disabled: true, tooltip: '输入内容后发送' };
   if (queueInsert && isRunning) return { disabled: false, tooltip: '发送并排入队列，本轮结束后依次发出' };
   return { disabled: false, tooltip: '发送消息' };
 }

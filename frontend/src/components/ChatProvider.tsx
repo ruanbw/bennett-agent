@@ -37,6 +37,13 @@ import {
   toRuntimeMessage,
 } from '../lib/chat-runs';
 import { apiFetch } from '../lib/api';
+import { attachmentCountLimitMessage } from '../lib/attachment-labels';
+import {
+  ATTACHMENT_MAX_PER_MESSAGE,
+  serverAttachmentAdapter,
+  storedAttachmentsFromRuntime,
+  toRuntimeAttachments,
+} from '../lib/attachments';
 import { buildApprovalResumeParams, resumeApprovalWithPermissions } from '../lib/approval-resume';
 import { createPendingExchange, loadSessionMessages } from '../lib/chat-persistence';
 import { resolveNewMessageBlock } from '../lib/composer-send';
@@ -55,10 +62,14 @@ import { ClarificationProvider } from '../context/clarification-context';
 import { ChatSessionContext, type ChatSessionContextValue } from '../context/chat-session';
 import { useMessageQueuePref } from '../context/message-queue-pref-context';
 import type {
+  MessageAttachment,
   PermissionOption,
   PermissionPreset,
   RuntimeMessage,
 } from '../types';
+
+/** 模块级常量：runtime 对适配器对象做字段级比较，每次渲染新建会让它误以为适配器被换掉。 */
+const ATTACHMENT_ADAPTERS = { attachments: serverAttachmentAdapter };
 
 export interface ChatProviderProps {
   children: ReactNode;
@@ -78,6 +89,8 @@ export interface ChatProviderProps {
  */
 interface AppendMessageInput {
   content: ReadonlyArray<{ type: string; text?: string }>;
+  /** assistant-ui 已完成上传的附件；`send` 之后的附件才带服务端 id。 */
+  attachments?: ReadonlyArray<{ id: string; name?: string; contentType?: string; type?: string }>;
 }
 
 /**
@@ -90,6 +103,7 @@ interface AppendMessageInput {
  */
 interface QueueDispatchMessage {
   content: ReadonlyArray<{ type: string; text?: string }>;
+  attachments?: ReadonlyArray<{ id: string; name?: string; contentType?: string; type?: string }>;
 }
 
 // 会话上下文（sessionId / 一次性提示）定义在独立模块里：它同时被输入框草稿消费，
@@ -167,7 +181,9 @@ export function ChatProvider({
   // ---------------------------------------------------------------------
   // driver.run 里要调用的「发送核心」此时还没有定义（它在下面几百行处），所以经
   // dispatchCoreRef 间接引用。ref 的写入全部发生在 effect 里（见队列组装 effect）。
-  const sendMessageCoreRef = useRef<(text: string) => Promise<void>>(async () => {});
+  const sendMessageCoreRef = useRef<(text: string, attachments: MessageAttachment[]) => Promise<void>>(
+    async () => {}
+  );
 
   // 队列控制器：useMemo 按开关创建（queueEnabled=false 时为 null——runtime 收到
   // undefined 的 queue 就按「无队列能力」处理，生成期间照旧锁发送）。驱动闭包引用
@@ -193,10 +209,11 @@ export function ChatProvider({
           .filter((c) => c.type === 'text')
           .map((c) => c.text)
           .join('\n');
-        if (!text.trim()) return;
+        const attachments = storedAttachmentsFromRuntime(message.attachments);
+        if (!text.trim() && attachments.length === 0) return;
 
         const queue = queueController;
-        sendMessageCoreRef.current(text).catch((err: unknown) => {
+        sendMessageCoreRef.current(text, attachments).catch((err: unknown) => {
           console.warn('队列消息派发失败:', err);
           // 本轮没有 run 收尾，手动交回推进位，放行下一条等待中的消息
           queue?.notifyIdle();
@@ -225,7 +242,7 @@ export function ChatProvider({
                 parentId: null,
                 sourceId: null,
                 role: 'user',
-                attachments: [],
+                attachments: message.attachments ?? [],
                 createdAt: new Date(),
                 metadata: { custom: {} },
                 runConfig: {},
@@ -236,7 +253,7 @@ export function ChatProvider({
                 parentId: null,
                 sourceId: null,
                 role: 'user',
-                attachments: [],
+                attachments: message.attachments ?? [],
                 createdAt: new Date(),
                 metadata: { custom: {} },
                 runConfig: {},
@@ -493,7 +510,7 @@ export function ChatProvider({
    * 迟早漂移（比如有人只在其中一条路径上修回滚）。
    */
   const sendUserTextCore = useCallback(
-    async (sessionId: string, userText: string): Promise<void> => {
+    async (sessionId: string, userText: string, attachments: MessageAttachment[] = []): Promise<void> => {
       const userMsgId = newMessageId();
       const assistantMsgId = newMessageId();
       const userCreatedAt = nextTimestamp();
@@ -518,6 +535,7 @@ export function ChatProvider({
           userMsgId,
           assistantMsgId,
           userText,
+          attachments,
           userCreatedAt,
           assistantCreatedAt,
         });
@@ -528,7 +546,9 @@ export function ChatProvider({
           {
             id: userMsgId,
             role: 'user',
-            content: [{ type: 'text', text: userText }],
+            // 只发附件时没有文本部件：强行塞一条空 text 会在界面上留下一个空行。
+            content: userText.trim() ? [{ type: 'text', text: userText }] : [],
+            ...(attachments.length > 0 ? { attachments: toRuntimeAttachments(attachments) } : {}),
             createdAt: new Date(userCreatedAt),
           },
         ]);
@@ -561,8 +581,10 @@ export function ChatProvider({
         dismissPendingClarification();
 
         if (priorCount === 0) {
-          // 标题只是装饰：与消息显示、生成完全解耦，失败也不该打扰用户
-          void nameSessionFromFirstMessage(sessionId, userText, currentModel).catch(
+          // 标题只是装饰：与消息显示、生成完全解耦，失败也不该打扰用户。
+          // 只发附件时没有正文，用附件名当标题素材——空串会让会话在列表里没有名字。
+          const titleSeed = userText.trim() || attachments.map((attachment) => attachment.name).join('、');
+          void nameSessionFromFirstMessage(sessionId, titleSeed, currentModel).catch(
             (err: unknown) => console.warn('自动生成会话标题失败:', err)
           );
         }
@@ -591,9 +613,9 @@ export function ChatProvider({
   // 派发时拿到最新的回调（模型/权限等变了也能反映在下一次派发上）。effect 里
   // 同步赋值：effect 在 commit 后立即跑，早于任何一次用户交互触发的派发。
   useEffect(() => {
-    sendMessageCoreRef.current = (text) => {
+    sendMessageCoreRef.current = (text, attachments) => {
       if (!currentSessionId) return Promise.resolve();
-      return sendUserTextCore(currentSessionId, text);
+      return sendUserTextCore(currentSessionId, text, attachments);
     };
     return () => {
       sendMessageCoreRef.current = async () => {};
@@ -632,15 +654,21 @@ export function ChatProvider({
         .filter((c) => c.type === 'text')
         .map((c) => c.text)
         .join('\n');
+      const attachments = storedAttachmentsFromRuntime(message.attachments);
 
-      if (!userText.trim()) return;
+      if (attachments.length > ATTACHMENT_MAX_PER_MESSAGE) {
+        notify('error', attachmentCountLimitMessage(ATTACHMENT_MAX_PER_MESSAGE));
+        throw new MessageNotSentError('附件数量超出上限');
+      }
+
+      if (!userText.trim() && attachments.length === 0) return;
 
       // 起跑前最后一次确认：队列模式下空闲发送与队列派发共用这条路径，槽位若在
       // await 落库期间被抢走，靠 startChatRun 的返回值判定并回滚。
       if (queueEnabled && isRunActive(currentSessionId))
         throw new MessageNotSentError('已有回复正在生成');
 
-      await sendUserTextCore(currentSessionId, userText);
+      await sendUserTextCore(currentSessionId, userText, attachments);
     },
     [currentSessionId, queueEnabled, hasPendingApproval, showNotice, sendUserTextCore]
   );
@@ -770,6 +798,9 @@ export function ChatProvider({
     // 待审批同理（硬闸门，见 `lib/composer-send.ts`）：放行等于让那批被拦下的调用
     // 永久失去审批入口。runtime 层再挡一道，队列派发（`driver.run`）也走不到发送。
     isSendDisabled: isRunning || contextLocked || hasPendingApproval,
+    // 附件适配器：声明后 composer 的附件入口/拖拽/粘贴能力随之打开（capabilities.attachments）。
+    // 上传发生在点发送时（`send`），失败会把附件退回输入框并显示原因。
+    adapters: ATTACHMENT_ADAPTERS,
     onNew,
     onReload,
     onCancel,
@@ -818,6 +849,8 @@ function convertMessage(m: RuntimeMessage) {
     createdAt: m.createdAt,
     status: m.status,
     metadata: m.metadata,
+    // 转换器是白名单式的：漏掉这一项，运行时拿到的消息就没有缩略图（历史与乐观消息都是）。
+    ...(m.attachments ? { attachments: m.attachments } : {}),
   };
 }
 

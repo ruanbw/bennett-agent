@@ -106,7 +106,13 @@ export interface StreamChatParams {
   sessionId: string;
   model: string | null;
   reasoningEffort: string | null;
-  messages: Array<{ role: string; content: string; tool_calls?: ContextToolCall[] }>;
+  messages: Array<{
+    role: string;
+    content: string;
+    /** 用户消息引用的附件 id（服务端按 (id, user_id) 校验并读原件）。 */
+    attachments?: Array<{ id: string }>;
+    tool_calls?: ContextToolCall[];
+  }>;
   /**
    * 上一轮的真实用量锚点（可选）。服务端拿它把上下文预算从「估算整份历史」缩成
    * 「真值 + 估算新增消息」。没有（首轮、或上游没回用量）就不发这个字段。

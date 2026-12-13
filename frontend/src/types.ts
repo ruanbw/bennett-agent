@@ -567,11 +567,27 @@ export interface RunError {
  */
 export type SyncState = 'pending' | 'synced' | 'error';
 
+/**
+ * 消息携带的附件元数据。
+ *
+ * 只存 id / 展示名 / 类型 / 大小，**不存字节**：原件在服务端对象存储，渲染时用
+ * `/api/attachments/<id>` 取，跨设备同步的 payload 因此不会膨胀成几 MB。
+ */
+export interface MessageAttachment {
+  id: string;
+  name: string;
+  contentType: string;
+  kind: 'image' | 'text';
+  size: number;
+}
+
 export interface MessageRecord {
   id: string;
   sessionId: string;
   role: ChatRole;
   content: string;
+  /** 用户消息携带的附件；老记录没有这个字段 → undefined（等同无附件）。 */
+  attachments?: MessageAttachment[];
   /**
    * 本轮生成实际请求的模型 id。
    *

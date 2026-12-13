@@ -34,12 +34,13 @@ export function isInsideComposerRegion(target: EventTarget | null): boolean {
 /**
  * 拖到界面其它地方时的提示。
  *
- * 说清两件事：文件没被接受（否则用户以为加上了），以及**当前没有这个功能**——
- * 不是「后端坏了」，所以文案里不提后端（理由见 `attachmentUnsupportedMessage`）。
+ * 附件功能已经开放，但只有输入框接收文件。拖到别处时浏览器原本会导航到那个文件，
+ * 窗口兜底拦下它之后必须告诉用户文件没被添加、以及应该拖到哪里——否则用户只会
+ * 看到「拖了一下，什么都没发生」。
  */
 export function foreignFileDropMessage(count: number): string {
   const files = count > 1 ? `${count} 个文件` : '文件';
-  return `本项目暂未开放附件上传：拖入的${files}没有添加。`;
+  return `请把${files}拖到输入框里再添加：这次没有添加。`;
 }
 
 /**

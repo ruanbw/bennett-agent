@@ -720,3 +720,38 @@ describe('approval: null 是跨设备的清除信号', () => {
     });
   });
 });
+
+describe('附件的跨设备同步', () => {
+  const attachments = [
+    { id: 'att_1', name: '图.png', contentType: 'image/png', kind: 'image' as const, size: 1234 },
+    { id: 'att_2', name: '日志.log', contentType: 'text/plain', kind: 'text' as const, size: 55 },
+  ];
+
+  it('附件元数据进 payload：另一台设备才看得到历史里的图和文件', () => {
+    const row = toMessagePushRow(message({ role: 'user', content: '看图', attachments }));
+    expect(row.payload.attachments).toEqual(attachments);
+  });
+
+  it('拉下来的附件保留本地认识的形状', () => {
+    const payload = sanitizeMessagePayload({ content: '看图', attachments });
+    expect(payload.attachments).toEqual(attachments);
+  });
+
+  it('畸形附件条目被逐条丢弃，不让 React 渲染崩溃或聊天 422', () => {
+    const payload = sanitizeMessagePayload({
+      attachments: [
+        { id: 'ok_1', name: '图.png', contentType: 'image/png', kind: 'image', size: 1 },
+        { id: 'bad id!', name: 'x', kind: 'image' },
+        { id: 42, name: 'no-id' },
+        'not-an-object',
+      ],
+    });
+    expect(payload.attachments).toEqual([
+      { id: 'ok_1', name: '图.png', contentType: 'image/png', kind: 'image', size: 1 },
+    ]);
+  });
+
+  it('非数组的 attachments 直接丢弃（老记录/坏后端都不能造出新字段）', () => {
+    expect(sanitizeMessagePayload({ attachments: 'oops' }).attachments).toBeUndefined();
+  });
+});

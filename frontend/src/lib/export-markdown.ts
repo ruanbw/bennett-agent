@@ -143,8 +143,23 @@ function hasRenderableContent(message: MessageRecord): boolean {
       message.compaction ||
       message.stopped ||
       message.incomplete ||
-      (message.toolCalls && message.toolCalls.length > 0),
+      (message.toolCalls && message.toolCalls.length > 0) ||
+      // 只带附件、没有正文的消息也是真实的一轮提问。
+      (message.attachments && message.attachments.length > 0),
   );
+}
+
+/**
+ * 附件清单。只写文件名与类别，不写 URL：链接需要登录态、几小时后还会失效，
+ * 导出文件是离线归档，放一个打不开的地址比不放更误导。
+ */
+function renderAttachments(message: MessageRecord): string[] {
+  const attachments = message.attachments ?? [];
+  if (attachments.length === 0) return [];
+  const names = attachments
+    .map((attachment) => `${attachment.kind === 'image' ? '🖼' : '📄'} ${attachment.name}`)
+    .join('、');
+  return [`> 附件：${names}`];
 }
 
 function renderClarification(question: string, options: readonly string[]): string[] {
@@ -319,6 +334,9 @@ function renderConversation(
     // 会照旧写出「本轮失败」，所以下面只在剥完非空时才推入正文。
     const content = stripNotices(message.content).trim();
     if (content) lines.push(content, '');
+
+    const attachmentLines = renderAttachments(message);
+    if (attachmentLines.length > 0) lines.push(...attachmentLines, '');
 
     if (message.clarification) {
       lines.push(...renderClarification(message.clarification.question, message.clarification.options), '');
