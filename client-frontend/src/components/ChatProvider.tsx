@@ -48,7 +48,8 @@ import { buildApprovalResumeParams, resumeApprovalWithPermissions } from '../lib
 import { createPendingExchange, loadSessionMessages } from '../lib/chat-persistence';
 import { createComposerQueueAdapter } from '../lib/composer-queue';
 import { resolveComposerSendDisabled, resolveNewMessageBlock } from '../lib/composer-send';
-import { FALLBACK_TITLE_CHARS, newMessageId } from '../lib/constants';
+import { DEFAULT_SESSION_TITLE, FALLBACK_TITLE_CHARS, newMessageId } from '../lib/constants';
+import { applySessionTitle } from '../lib/session-title';
 import { notify } from '../lib/toast';
 import {
   FALLBACK_DEFAULT_PERMISSIONS,
@@ -937,6 +938,9 @@ const NoticeBanner = ({ children, onDismiss }: PropsWithChildren<{ onDismiss: ()
  * 先用首条消息占位（立即反馈），再后台请模型提炼精简标题。模型调用失败就保留占位标题
  * ——标题只是装饰，不该让用户看到报错。
  *
+ * 两次写都是**条件写**（见 `applySessionTitle`）：标题请求要等模型好几秒，期间用户可能
+ * 已经手动改名或删掉会话，晚到的自动标题不能把它们盖掉或复活。
+ *
  * 调用方必须 fire-and-forget：这是一次额外的模型调用 + 限流等待，任何 await 到它都会
  * 拖慢首条消息的显示与生成。
  */
@@ -948,8 +952,10 @@ async function nameSessionFromFirstMessage(
   const placeholder =
     userText.slice(0, FALLBACK_TITLE_CHARS) +
     (userText.length > FALLBACK_TITLE_CHARS ? '...' : '');
-  await db.sessions.update(sessionId, { title: placeholder, updatedAt: Date.now() });
-  notifySessionsChanged();
+  // 占位写只在会话标题仍是默认值时生效；用户抢先改名就跳过，但标题请求照常发出。
+  if (await applySessionTitle(sessionId, DEFAULT_SESSION_TITLE, placeholder)) {
+    notifySessionsChanged();
+  }
 
   try {
     const res = await apiFetch('/api/chat/title', {
@@ -962,8 +968,10 @@ async function nameSessionFromFirstMessage(
     const data = await res.json();
     if (!data?.title) return;
 
-    await db.sessions.update(sessionId, { title: data.title, updatedAt: Date.now() });
-    notifySessionsChanged();
+    // 预期值是刚才写下的占位标题：期间被用户改名/删除时这里不匹配，自然跳过。
+    if (await applySessionTitle(sessionId, placeholder, data.title)) {
+      notifySessionsChanged();
+    }
   } catch (err) {
     console.warn('自动生成会话标题失败，保留占位标题:', err);
   }

@@ -3,7 +3,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { db } from '../db';
 import { loadSessionMessages } from '../lib/chat-persistence';
 import { getDraftStorage, readDraft } from '../lib/composer-draft';
-import { DEFAULT_REASONING_EFFORT, newSessionId } from '../lib/constants';
+import { DEFAULT_REASONING_EFFORT, DEFAULT_SESSION_TITLE, newSessionId } from '../lib/constants';
 import {
   archiveFileName,
   buildArchiveMarkdown,
@@ -187,7 +187,7 @@ export function useChatSessions({
     const now = Date.now();
     const session: SessionRecord = {
       id: newSessionId(),
-      title: '新对话',
+      title: DEFAULT_SESSION_TITLE,
       model: currentModel,
       reasoningEffort: currentReasoningEffort,
       isPinned: 0,
