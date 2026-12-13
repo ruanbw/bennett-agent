@@ -354,7 +354,7 @@ def test_scan_does_not_count_execution_errors_as_attacks(monkeypatch: pytest.Mon
             )
         ],
     )
-    audit = AuditLog(tmp_path / "audit.jsonl", actor="tester", tenant="default")
+    audit = AuditLog(tmp_path / "audit.jsonl", actor="tester", scope="default")
 
     report = _run(scan(FakeTarget(), suite, audit=audit))
 

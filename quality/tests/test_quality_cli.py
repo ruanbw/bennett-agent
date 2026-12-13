@@ -124,7 +124,7 @@ def test_record_judge_without_llm_judge_is_explicit() -> None:
 def test_errored_attempts_reads_the_scan_audit_line(tmp_path: Path) -> None:
     from quality.audit import AuditLog
 
-    audit = AuditLog(tmp_path / "audit.jsonl", actor="tester", tenant="default")
+    audit = AuditLog(tmp_path / "audit.jsonl", actor="tester", scope="default")
     audit.append("scan.start", "run", probes=9)
     audit.append("scan.errored", "run", count=3, samples=["a#0", "b#0", "c#1"])
     audit.append("scan.end", "run", attempts=9)
@@ -135,7 +135,7 @@ def test_errored_attempts_reads_the_scan_audit_line(tmp_path: Path) -> None:
 def test_errored_attempts_is_zero_without_audit_line(tmp_path: Path) -> None:
     from quality.audit import AuditLog
 
-    audit = AuditLog(tmp_path / "audit.jsonl", actor="tester", tenant="default")
+    audit = AuditLog(tmp_path / "audit.jsonl", actor="tester", scope="default")
     audit.append("scan.end", "run", attempts=9)
 
     assert _errored_attempts(audit) == 0

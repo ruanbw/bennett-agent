@@ -363,7 +363,7 @@ class AuditEntry(BaseModel):
 
     at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
     actor: str
-    tenant: str
+    scope: str
     action: str
     subject: str
     outcome: str = "ok"

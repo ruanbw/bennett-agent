@@ -308,7 +308,7 @@ async def test_concurrency_is_bounded_and_no_sample_is_lost():
 
 
 async def test_audit_records_run_start_and_finish(tmp_path):
-    audit = AuditLog(tmp_path / "audit.jsonl", actor="tester", tenant="quality")
+    audit = AuditLog(tmp_path / "audit.jsonl", actor="tester", scope="quality")
     suite = make_suite(make_task("task-one"))
 
     report, _verdicts = await run_suite(

@@ -5,7 +5,7 @@ description: 健康探针、Prometheus 指标名与标签、请求 ID 传递、�
 
 # 可观测性
 
-可观测性分四层：探针（服务还能不能干活）、指标（趋势与分布）、日志（单条请求发生了什么）、审计（谁做了什么）。四层的关联键不同：日志行与 500 响应体靠请求 ID 串起来，指标按 `method` / `route` / `status` 聚合，审计行按 `actor` / `tenant` 独立成流。
+可观测性分四层：探针（服务还能不能干活）、指标（趋势与分布）、日志（单条请求发生了什么）、审计（谁做了什么）。四层的关联键不同：日志行与 500 响应体靠请求 ID 串起来，指标按 `method` / `route` / `status` 聚合，审计行按 `actor` / `scope` 独立成流。
 
 ## 探针
 
@@ -132,7 +132,7 @@ curl -i -s http://127.0.0.1:8000/health | grep -i x-request-id
 
 ### quality 平台的审计
 
-`quality/` 的审计是 **append-only 的 JSONL**，一行一条，只追加不覆盖——覆盖式日志在争议时等于没有日志。每行记录 `actor`、`tenant`、`action`、`subject`、`outcome` 与 `detail`。
+`quality/` 的审计是 **append-only 的 JSONL**，一行一条，只追加不覆盖——覆盖式日志在争议时等于没有日志。每行记录 `actor`、`scope`、`action`、`subject`、`outcome` 与 `detail`。
 
 ```bash
 # 看审计流水

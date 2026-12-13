@@ -433,7 +433,7 @@ def test_optimize_writes_candidates_and_audit(
 ) -> None:
     runner, _ = make_runner(lambda prompt_text: (0.90, 1.0))
     monkeypatch.setattr(loop, "_resolve_run_suite", lambda: runner)
-    audit = AuditLog(tmp_path / "audit.jsonl", actor="tester", tenant="local")
+    audit = AuditLog(tmp_path / "audit.jsonl", actor="tester", scope="local")
 
     proposer = ScriptedProposer(
         lambda prompt_text, _index: [line_patch(prompt_text, "- 时间类问题先调用 get_current_time。", cid="p-time")]

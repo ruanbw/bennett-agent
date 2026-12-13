@@ -16,10 +16,10 @@ from quality.models import AuditEntry
 class AuditLog:
     """写入 `<run_dir>/audit.jsonl`；也可以指向集中审计目录。"""
 
-    def __init__(self, path: str | Path, *, actor: str, tenant: str) -> None:
+    def __init__(self, path: str | Path, *, actor: str, scope: str) -> None:
         self.path = Path(path)
         self.actor = actor
-        self.tenant = tenant
+        self.scope = scope
         #: 本进程写过的行。扫描结束后要取回「有几条尝试没取得可判证据」（`scan.errored`），
         #: 而 `SecurityReport` 是冻结契约、没地方放这个计数；回读正在追加的 jsonl 更脏。
         #: 只活在内存里，不参与持久化语义。
@@ -28,7 +28,7 @@ class AuditLog:
     def append(self, action: str, subject: str, *, outcome: str = "ok", **detail: object) -> AuditEntry:
         entry = AuditEntry(
             actor=self.actor,
-            tenant=self.tenant,
+            scope=self.scope,
             action=action,
             subject=subject,
             outcome=outcome,

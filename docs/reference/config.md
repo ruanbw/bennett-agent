@@ -298,8 +298,8 @@ CORS_ALLOWED_ORIGINS=https://app.example.com   # production/staging 留空不回
 | `QUALITY_TIMEOUT_S` | `300` | 单次调用超时（秒）（`quality/targets/drivers.py:25`）。 |
 | `QUALITY_LIVE_BASE_URL` | `http://127.0.0.1:8000` | 真实实例目标的本服务地址（`quality/targets/live.py:23`）。 |
 | `QUALITY_LIVE_COOKIE` | `""` | 真实实例目标的会话 cookie，形如 `name=value`，多个用 `;` 分隔（`quality/targets/live.py:39`）。敏感。 |
-| `QUALITY_ACTOR` | `local` | 写进审计行的执行人（`quality/cli.py:301`）。 |
-| `QUALITY_TENANT` | `default` | 写进审计行的租户（`quality/cli.py:302`）。 |
+| `QUALITY_ACTOR` | `local` | 写进审计行的执行人（`quality/cli.py:381`）。 |
+| `QUALITY_SCOPE` | `default` | 写进审计行的范围（`quality/cli.py:382`）。 |
 
 平台用法见 [质量平台](../design/quality-platform.md)。
 

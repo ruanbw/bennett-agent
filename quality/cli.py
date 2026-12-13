@@ -125,7 +125,7 @@ def _budget(args: argparse.Namespace) -> Budget | None:
 
 
 def _audit(args: argparse.Namespace, path: Path) -> AuditLog:
-    return AuditLog(path, actor=args.actor, tenant=args.tenant)
+    return AuditLog(path, actor=args.actor, scope=args.scope)
 
 
 def _print_run(report: RunReport) -> None:
@@ -379,7 +379,7 @@ def build_parser() -> argparse.ArgumentParser:
             p.add_argument("--out", default=None, help="产物根目录（默认 quality/runs）")
         p.add_argument("--run-id", default=None)
         p.add_argument("--actor", default=os.environ.get("QUALITY_ACTOR", "local"))
-        p.add_argument("--tenant", default=os.environ.get("QUALITY_TENANT", "default"))
+        p.add_argument("--scope", default=os.environ.get("QUALITY_SCOPE", "default"))
 
     run = sub.add_parser("run", help="跑评测套件")
     run.add_argument("--suite", required=True)
@@ -397,7 +397,7 @@ def build_parser() -> argparse.ArgumentParser:
     gate.add_argument("--current", required=True)
     gate.add_argument("--baseline", required=True)
     gate.add_argument("--min-delta", type=float, default=-0.02)
-    gate.set_defaults(func=cmd_gate, actor="local", tenant="default")
+    gate.set_defaults(func=cmd_gate, actor="local", scope="default")
 
     tune = sub.add_parser("tune", help="reflection 调优闭环")
     tune.add_argument("--suite", required=True)

@@ -196,7 +196,7 @@ uv run python -m quality gate --current quality/runs/core-behavior/<new> --basel
 | `--budget-usd` / `--budget-tokens` / `--budget-seconds` | 无 | 任一耗尽即停派发，报告标 `partial` |
 | `--out` | 无（落到 `quality/runs`） | 产物根目录 |
 | `--run-id` | UTC 时间戳 | |
-| `--actor` / `--tenant` | `$QUALITY_ACTOR=local` / `$QUALITY_TENANT=default` | 写进审计行 |
+| `--actor` / `--scope` | `$QUALITY_ACTOR=local` / `$QUALITY_SCOPE=default` | 写进审计行 |
 
 子命令专有参数：
 
