@@ -97,14 +97,32 @@ class _StubToolset(AbstractToolset[None]):
         *,
         get_tools_error: Exception | None = None,
         call_tool_error: Exception | None = None,
+        enter_error: Exception | None = None,
+        enter_delay: float = 0.0,
     ) -> None:
         self.names = names
         self.get_tools_error = get_tools_error
         self.call_tool_error = call_tool_error
+        self.enter_error = enter_error
+        self.enter_delay = enter_delay
+        self.enter_calls = 0
+        self.exit_calls = 0
 
     @property
     def id(self) -> str | None:
         return "stub"
+
+    async def __aenter__(self):
+        self.enter_calls += 1
+        if self.enter_delay:
+            await asyncio.sleep(self.enter_delay)
+        if self.enter_error is not None:
+            raise self.enter_error
+        return self
+
+    async def __aexit__(self, *args):
+        self.exit_calls += 1
+        return None
 
     def make_tool(self, name: str) -> ToolsetTool[None]:
         from pydantic import TypeAdapter
@@ -728,6 +746,25 @@ async def test_real_mcp_tool_roundtrip_through_agent():
     assert "echo:hi" in calls[1]
 
 
+async def test_resilient_wrapper_preserves_real_server_enter_exit():
+    """容错层不改变正常 server 的行为：进入后工具照常可见，退出后可再次进入。"""
+    from pydantic_ai.mcp import MCPToolset
+
+    server = make_mcp_server("demo")
+    exposed = ResilientToolset(
+        MCPToolset(server, id="demo").prefixed(exposed_prefix("demo")),
+        server="demo",
+    )
+
+    async with exposed:
+        tools = await exposed.get_tools(run_context())
+    assert set(tools) == {"demo__echo", "demo__add"}
+
+    async with exposed:
+        tools = await exposed.get_tools(run_context())
+    assert set(tools) == {"demo__echo", "demo__add"}
+
+
 async def test_real_mcp_tool_is_callable_through_prefixed_toolset():
     """`PrefixedToolset` 的前缀只加在对外暴露的名字上，调用时会被还原。"""
     from pydantic_ai import Agent
@@ -807,6 +844,161 @@ async def test_get_tools_failure_degrades_to_empty_instead_of_failing_the_run():
     assert tools == {}
     # 故障不能只留在日志里：能力探针读的就是这份上报
     assert reported == [("demo", "运行期取工具失败（ConnectionError）")]
+
+
+async def test_enter_failure_degrades_instead_of_failing_the_run():
+    """进入时建连失败（`RuntimeError: Client failed to connect`）不能穿出 `Agent.run`。
+
+    pydantic-ai 在 run 开始就进入所有 toolset，`CombinedToolset.__aenter__` 不吞异常：
+    `_mcp_toolsets` 只包住构造的话，一个配了但连不上的 server 会让**每一轮**对话直接失败。
+    """
+    from pydantic_ai import Agent
+    from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart
+    from pydantic_ai.models.function import FunctionModel
+
+    reported: list[tuple[str, str]] = []
+    stub = _StubToolset([], enter_error=RuntimeError("Client failed to connect"))
+    toolset = ResilientToolset(
+        stub,
+        server="dead",
+        on_error=lambda server, reason: reported.append((server, reason)),
+    )
+
+    def model_function(messages: list[ModelMessage], info) -> ModelResponse:
+        return ModelResponse(parts=[TextPart(content="done")])
+
+    agent = Agent(FunctionModel(model_function), toolsets=[toolset], system_prompt="test")
+    result = await agent.run("hi")
+
+    assert result.output == "done"
+    # 降级不静默：错误必须进能力探针读的那条通道
+    assert reported == [("dead", "运行期进入失败（RuntimeError）")]
+    assert stub.enter_calls == 1
+    # 没真正进入过的底层 toolset 不能被退出栈关闭（MCPToolset 会因退多了一次而抛 ValueError）
+    assert stub.exit_calls == 0
+    assert await toolset.get_tools(run_context()) == {}
+
+
+async def test_enter_timeout_degrades_instead_of_hanging_the_run(monkeypatch):
+    """SDK 的建连超时之外还要有外层兜底：传输实现挂住时，本轮不能一直卡在进入阶段。"""
+    monkeypatch.setattr(mcp_client, "DISCOVERY_TIMEOUT_SECONDS", 0.05)
+    reported: list[tuple[str, str]] = []
+    stub = _StubToolset([], enter_delay=5)
+    toolset = ResilientToolset(
+        stub,
+        server="slow",
+        on_error=lambda server, reason: reported.append((server, reason)),
+    )
+
+    assert await toolset.__aenter__() is toolset
+
+    assert reported == [("slow", "运行期进入失败（TimeoutError）")]
+    assert await toolset.get_tools(run_context()) == {}
+
+
+async def test_enter_failure_is_retried_next_round_and_recovers():
+    """降级只锁存到下一次成功进入：server 恢复后工具要能自己回来。"""
+    stub = _StubToolset(["demo__echo"], enter_error=ConnectionError("gone"))
+    toolset = ResilientToolset(stub, server="demo")
+
+    await toolset.__aenter__()
+    assert await toolset.get_tools(run_context()) == {}
+
+    stub.enter_error = None
+    await toolset.__aenter__()
+
+    assert set(await toolset.get_tools(run_context())) == {"demo__echo"}
+    await toolset.__aexit__(None, None, None)
+    assert stub.enter_calls == 2
+    assert stub.exit_calls == 1
+
+
+async def test_call_tool_after_enter_failure_returns_failure_text():
+    """进入失败后底层连接不存在：`call_tool` 要给现成的失败文案，而不是再抛一次连接错误。"""
+    stub = _StubToolset(
+        ["dead__echo"],
+        enter_error=ConnectionError("server gone"),
+        call_tool_error=AssertionError("degraded toolset must not reach the wrapped one"),
+    )
+    toolset = ResilientToolset(stub, server="dead")
+    await toolset.__aenter__()
+
+    result = await toolset.call_tool("dead__echo", {}, run_context(), stub.make_tool("dead__echo"))
+
+    assert isinstance(result, str)
+    assert "MCP 工具 dead__echo 本次调用失败" in result
+    assert "ConnectionError" in result
+    assert "不要原样重试" in result
+
+
+async def test_one_dead_server_does_not_block_a_live_one_in_the_same_run():
+    """两个 toolset 一死一活组合进入：死的降级成空表，活的工具照常可用、退出照常关闭。"""
+    from pydantic_ai import Agent
+    from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart
+    from pydantic_ai.models.function import FunctionModel
+
+    dead_stub = _StubToolset([], enter_error=ConnectionError("server gone"))
+    dead = ResilientToolset(dead_stub, server="dead")
+    live_stub = _StubToolset(["live__echo"])
+    live = ResilientToolset(live_stub, server="live")
+
+    step = {"n": 0}
+    seen: list[object] = []
+
+    def model_function(messages: list[ModelMessage], info) -> ModelResponse:
+        if step["n"] == 0:
+            step["n"] = 1
+            return ModelResponse(parts=[ToolCallPart("live__echo", {"text": "hi"}, tool_call_id="call-1")])
+        for message in messages:
+            for part in message.parts:
+                content = getattr(part, "content", None)
+                if content is not None:
+                    seen.append(content)
+        return ModelResponse(parts=[TextPart(content="done")])
+
+    agent = Agent(FunctionModel(model_function), toolsets=[dead, live], system_prompt="test")
+    result = await agent.run("go")
+
+    assert result.output == "done"
+    assert "stub-result" in seen
+    assert live_stub.enter_calls == 1
+    assert live_stub.exit_calls == 1
+    assert dead_stub.enter_calls == 1
+    assert dead_stub.exit_calls == 0
+
+
+async def test_healthy_toolset_enter_exit_is_balanced_and_repeat_safe():
+    """正常 server 的进入/退出逐字不变：底层 `__aexit__` 只调一次，重复退出安全。"""
+    stub = _StubToolset(["demo__echo"])
+    toolset = ResilientToolset(stub, server="demo")
+
+    await toolset.__aenter__()
+    await toolset.__aexit__(None, None, None)
+    # 退出栈重复调用（或进入失败后仍会收到一次 __aexit__）不能把连接重复关掉
+    await toolset.__aexit__(None, None, None)
+
+    assert stub.enter_calls == 1
+    assert stub.exit_calls == 1
+
+
+async def test_enter_failure_is_reported_into_discovery_error(monkeypatch):
+    """降级要进能力探针：`/api/capabilities` 的 `mcp_error` 读的就是 `discovery_error`。"""
+
+    def fake_build(config, *, on_error=None):
+        return mcp_client.McpToolsetBinding(
+            config=config,
+            raw=_StubToolset([]),
+            exposed=ResilientToolset(
+                _StubToolset([], enter_error=ConnectionError("gone")), server=config.name, on_error=on_error
+            ),
+        )
+
+    monkeypatch.setattr(mcp_client, "build_toolset", fake_build)
+    registry = McpRegistry(configs=[McpServerConfig(name="demo", url="https://demo.example/mcp")])
+
+    await registry.toolsets()[0].__aenter__()
+
+    assert registry.discovery_error == "demo: 运行期进入失败（ConnectionError）"
 
 
 async def test_call_tool_failure_becomes_tool_failed():

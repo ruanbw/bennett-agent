@@ -75,6 +75,8 @@ _NEUTRALIZED_MARKER = "【外部内容标记已中和】"
 TRUNCATE_HEAD_RATIO = MAX_OUTPUT_HEAD_CHARS / (MAX_OUTPUT_HEAD_CHARS + MAX_OUTPUT_TAIL_CHARS)
 
 #: 单个 server 的工具发现超时（秒）：发现位于每轮装配链上，挂住的 server 会耗掉整轮预算。
+#: `ResilientToolset.__aenter__` 的进入兜底复用它：进入与发现都在每轮装配链上，同一档 5 秒
+#: 既对齐 pydantic-ai `MCPToolset` 的 `init_timeout` 默认值，也保证两层超时不叠加。
 DISCOVERY_TIMEOUT_SECONDS = 5.0
 
 #: 一次按需重发现的总超时（秒）：单个 server 已有 5 秒上限且并发发现，正常在数秒内收敛；
@@ -373,17 +375,62 @@ class RiskAnnotatingToolset(WrapperToolset[None]):
 class ResilientToolset(WrapperToolset[None]):
     """把「server 在运行期挂掉」降级成「本轮少几个外部工具」，而不是整轮对话失败。
 
-    `_mcp_toolsets` 只包住了 toolset 的**构造**，而连接错误发生在每次 run 的 `get_tools()`
-    （pydantic-ai 的 tool manager 直接 await）：启动时活着的 server 一旦断掉，异常会穿出 run 落进
-    `chat_service` 的通用错误分支，**所有用户的每一轮对话**都失败且只能重启进程——正好是模块 docstring
-    「MCP 只是增强」的反面。`call_tool` 同理：协议级错误在 `tool_error_behavior="failed"` 下仍被转成
-    `ModelRetry`，模型会对着挂掉的 server 反复重试同一个调用。
+    `_mcp_toolsets` 只包住了 toolset 的**构造**，而连接错误发生在每次 run 进入 toolset
+    （`MCPToolset.__aenter__` 会立即建连）或 `get_tools()`（pydantic-ai 的 tool manager 直接 await）：
+    启动时活着的 server 一旦断掉，异常会穿出 run 落进 `chat_service` 的通用错误分支，**所有用户的
+    每一轮对话**都失败且只能重启进程——正好是模块 docstring「MCP 只是增强」的反面。`call_tool` 同理：
+    协议级错误在 `tool_error_behavior="failed"` 下仍被转成 `ModelRetry`，模型会对着挂掉的 server
+    反复重试同一个调用。
     """
 
     server: str = ""
     on_error: RuntimeFailureReporter | None = None
+    #: 底层 toolset 当前成功进入的层数（0 = 没进入）。同一个 Agent / toolset 会被并发 run 复用，
+    #: 用计数而不是 bool：两次 run 同时进入时，先结束的那次不能把后一次仍在用的连接关掉。
+    _entered: int = field(default=0, init=False, repr=False)
+    #: 进入失败后的降级锁存：本轮 `get_tools` / `call_tool` 直接短路；下一轮进入成功时清除，
+    #: server 恢复后工具能自己回来，不必等重发现或重启。
+    _unavailable: bool = field(default=False, init=False, repr=False)
+    #: 进入失败的异常类型名。只存类型：异常对象带着 traceback 与远端原文，进程级缓存的实例
+    #: 不该一直攥着它们（文案也只需要类型，同 `_tool_unreachable_message`）。
+    _entry_error: str | None = field(default=None, init=False, repr=False)
+
+    async def __aenter__(self) -> ResilientToolset:
+        try:
+            # SDK 自己的 `init_timeout` 覆盖建连与 initialize 握手；外层再兜一层，防止某个传输
+            # 实现绕过它挂住。两者同取发现超时：都发生在每轮装配链上，一个 server 不该把整轮
+            # 对话拖过 5 秒。
+            await asyncio.wait_for(self.wrapped.__aenter__(), timeout=DISCOVERY_TIMEOUT_SECONDS)
+        except asyncio.CancelledError:
+            # 同 `get_tools`：客户端断开导致的取消必须继续上抛，不能降级成「server 挂了」。
+            raise
+        except Exception as exc:  # noqa: BLE001 - 进入失败只该降级成本轮少几个外部工具
+            self._unavailable = True
+            self._entry_error = type(exc).__name__
+            logger.warning(
+                "MCP server %s 进入失败，本轮跳过（不影响内置工具与其它 server）", self.server, exc_info=True
+            )
+            if self.on_error is not None:
+                self.on_error(self.server, f"运行期进入失败（{type(exc).__name__}）")
+            # 不抛：`CombinedToolset.__aenter__` 不吞异常，抛出去会让本轮对话直接失败。
+            return self
+        # 上一轮失败过、这一轮连上了：清掉锁存，工具从本轮起恢复可用。
+        self._unavailable = False
+        self._entry_error = None
+        self._entered += 1
+        return self
+
+    async def __aexit__(self, *args: Any) -> bool | None:
+        if self._entered == 0:
+            # 进入失败（或重复退出）时底层连接根本没建立：不能再调它的 `__aexit__`，
+            # pydantic-ai 的 `MCPToolset` 会因「退出次数多于进入次数」抛 ValueError。
+            return None
+        self._entered -= 1
+        return await self.wrapped.__aexit__(*args)
 
     async def get_tools(self, ctx: RunContext[None]) -> dict[str, ToolsetTool[None]]:
+        if self._unavailable:
+            return {}
         try:
             return await self.wrapped.get_tools(ctx)
         except Exception as exc:  # noqa: BLE001 - server 的任何失败都只该降级成本轮少几个工具
@@ -397,6 +444,9 @@ class ResilientToolset(WrapperToolset[None]):
     async def call_tool(
         self, name: str, tool_args: dict[str, Any], ctx: RunContext[None], tool: ToolsetTool[None]
     ) -> Any:  # noqa: ANN401
+        if self._unavailable:
+            # 进入阶段已确认 server 不可用：直接给模型现成的失败文案，不再碰底层 toolset。
+            return _tool_unreachable_message(name, self._entry_error or "RuntimeError")
         try:
             return await self.wrapped.call_tool(name, tool_args, ctx, tool)
         except ToolFailed:
@@ -482,15 +532,20 @@ def _tool_timeout_error(config: McpServerConfig, name: str) -> Exception:
     )
 
 
-def _tool_unreachable_error(name: str, exc: BaseException) -> Exception:
-    """`call_tool` 抛错时交给模型的失败结果（带前缀的完整工具名已在 `name` 里）。
+def _tool_unreachable_message(name: str, error_type: str) -> str:
+    """`call_tool` 失败时交给模型的文案（带前缀的完整工具名已在 `name` 里）。
     只写异常**类型**不写异常原文：远端可以往错误信息里塞任意文案，那是一条指令注入通道。
     """
-    return ToolFailed(
-        f"MCP 工具 {name} 本次调用失败（{type(exc).__name__}），本轮不再等待。"
+    return (
+        f"MCP 工具 {name} 本次调用失败（{error_type}），本轮不再等待。"
         "这通常是该 server 已失去响应或工具已不存在；请改用其它工具完成用户请求，"
         "若做不到就直接说明这一步没能完成，不要编造结果，也不要原样重试这个调用。"
     )
+
+
+def _tool_unreachable_error(name: str, exc: BaseException) -> Exception:
+    """把 `_tool_unreachable_message` 包成 `ToolFailed`：调用阶段的失败必须落成 failed outcome。"""
+    return ToolFailed(_tool_unreachable_message(name, type(exc).__name__))
 
 
 def _tool_binary_too_large_error(config: McpServerConfig, name: str, size: int) -> Exception:
@@ -617,12 +672,15 @@ def build_toolset(config: McpServerConfig, *, on_error: RuntimeFailureReporter |
         process_tool_call=make_result_processor(config),
         # 工具清单缓存到进程内：每轮重新发现就是每轮多一次网络往返。
         cache_tools=True,
+        # 建连 + initialize 握手用 SDK 自己的超时语义；值同发现超时（SDK 默认也是 5 秒），
+        # `ResilientToolset.__aenter__` 外面再兜同一预算的 wait_for，两层不会叠加成 10 秒。
+        init_timeout=DISCOVERY_TIMEOUT_SECONDS,
     )
     return McpToolsetBinding(
         config=config,
         raw=raw,
         # 先加前缀、再补风险等级（元数据要打在 Agent 实际拿到的那份清单上），最后包一层容错：
-        # 容错必须是最外层，它要挡的正是 `get_tools()` / `call_tool()` 从里面往外抛的异常。
+        # 容错必须是最外层，它要挡的正是 `__aenter__()` / `get_tools()` / `call_tool()` 从里面往外抛的异常。
         exposed=ResilientToolset(
             RiskAnnotatingToolset(
                 raw.prefixed(_exposed_prefix(config.name)),
