@@ -683,6 +683,13 @@ export function ChatProvider({
   const onReload = useCallback(
     async (parentId: string | null) => {
       if (!currentSessionId || isRunActive(currentSessionId) || messages.length === 0) return;
+      // 待审批时「重新生成」会起一轮不带 approvals 的新请求，finally 的 saveFinal 把
+      // 这一行的 approval 写成 null：被拦下的调用既没执行，也再没有审批入口。
+      // 与发送门同一道硬闸门，先处理审批再重生成。
+      if (hasPendingApproval) {
+        showNotice('请先处理待审批的工具调用，再重新生成');
+        return;
+      }
 
       // 重新生成时，本轮提问自然作废
       dismissPendingClarification();
@@ -758,6 +765,7 @@ export function ChatProvider({
       permissionOptions,
       permissionPresetOptions,
       permissionDefaults,
+      hasPendingApproval,
     ]
   );
 

@@ -20,12 +20,16 @@ const mocks = vi.hoisted(() => ({
   streamChat: vi.fn(),
   /** loadSessionMessages 读回的记录（真实实现按 seq 优先、createdAt 兜底排序）。 */
   records: [] as MessageRecord[],
+  /** `db.messages.get`：审批续跑清空前的快照来源。 */
+  record: null as MessageRecord | null,
+  get: vi.fn(async () => null as MessageRecord | null),
 }))
 
 vi.mock('../db', () => ({
   db: {
     messages: {
       update: mocks.update,
+      get: mocks.get,
       // `toArray` 是 loadSessionMessages 的真实调用（内存排序前先全量取出）；
       // `sortBy` 留着是因为同文件里还有按索引导出的老用例写法。
       where: vi.fn(() => ({
@@ -66,6 +70,8 @@ beforeEach(() => {
   mocks.sessionUpdate.mockReset().mockResolvedValue(1)
   mocks.streamChat.mockReset()
   mocks.records.length = 0
+  mocks.record = null
+  mocks.get.mockReset().mockImplementation(async () => mocks.record)
   // 默认按「浏览器没有 Web Locks」跑：这些用例都是单标签页场景，等价于改动前的行为。
   // 真实锁管理器还会在用例之间留下没释放的锁（挂起的 pendingStream 不会被中止），
   // 下一个用例的同名会话就直接拿不到锁了。
@@ -519,6 +525,43 @@ describe('审批续跑的写入顺序', () => {
     await expect(resume()).resolves.toBe(false)
     // 关键：库里的 content / approval 没有被清空，刷新后审批卡片仍然在，用户还能再点
     expect(mocks.update).not.toHaveBeenCalled()
+  })
+
+  it('续跑失败且本轮无产出时还原原回答与审批卡（错误仍保留）', async () => {
+    const approval = {
+      toolCalls: [
+        {
+          toolCallId: 't1',
+          toolName: 'delete_file',
+          argsText: '{}',
+          description: '',
+          riskLevel: 'safe_write',
+        },
+      ],
+      token: 'tok',
+    }
+    mocks.record = {
+      id: 'm_a',
+      sessionId: 'a',
+      role: 'assistant',
+      content: '原回答不能被失败覆盖',
+      toolCalls: [{ toolCallId: 't1', toolName: 'delete_file', argsText: '{}', status: 'complete' }],
+      approval,
+      createdAt: 1,
+    } as MessageRecord
+
+    // 回执过期/跨设备 token 为空：服务端必然拒绝
+    finishingStream({ type: 'error', message: '审批信息已失效或已被使用', retryable: false })
+
+    await expect(resume()).resolves.toBe(true)
+    await vi.waitFor(() => expect(getRun('a')?.finished).toBe(true))
+
+    const final = mocks.update.mock.calls.at(-1)?.[1] ?? {}
+    expect(final.content).toBe('原回答不能被失败覆盖')
+    expect(final.approval).toEqual(approval)
+    expect(final.error).toEqual(
+      expect.objectContaining({ message: '审批信息已失效或已被使用' }),
+    )
   })
 
   it('跨标签锁被抢时保留原记录（不落库），并给一条可见的 toast 提示', async () => {

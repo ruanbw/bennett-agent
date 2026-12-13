@@ -327,7 +327,31 @@ async function executeRun(
   // 抢走时库里的记录原样保留；拿到锁之后清理又排在本轮任何落库之前，不会擦掉刚流出
   // 的内容。`approval` 清掉是为了让卡片消失、下次 pull 也不会把它拉回来——本轮要用
   // 的调用快照与回执已经由调用方带在请求参数里，不依赖这条记录。
+  // 清空之前先把原记录留一份：审批回执过期/跨设备 token 为空时服务端必然拒绝，
+  // 而 `finally` 里的 saveFinal 会用「只剩错误提示」的 run 覆盖整行——原回答与审批卡
+  // 一起永久消失。失败且本轮什么都没产出时把这份快照还原回去（错误仍保留，解释原因）。
+  let preserved: PreservedAssistantRecord | null = null;
   if (resetAssistantRecord) {
+    try {
+      const existing = await db.messages.get(assistantMsgId);
+      if (existing) {
+        preserved = {
+          content: existing.content,
+          thinking: existing.thinking ?? '',
+          thinkingMs: existing.thinkingMs ?? 0,
+          toolCalls: existing.toolCalls ?? [],
+          approval: existing.approval ?? null,
+          clarification: existing.clarification ?? null,
+          fallback: existing.fallback ?? null,
+          partOrder: existing.partOrder,
+          compaction: existing.compaction ?? null,
+          usage: existing.usage ?? null,
+        };
+      }
+    } catch (err) {
+      // 读不到就退化成旧行为：至少本轮还能正常起跑。
+      console.warn('审批续跑：读取旧记录失败，失败时无法还原:', err);
+    }
     try {
       await db.messages.update(assistantMsgId, {
         content: '',
@@ -416,6 +440,14 @@ async function executeRun(
     // 而把 running 改成 complete 的 finishRun 在它之后。不提前结算，库里会永久留着
     // 一条「进行中」，导出文件也跟着写错。
     settleRunningToolCalls(run);
+
+    // 续跑失败且本轮没有产出任何内容：把清空前的正文与审批卡还原，错误仍保留。
+    // 放在 settle 之后，避免把还原出来的 pending 调用改成 complete。
+    // `sawError` 只在「出错前没有任何产出」时为 true；不能用 content 判——setRunError
+    // 会把「请求失败：…」追加进 content，于是它永远非空。
+    if (preserved && run.sawError && !run.thinking.trim() && run.toolCalls.length === 0) {
+      Object.assign(run, preserved);
+    }
 
     try {
       await saveFinal(assistantMsgId, run);
@@ -541,6 +573,21 @@ export async function resumeApprovalRun({
     }) !== null
   );
 }
+
+/** 审批续跑失败时要还原的字段：清空是不可逆的，而失败时用户还需要原回答与审批入口。 */
+type PreservedAssistantRecord = Pick<
+  RunState,
+  | 'content'
+  | 'thinking'
+  | 'thinkingMs'
+  | 'toolCalls'
+  | 'approval'
+  | 'clarification'
+  | 'fallback'
+  | 'partOrder'
+  | 'compaction'
+  | 'usage'
+>;
 
 /**
  * 用户不处理这批审批调用：清掉标记，本轮作废。
