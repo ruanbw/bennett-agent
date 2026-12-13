@@ -356,3 +356,69 @@ class UserPage(BaseModel):
     total: int
     limit: int
     offset: int
+
+
+# ---------------------------------------------------------------------
+# 系统配置（库里的覆盖值，见 `app/config/system_config.py` 与 `system_config_service`）
+# ---------------------------------------------------------------------
+#: 单个配置值的长度上限。MCP server 声明、逗号分隔清单是最长的一类，几个 server 也就几百字符；
+#: 给到 8000 是因为密钥类（`TAVILY_API_KEY` 之类）偶有很长的令牌，而写错成长文时也该在入口挡掉。
+MAX_SETTING_VALUE_CHARS = 8000
+
+
+class SystemConfigUpdate(BaseModel):
+    """`PUT /api/admin/system-config/{key}` 的请求体。
+
+    `value` 一律是**文本**：布尔写 true/false、枚举写取值、清单写原文。不用
+    `str | int | bool` 联合类型，是因为「保存时的类型」必须与「库里存的文本」一一对应——
+    联合类型会让 `1` 与 `"1"` 两种写法都能过，而它们在枚举与整数字段上含义并不相同。
+    """
+
+    value: str = Field(
+        max_length=MAX_SETTING_VALUE_CHARS,
+        description="新值的文本形态（布尔 true/false，枚举写取值，密钥写明文）",
+    )
+
+
+class SystemConfigItem(BaseModel):
+    """一项系统配置的当前状态。
+
+    `value` 是**生效值本身**（bool/int/float 就是原生类型，其余是字符串），因为开关控件判的是
+    `value === true`；`default_text` 才是给人读的字符串。密钥项的 `value` 恒为 `null`，只给
+    `value_hint` 掩码——任何响应体里都不能出现明文密钥，否则它会进浏览器缓存、日志与截图。
+    """
+
+    key: str
+    field: str
+    label: str
+    help: str
+    kind: str
+    choices: list[str] = []
+    #: `bool` 放在 `int` 前面：pydantic 的联合类型会先尝试精确类型，顺序颠倒时 `true` 可能被吃成 1。
+    value: str | bool | int | float | None = None
+    #: 是否被数据库里的覆盖值接管（false = 用的是 `.env`/代码默认）。
+    is_overridden: bool = False
+    source: Literal["database", "default"] = "default"
+    default_text: str = ""
+    is_secret: bool = False
+    value_hint: str | None = None
+    minimum: float | None = None
+    maximum: float | None = None
+    risk: str = "normal"
+    #: 改了要不要重启才生效（装配期读取的项为 true）。
+    restart_required: bool = False
+    updated_at: datetime | None = None
+    updated_by: str | None = None
+
+
+class SystemConfigGroup(BaseModel):
+    key: str
+    label: str
+    description: str
+    items: list[SystemConfigItem]
+
+
+class SystemConfigCatalog(BaseModel):
+    """`GET /api/admin/system-config` 的响应：分组顺序即后台的展示顺序。"""
+
+    groups: list[SystemConfigGroup]

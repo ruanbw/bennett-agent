@@ -33,9 +33,48 @@ def build_arg_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _load_stored_config_before_assembly() -> None:
+    """在 `app.server` 被导入之前，把数据库里的系统配置覆盖值落进 `settings`。
+
+    为什么需要这一段：配置库里有一批项只在**进程装配期**读一次——`create_app()` 里的 `/docs` 开关、
+    中间件上限、`agent_factory` 里装配的 MCP 声明与沙箱工具。它们的求值发生在 `app.server` 的导入，
+    而 lifespan 要等导入之后才跑；只靠 lifespan 落库的话，这几项永远拿不到库里的值，连重启都没用。
+
+    两处细节：
+
+    - 这是本进程唯一允许「临时起一个事件循环」的地方。用完必须 `engine.dispose()`：连接池绑在刚刚
+      这个循环上，而 `_run_all` 起的是另一个循环，池被带过去就会报
+      `Future attached to a different loop`。
+    - 失败只记一行：全新库还没建表、或数据库暂时不可达都属正常，lifespan 建表后会再落一次。
+
+    `uvicorn app.server:app` 直启走的不是这条路径（没有 main），那批项在那里只认环境变量。
+    """
+
+    async def _load() -> None:
+        from app.db import async_session_maker, engine
+        from app.services.system_config_service import load_and_apply
+
+        try:
+            async with async_session_maker() as session:
+                await load_and_apply(session)
+        except Exception as exc:  # noqa: BLE001 - 见 docstring：装配期读不到库不该让进程起不来
+            logger.info("启动前读取系统配置失败（%s），本次沿用环境变量默认", exc)
+        finally:
+            await engine.dispose()
+
+    asyncio.run(_load())
+
+
 def main() -> None:
+    _load_stored_config_before_assembly()
     # 日志配置在 `app/config/logging_setup`：uvicorn 自己装 handler，这里再 basicConfig 会变成两套格式。
-    configure_logging()
+    # 取值从 `settings` 读而不是让它去读 `os.environ`：`.env`、`/run/secrets` 与数据库覆盖值都汇进
+    # `settings`，而 `os.environ` 连 `.env` 里的内容都没有（症状是「改了 LOG_LEVEL 没反应」）。
+    configure_logging(
+        level=settings.log_level,
+        access_log=settings.log_access,
+        json_logs=settings.log_json,
+    )
     # 要早于任何 HTTP 客户端构造：坏 no_proxy 会让 trust_env 的客户端直接失败（见 app/config/proxy_env.py）。
     sanitize_no_proxy_env()
     parser = build_arg_parser()

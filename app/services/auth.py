@@ -97,6 +97,17 @@ cookie_transport = CookieTransport(
 )
 
 
+def _sync_cookie_lifetime(lifetime: int) -> None:
+    """把登录时写进 cookie 的 `Max-Age` 对齐到当前配置。
+
+    `cookie_transport` 是模块级常量（`AuthenticationBackend` 要求导入期就有一个，见下），Max-Age 在
+    构造那一刻就固化了；而登录态时长是可以在线调整的配置项（数据库是权威）。不同步的话，
+    「服务端按新值判过期、浏览器按启动时的旧值删 cookie」会各走各的——两个方向都错，
+    且症状只是一个含糊的「怎么又让我重新登录」。
+    """
+    cookie_transport.cookie_max_age = lifetime
+
+
 class HashedDatabaseStrategy(DatabaseStrategy):
     """在 `DatabaseStrategy` 之上把入库值换成摘要：库被读时在线会话不能被直接回放。
 
@@ -115,6 +126,7 @@ def get_database_strategy(
 ) -> DatabaseStrategy:
     """会话策略工厂：适配器持有请求级 session，不能做成模块级常量复用。"""
     lifetime = settings.session_lifetime_seconds
+    _sync_cookie_lifetime(lifetime)
     if lifetime <= 0:
         # read_token 用 `if self.lifetime_seconds:` 判过期，0 是假值即永不过期；settings 已有 ge=60，这里再兜一道。
         raise ValueError(

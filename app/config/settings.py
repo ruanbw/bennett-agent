@@ -8,6 +8,8 @@ from dotenv import dotenv_values
 from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, PydanticBaseSettingsSource, SettingsConfigDict
 
+from app.config.logging_setup import parse_log_level
+
 BASE_DIR = Path(__file__).resolve().parent.parent.parent
 
 DEFAULT_APP_ENV = "development"
@@ -295,6 +297,33 @@ class Settings(BaseSettings):
             "是否暴露 /api/metrics（进程内指标，Prometheus 文本格式）。"
             "**默认关闭**：它不需要登录就能访问，多开一个端点就多一分侦察面，而多数部署"
             "并没有采集器。启用后建议同时把 /api/metrics 挡在内网或反代白名单后面。"
+        ),
+    )
+    # ------------------------------------------------------------------
+    # 日志。这三项原先由 `app/config/logging_setup.py` 直接读 `os.environ`，改进 `Settings` 是因为
+    # 那个写法只看得见导出的环境变量：`.env` 里的值、`/run/secrets` 里的值、数据库里的覆盖值它都看不见，
+    # 而这三处正是运维实际改配置的地方（症状是「改了 LOG_LEVEL 没反应」）。
+    # ------------------------------------------------------------------
+    log_level: Literal["CRITICAL", "ERROR", "WARNING", "INFO", "DEBUG"] = Field(
+        default="INFO",
+        description=(
+            "日志级别，只接受 CRITICAL/ERROR/WARNING/INFO/DEBUG（大小写不敏感）。"
+            "配错退回 INFO 而不是启动失败：调级别是排障动作，不该反过来把服务挡在门外。"
+            "DEBUG 下第三方库仍被压在 WARNING——它们会打印请求头，里面就是 Authorization 与 API Key。"
+        ),
+    )
+    log_access: bool = Field(
+        default=False,
+        description=(
+            "是否输出 uvicorn 的访问日志。默认关闭：SSE 长连接与前端轮询会让它变成噪音，"
+            "真正要看的 WARNING 会被淹没。排查接口问题时再打开。"
+        ),
+    )
+    log_json: bool = Field(
+        default=False,
+        description=(
+            "日志是否输出为单行 JSON。默认 text（单行、人读友好）；JSON 让采集器按行切分时"
+            "不会把 traceback 的栈帧与它所属的 request_id 分家。"
         ),
     )
     mcp_tool_timeout_seconds: float = Field(
@@ -996,6 +1025,16 @@ class Settings(BaseSettings):
                 f"APP_ENV 必须是 {allowed} 之一（当前值：{normalised!r}），拼错会导致 .env 文件静默不加载。"
             )
         return normalised
+
+    @field_validator("log_level", mode="before")
+    @classmethod
+    def _normalise_log_level(cls, value: object) -> object:
+        """归一化日志级别，认不出的取值退回 INFO（判据就是 `logging_setup.parse_log_level`）。
+
+        为什么不在这里报错：调级别是排障动作，手滑写成 `loud` 不该让整个服务起不来；
+        为什么必须归一化：环境变量里写 `info` 是常态，而 `logging` 只认大写名字。
+        """
+        return parse_log_level(value if isinstance(value, str) else None)
 
     @model_validator(mode="after")
     def _sandbox_idle_must_outlast_a_command(self) -> "Settings":

@@ -11,6 +11,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.config.system_config import GROUP_ORDER, SPEC_BY_KEY, SPECS, SettingSpec, SystemConfigError
 from app.db import User, delete_user_access_tokens, get_async_session
 from app.roles import Role
 from app.schemas.admin import (
@@ -26,11 +27,15 @@ from app.schemas.admin import (
     ProviderTestResult,
     ProviderUpdate,
     RoleUpdate,
+    SystemConfigCatalog,
+    SystemConfigGroup,
+    SystemConfigItem,
+    SystemConfigUpdate,
     UserAdminRead,
     UserPage,
     mask_api_key,
 )
-from app.services import model_service
+from app.services import model_service, system_config_service
 from app.services.auth import apply_role, current_admin, current_superadmin, role_assignment
 from app.services.model_service import (
     ApiKeyRequiredError,
@@ -522,3 +527,80 @@ async def set_user_role(
         removed,
     )
     return _user_read(target)
+
+
+# ---------------------------------------------------------------------
+# 系统配置（运行期可调项：定义在代码里，值在 `app_setting`）
+# ---------------------------------------------------------------------
+def _config_item(spec: SettingSpec) -> SystemConfigItem:
+    """服务层的 `snapshot` 直接铺成响应模型：两边字段一一对应，中间不再手抄一遍。"""
+    return SystemConfigItem(**system_config_service.snapshot(spec))
+
+
+def _require_spec(key: str) -> SettingSpec:
+    """URL 里的 key → 注册表项。大小写不敏感：它来自环境变量名，手打小写是常态。"""
+    spec = SPEC_BY_KEY.get((key or "").strip().upper())
+    if spec is None:
+        raise HTTPException(status_code=404, detail=f"没有名为 {key} 的系统配置项")
+    return spec
+
+
+@router.get("/system-config", response_model=SystemConfigCatalog, summary="列出全部系统配置")
+async def list_system_config():
+    """返回完整目录：分组 + 每一项的当前值、默认值、来源与说明。
+
+    先做一次机会式刷新（15 秒 TTL）：别的实例刚改过的值打开后台就能看到，不必等本进程那轮
+    30 秒的刷新循环。刷新失败不影响返回——旧值也比 500 有用。
+    """
+    await system_config_service.refresh_if_stale()
+    return SystemConfigCatalog(
+        groups=[
+            SystemConfigGroup(
+                key=key,
+                label=label,
+                description=description,
+                items=[_config_item(spec) for spec in SPECS.get(key, ())],
+            )
+            for key, label, description in GROUP_ORDER
+        ]
+    )
+
+
+@router.put("/system-config/{key}", response_model=SystemConfigItem, summary="修改一项系统配置")
+async def update_system_config(
+    key: str,
+    payload: SystemConfigUpdate,
+    admin: User = Depends(current_admin),  # noqa: B008
+    session: AsyncSession = Depends(get_async_session),  # noqa: B008
+):
+    """写入覆盖值：从此数据库是权威，`.env` 里的同名值只在没有覆盖值时才是初始默认。
+
+    key 不存在回 404（「没有这扇门」，不是「参数写错了」）；值不合法回 422，`detail` 里点名是哪一项、
+    为什么——后台自己拼错误文案只会变成「保存失败」，而管理员需要的是「它必须大于 0」。
+    """
+    spec = _require_spec(key)
+    try:
+        record = await system_config_service.set_value(session, spec.key, payload.value, admin.email)
+    except SystemConfigError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from None
+    return SystemConfigItem(**record)
+
+
+@router.delete(
+    "/system-config/{key}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    summary="恢复一项系统配置的默认值",
+)
+async def reset_system_config(
+    key: str,
+    admin: User = Depends(current_admin),  # noqa: B008
+    session: AsyncSession = Depends(get_async_session),  # noqa: B008
+) -> Response:
+    """删掉覆盖值，这一项回到部署配置（`Settings` 的默认，可能是 `.env` 给的）给的值。
+
+    刻意不把「删行」实现成「把默认值写回库」：写了就又多一条覆盖值，之后改代码里的默认值或改 `.env`
+    都不再生效，而界面上还会一直显示「已覆盖」——真正想要的状态是「库里什么都不存」。
+    """
+    spec = _require_spec(key)
+    await system_config_service.clear_value(session, spec.key)
+    return Response(status_code=status.HTTP_204_NO_CONTENT)

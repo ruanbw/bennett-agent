@@ -156,9 +156,27 @@ async def test_body_within_limit_reaches_the_application():
     assert sent[-1]["body"] == b"hello"
 
 
-def test_app_is_wired_with_the_configured_limit():
-    """create_app 必须真正挂上中间件，且使用 settings 的值。"""
+def test_app_is_wired_without_freezing_the_limit_at_import_time():
+    """create_app 必须挂上中间件，且**不把上限拷进实例**。
+
+    上限是可在线调整的系统配置（数据库是权威），而这个中间件在 `create_app()`（导入期）就构造好了。
+    构造时传死 `max_bytes`，等于把这一项钉在进程启动那一刻：后台改了不生效，重启也赶不上装配顺序。
+    所以这里断言「没传参 + 现读 settings」，而不是断言构造参数等于当时的配置值。
+    """
     app = server.create_app()
     middleware = [entry for entry in app.user_middleware if entry.cls is MaxBodySizeMiddleware]
     assert middleware, "未注册 MaxBodySizeMiddleware"
-    assert middleware[0].kwargs["max_bytes"] == settings.max_request_body_bytes
+    assert "max_bytes" not in middleware[0].kwargs, "上限不能在这里写死：它要跟着运行期配置走"
+
+
+def test_middleware_limit_follows_the_live_setting():
+    """改 `settings.max_request_body_bytes` 之后，已构造好的中间件下次请求就用新值。"""
+    middleware = MaxBodySizeMiddleware(lambda *_: None)  # type: ignore[arg-type]
+    original = settings.max_request_body_bytes
+    try:
+        settings.max_request_body_bytes = 1234
+        assert middleware.limit == 1234
+    finally:
+        settings.max_request_body_bytes = original
+    # 显式传入的值仍然优先：测试要固定阈值时不必改全局配置
+    assert MaxBodySizeMiddleware(lambda *_: None, max_bytes=99).limit == 99  # type: ignore[arg-type]

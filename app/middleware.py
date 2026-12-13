@@ -57,19 +57,34 @@ class MaxBodySizeMiddleware:
     已知的缓冲/取消问题，不适合 `/api/chat`。
     """
 
-    def __init__(self, app: Any, *, max_bytes: int) -> None:
-        if max_bytes < 1:
+    def __init__(self, app: Any, *, max_bytes: int | None = None) -> None:
+        """`max_bytes=None` 表示「每次请求现读 `settings.max_request_body_bytes`」。
+
+        默认就是这样接的：上限是可以在线调整的配置项，而中间件在 `create_app()`（导入期）就构造好了——
+        把值拷进实例等于把这一项钉死在进程启动的那一刻，后台改了不生效，重启也未必赶得上装配顺序。
+        """
+        if max_bytes is not None and max_bytes < 1:
             raise ValueError("max_bytes 必须 >= 1")
         self.app = app
         self.max_bytes = max_bytes
+
+    @property
+    def limit(self) -> int:
+        """当前生效的上限。显式传入的值优先（测试要固定阈值，不受部署配置影响）。"""
+        if self.max_bytes is not None:
+            return self.max_bytes
+        from app.config import settings
+
+        return settings.max_request_body_bytes
 
     async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
         if scope.get("type") != "http":
             await self.app(scope, receive, send)
             return
 
+        limit = self.limit
         declared = _declared_content_length(scope)
-        if declared is not None and declared > self.max_bytes:
+        if declared is not None and declared > limit:
             await _send_413(send)
             return
 
@@ -87,7 +102,7 @@ class MaxBodySizeMiddleware:
             message = await receive()
             if message.get("type") == "http.request":
                 received += len(message.get("body", b""))
-                if received > self.max_bytes:
+                if received > limit:
                     # 抛到本中间件的 try/except，应用不会把它当正常输入继续处理。
                     raise _BodyTooLarge
             return message
@@ -104,7 +119,7 @@ class MaxBodySizeMiddleware:
             # 在读 body，也没法和网络抖动区分。响应已经发出，413 补不了，至少留下日志与指标。
             logger.warning(
                 "请求体超过上限 %d 字节，但响应已开始：只能关闭连接（path=%s）",
-                self.max_bytes,
+                limit,
                 scope.get("path", ""),
             )
             metrics.increment(REQUEST_BODY_TOO_LARGE_TOTAL, phase="after_response_started")

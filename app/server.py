@@ -23,6 +23,7 @@ from app.api.sync import router as sync_router
 from app.config import settings
 from app.config.settings import is_production_like
 from app.db import (
+    async_session_maker,
     audit_provider_key_decryption,
     cleanup_expired_access_tokens,
     cleanup_sync_tombstones,
@@ -40,6 +41,7 @@ from app.services.http_client import close_http_client
 from app.services.model_service import seed_default_provider
 from app.services.redis_client import close_redis
 from app.services.sandbox.reaper import run_reaper
+from app.services.system_config_service import load_and_apply, overridden_count, run_config_refresher
 from app.version import APP_VERSION
 
 logger = logging.getLogger(__name__)
@@ -142,6 +144,16 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     # 建表必须在处理任何请求之前完成（认证依赖会查 user / access_token）；幂等，见 app/db.py:verify_schema_at_head。
     await verify_schema_at_head()
 
+    # 系统配置的权威来源是库（`app_setting` 里的 `config:` 行），env 只是「库里没有覆盖值」时的初始默认。
+    # 必须在下面所有读配置的动作之前落进 `settings` 单例：MCP 发现、沙箱工具装配、限流配额与预算
+    # 全都读那个单例，晚一步就等于没配。加载失败只告警——配置坏了不该让站点起不来。
+    try:
+        async with async_session_maker() as config_session:
+            await load_and_apply(config_session)
+        logger.info("系统配置已就绪：%d 项覆盖值生效", overridden_count())
+    except Exception:  # noqa: BLE001 - 见上：加载失败沿用环境变量默认
+        logger.warning("加载系统配置失败，本次启动沿用环境变量默认（不影响启动）", exc_info=True)
+
     # 库里没有任何提供商时用环境变量引导出一条默认网关（只写库不联网），管理后台没配也有人能用。
     try:
         if await seed_default_provider():
@@ -186,6 +198,11 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         name="attachment-sweeper",
     )
 
+    # 配置的权威来源在库里，而「别的实例改了什么」只有主动去读才知道：后台刷新让没人访问的实例
+    # 也能收敛（请求路径上的机会式刷新做不到这一点）。多实例部署的收敛上限 = 间隔 + 缓存 TTL。
+    stop_config = asyncio.Event()
+    config_task = asyncio.create_task(run_config_refresher(stop_config), name="system-config-refresher")
+
     try:
         yield
     finally:
@@ -195,6 +212,12 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         # 墓碑回收只是几条 SQL，不涉及外部 provider：等不到就直接取消，不给停机加延迟。
         stop_tombstones.set()
         stop_attachments.set()
+        # 配置刷新最多是一次单表读，同样等不到就取消：停机期间不值得为它多等一秒。
+        stop_config.set()
+        try:
+            await asyncio.wait_for(config_task, timeout=5)
+        except (asyncio.TimeoutError, asyncio.CancelledError):
+            config_task.cancel()
         try:
             await asyncio.wait_for(tombstone_task, timeout=5)
         except (asyncio.TimeoutError, asyncio.CancelledError):
@@ -491,7 +514,8 @@ def create_app() -> FastAPI:
         )
 
     # 请求体上限 / 跨站守卫必须在 CORS 之前注册（后注册的更外层），这样 413/403 也带 CORS 头。
-    app.add_middleware(MaxBodySizeMiddleware, max_bytes=settings.max_request_body_bytes)
+    # 不传 max_bytes：上限是可在线调整的配置项，由中间件每次请求现读 `settings`（见该类 docstring）。
+    app.add_middleware(MaxBodySizeMiddleware)
     app.add_middleware(
         OriginGuardMiddleware,
         allowed_origins=cors_origins,
