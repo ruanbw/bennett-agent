@@ -208,6 +208,13 @@ async def test_role_change_is_idempotent_and_never_revokes_sessions(_stubs):
     assert _stubs["tokens"] == []
 
 
+def _role_update(session: _FakeSession) -> Any:
+    """降级路径会先执行一条 advisory lock，再执行守卫 UPDATE；测试只关心后者。"""
+    updates = [statement for statement in session.executed if str(statement).lstrip().upper().startswith("UPDATE")]
+    assert len(updates) == 1, f"预期恰好一条 UPDATE，实际 {len(updates)} 条：{session.executed}"
+    return updates[0]
+
+
 async def test_demoting_the_last_superadmin_is_refused_by_the_atomic_guard(_stubs):
     """`rowcount == 0` 是「守卫拒绝」的唯一信号：必须回滚并给可读错误，而不是当成成功。
 
@@ -229,7 +236,8 @@ async def test_demoting_the_last_superadmin_is_refused_by_the_atomic_guard(_stub
     assert target.role == "superadmin"
     assert target.is_superuser is True
     assert session.refreshed == []
-    assert len(session.executed) == 1
+    assert len(session.executed) == 2
+    assert "pg_advisory_xact_lock" in str(session.executed[0])
     assert _stubs["tokens"] == []
 
 
@@ -241,14 +249,16 @@ async def test_demoting_a_superadmin_sends_one_atomic_update(_stubs):
 
     await admin_api.set_user_role(target.id, RoleUpdate(role="user"), admin=admin, session=cast(Any, session))
 
-    assert len(session.executed) == 1
-    sql = str(session.executed[0].compile(compile_kwargs={"literal_binds": True}))
+    assert len(session.executed) == 2
+    assert "pg_advisory_xact_lock" in str(session.executed[0])
+    statement = _role_update(session)
+    sql = str(statement.compile(compile_kwargs={"literal_binds": True}))
     assert "UPDATE" in sql.upper()
     # 计数与写入在同一条语句里：子查询要出现在 UPDATE 的 WHERE 中
     assert "count(" in sql.lower(), sql
 
     # 谓词语义逐项锁死：写错方向（`> 1` → `> 0`）或换成别的列都不会被上面两条断言发现。
-    where = str(session.executed[0].whereclause.compile(compile_kwargs={"literal_binds": True}))
+    where = str(statement.whereclause.compile(compile_kwargs={"literal_binds": True}))
     subquery = where[where.index("(SELECT") : where.rindex(")") + 1]
     assert "count(" in subquery.lower(), where
     # 计的是 role 而不是 is_superuser：后者是「admin 及以上」的镜像，拿它计数会把 admin 也算进来
@@ -272,3 +282,49 @@ async def test_promoting_a_user_writes_role_and_revokes_sessions(_stubs):
     assert session.commits == 1
     assert session.refreshed == [target]
     assert _stubs["tokens"] == [target.id]
+
+
+async def test_security_group_config_requires_superadmin(monkeypatch):
+    """最低一档 admin 不能在线收紧/放宽审批上限与登录限流。
+
+    `PERMISSION_CEILING`、`AUTH_RATE_LIMIT_PER_MINUTE` 属于 operator 的决定；被攻陷的
+    admin 账号不应该能单方面拆掉审批闸门。非安全组仍然对 admin 开放。
+    """
+    from app.schemas.admin import SystemConfigUpdate
+
+    calls: list[str] = []
+
+    async def fake_set_value(session, key, value, actor):
+        calls.append(key)
+        return {
+            "key": key,
+            "field": key.lower(),
+            "label": key,
+            "help": "",
+            "kind": "str",
+            "value": value,
+        }
+
+    monkeypatch.setattr(admin_api.system_config_service, "set_value", fake_set_value)
+    admin = make_user("admin")
+    superadmin = make_user("superadmin")
+    payload = SystemConfigUpdate(value="read")
+
+    with pytest.raises(HTTPException) as exc:
+        await admin_api.update_system_config(
+            "PERMISSION_CEILING", payload, admin=admin, session=cast(Any, _FakeSession(None))
+        )
+    assert exc.value.status_code == 403
+    assert calls == []
+
+    # 安全组之外的项不受影响（例如限流配额仍由 admin 维护）
+    await admin_api.update_system_config(
+        "CHAT_RATE_LIMIT_PER_MINUTE", SystemConfigUpdate(value="30"), admin=admin, session=cast(Any, _FakeSession(None))
+    )
+    assert calls == ["CHAT_RATE_LIMIT_PER_MINUTE"]
+
+    # superadmin 可以改安全组
+    await admin_api.update_system_config(
+        "PERMISSION_CEILING", payload, admin=superadmin, session=cast(Any, _FakeSession(None))
+    )
+    assert calls == ["CHAT_RATE_LIMIT_PER_MINUTE", "PERMISSION_CEILING"]

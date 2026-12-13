@@ -8,7 +8,7 @@ import uuid
 from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
-from sqlalchemy import func, select, update
+from sqlalchemy import func, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config.system_config import GROUP_ORDER, SPEC_BY_KEY, SPECS, SettingSpec, SystemConfigError
@@ -490,7 +490,11 @@ async def set_user_role(
         return _user_read(target)
 
     if old_role >= Role.SUPERADMIN > new_role:
-        # 原子守卫：计数与写入必须同一条 UPDATE，先读后写会放过并发互降（见 docstring）。
+        # 守卫语句本身是原子的，但 PG 的 READ COMMITTED 下子查询用语句级快照、且两条 UPDATE
+        # 锁的是不同行：A、B 同时降对方时，彼此都不阻塞、都看到 count=2，于是双双成功。
+        # 先用一把事务级 advisory lock 把「降级超管」串行化；锁在事务结束（含回滚）时自动放。
+        await session.execute(text("SELECT pg_advisory_xact_lock(hashtext('admin:superadmin-role'))"))
+        # 计数与写入同一条 UPDATE：锁只解决并发窗口，不替代 WHERE 里的最后一道守卫。
         remaining_superadmins = (
             select(func.count()).select_from(User).where(User.role == Role.SUPERADMIN.value_str).scalar_subquery()
         )
@@ -545,6 +549,17 @@ def _require_spec(key: str) -> SettingSpec:
     return spec
 
 
+def _require_config_authority(spec: SettingSpec, admin: User) -> None:
+    """安全组的配置只允许 superadmin 改。
+
+    `PERMISSION_CEILING` 是「客户端能声明的权限上界」，`AUTH_RATE_LIMIT_PER_MINUTE=0`
+    会直接关掉登录限流。这些不是日常运维项，交给最低一档 admin 等于让一个被盗的后台账号
+    能单方面拆掉审批闸门与暴力破解防护。文档也把上限定义为 operator 的决定。
+    """
+    if spec.group == "security" and admin.role_level < Role.SUPERADMIN:
+        raise HTTPException(status_code=403, detail="安全与权限配置仅超级管理员可修改")
+
+
 @router.get("/system-config", response_model=SystemConfigCatalog, summary="列出全部系统配置")
 async def list_system_config():
     """返回完整目录：分组 + 每一项的当前值、默认值、来源与说明。
@@ -579,6 +594,7 @@ async def update_system_config(
     为什么——后台自己拼错误文案只会变成「保存失败」，而管理员需要的是「它必须大于 0」。
     """
     spec = _require_spec(key)
+    _require_config_authority(spec, admin)
     try:
         record = await system_config_service.set_value(session, spec.key, payload.value, admin.email)
     except SystemConfigError as exc:
@@ -602,5 +618,6 @@ async def reset_system_config(
     都不再生效，而界面上还会一直显示「已覆盖」——真正想要的状态是「库里什么都不存」。
     """
     spec = _require_spec(key)
+    _require_config_authority(spec, admin)
     await system_config_service.clear_value(session, spec.key)
     return Response(status_code=status.HTTP_204_NO_CONTENT)
