@@ -25,6 +25,8 @@ export default defineConfig(
     },
     rules: {
       ...reactHooks.configs.recommended.rules,
+      // This repo does not use React Compiler, so this rule only false-positives on third-party hooks like useReactTable; re-enable it if the compiler is ever adopted.
+      'react-hooks/incompatible-library': 'off',
       'react-refresh/only-export-components': [
         'warn',
         { allowConstantExport: true },
