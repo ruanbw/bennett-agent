@@ -82,6 +82,16 @@ def test_parse_strips_numbering_bullets_and_quotes():
     ]
 
 
+def test_parse_does_not_eat_version_numbers_as_list_markers():
+    """「3.12 相比 3.11」不是编号 3 加正文「12 …」：小数点后跟数字时不能剥前缀。"""
+    items = suggestion_service.parse_suggestion_lines("3.12 相比 3.11 有哪些变化\n1. 解释一下消息队列")
+
+    assert [item.text for item in items] == [
+        "3.12 相比 3.11 有哪些变化",
+        "解释一下消息队列",
+    ]
+
+
 def test_parse_unknown_icon_falls_back_to_concept_instead_of_dropping_the_item():
     """图标只是装饰；文案本身可用就不该整条丢——模型写中文标签是常见形态。"""
     items = suggestion_service.parse_suggestion_lines("搜索|查一下 LangGraph 的最新版本")

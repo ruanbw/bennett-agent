@@ -43,7 +43,8 @@ _CACHE_MAX_ENTRIES = 128
 _CACHE: dict[str, tuple[float, list[StartSuggestionItem]]] = {}
 
 #: Markdown 列表符 / 编号前缀：模型经常无视「不要编号」。
-_BULLET_PATTERN = re.compile(r"^(?:[-*•·]|\d{1,2}[.、)）])\s*")
+#: 数字编号后面不能再跟数字：否则「3.12 相比 3.11」会被吃掉版本号，变成「12 相比…」。
+_BULLET_PATTERN = re.compile(r"^(?:[-*•·]|\d{1,2}[.、)）](?!\d))\s*")
 #: 模型偶尔会把整段包在代码围栏里，围栏行自身不该被当成建议。
 _FENCE_PATTERN = re.compile(r"^```[A-Za-z0-9_-]*$")
 _WRAPPING_QUOTES = "\"'“”‘’「」『』"
