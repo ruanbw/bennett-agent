@@ -82,6 +82,17 @@ WORKER_KEY_TTL_SECONDS = int(WORKER_HEARTBEAT_INTERVAL_SECONDS * 3)
 #: 有 `worker_id` 的行不看这个宽限——存活键缺失就是死的，长工具执行期间 `updated_at` 不动也不误判。
 ORPHAN_RUN_GRACE_SECONDS = WORKER_KEY_TTL_SECONDS * 2
 
+#: `request_cancel` 对 running 行的「取消自救」宽限（秒）：本进程没有该 run 的活任务、且行
+#: `updated_at` 早于这个宽限，说明没有 executor 会来消费取消意图（进程死、停机恰好卡在收尾
+#: 迁移上、或终态迁移重试耗尽），直接把行 CAS 到 cancelled。取 30s 与 worker 键 TTL 同量级：
+#: 期内留给「别的实例刚接管、正常 executor 即将收尾」的窗口，超过仍无人消费才动手。
+UNOWNED_RUN_CANCEL_GRACE_SECONDS = 30.0
+
+#: 终态迁移（running→completed/failed/cancelled）遇到异常时的短退避重试：首次 + 2 次重试，
+#: 固定 200ms。只重试 DB 抖动/连接类异常；CAS 返回 False（输给别的迁移）不重试。
+FINAL_TRANSITION_MAX_ATTEMPTS = 3
+FINAL_TRANSITION_RETRY_BACKOFF_SECONDS = 0.2
+
 #: `stream_chat_events` 审批验签失败分支的文案前缀（chat_service.py 验签失败处）。
 #: 一期 executor 靠它识别「这不是真失败、是回执过期/被用」：段内权威验签失败时 run 回到
 #: `waiting_approval`（带 `error_code=approval_expired`），不判终态失败（设计 §4.4）。
@@ -131,6 +142,10 @@ class _EventStoreUnavailableError(Exception):
 
 class _EventLogFullError(Exception):
     """单 run 事件条数触顶：不截断头部（seq=下标+1 会整体移位），整 run 判失败。"""
+
+
+class _FinalTransitionRetryExhaustedError(Exception):
+    """终态迁移在短退避重试耗尽后仍未写成：行保持原状态（running），留给取消自救/启动清扫。"""
 
 
 @dataclass(frozen=True, slots=True)
@@ -307,6 +322,20 @@ async def read_events_after(
     return [(after_seq + index + 1, _decode_payload(item)) for index, item in enumerate(raw)]
 
 
+async def _append_terminal_error_event(run_id: str, *, message: str, retryable: bool, label: str) -> None:
+    """best-effort 往事件日志尾补一条终态 error（启动清扫与取消自救共用）。
+
+    行已在 DB 落终态，补不进只告警、不回滚（与活 executor 的收尾口径一致）。
+    """
+    try:
+        payload = StreamError(message=message, retryable=retryable).model_dump_json()
+        client = get_redis()
+        await client.rpush(events_key(run_id), payload)
+        await client.expire(events_key(run_id), int(settings.chat_background_run_event_retention_seconds))
+    except Exception:  # noqa: BLE001 - 补事件是尽力而为：行已判终态，补不进不回滚
+        warn_throttled("chat_run_event_store", f"run {run_id} {label}终态事件补写失败")
+
+
 async def acquire_follower(run_id: str) -> bool:
     """占一个续看连接名额（设计 §5.1：单 run 上限默认 3，超限回 429）。
 
@@ -371,6 +400,47 @@ async def _transition(
         won = cast(CursorResult[Any], result).rowcount == 1
         await session.commit()
     return won
+
+
+async def _transition_final_with_retry(
+    run_id: str,
+    *,
+    to_state: str,
+    values: dict[str, Any],
+) -> bool:
+    """把 running 行迁到终态，异常时短退避重试；CAS 返回 False（输给别的迁移）不重试。
+
+    终态迁移是 run 行的唯一出口：收尾瞬间的 DB 抖动/连接池耗尽若只试一次，行会永远停在
+    running（单进程下没有后续清扫会修它），该用户被每用户唯一索引永久挡住。只对异常重试，
+    因为 False 表示行已被另一个迁移推走（取消/清扫先赢），再试也没有意义。重试耗尽记一条
+    含 run_id 与目标状态的 error，行保持 running 交由 `request_cancel` 的取消自救或启动清扫。
+    """
+    last_exc: Exception | None = None
+    for attempt in range(1, FINAL_TRANSITION_MAX_ATTEMPTS + 1):
+        try:
+            return await _transition(run_id, from_state="running", to_state=to_state, values=values)
+        except Exception as exc:  # noqa: BLE001 - 收尾路径不把异常抛给没人接的 detached 任务
+            last_exc = exc
+            if attempt >= FINAL_TRANSITION_MAX_ATTEMPTS:
+                break
+            logger.warning(
+                "run %s 终态迁移到 %s 第 %d/%d 次异常，%.0fms 后重试: %s",
+                run_id,
+                to_state,
+                attempt,
+                FINAL_TRANSITION_MAX_ATTEMPTS,
+                FINAL_TRANSITION_RETRY_BACKOFF_SECONDS * 1000,
+                exc,
+            )
+            await asyncio.sleep(FINAL_TRANSITION_RETRY_BACKOFF_SECONDS)
+    logger.error(
+        "run %s 终态迁移到 %s 重试耗尽（%d 次尝试），行保持 running",
+        run_id,
+        to_state,
+        FINAL_TRANSITION_MAX_ATTEMPTS,
+        exc_info=last_exc,
+    )
+    raise _FinalTransitionRetryExhaustedError(run_id) from last_exc
 
 
 async def _expire_waiting_approval_if_stale(
@@ -453,6 +523,41 @@ async def _write_cancel_hint(run_id: str, deadline_at: datetime, *, now: datetim
         )
 
 
+async def _cancel_unowned_running(run_id: str, snapshot: RunSnapshot, *, now: datetime) -> bool:
+    """取消自救：本进程没有该 run 的活任务且行已超过宽限时，直接把 running 落 cancelled。
+
+    `running` 的正常收尾由 executor 在分片检查点消费取消意图；executor 已不在（进程死、
+    优雅停机恰好取消在收尾迁移上、或终态迁移重试耗尽）时没人消费意图，行会永远 running，
+    该用户被每用户唯一索引永久挡住。这里只在确认「本进程没有活任务」后动手，有活任务时
+    行为完全不变（等 executor 自己收尾）。迁移仍是 CAS，输给别的迁移就停手。
+    """
+    task = _segment_tasks.get(run_id)
+    if task is not None and not task.done():
+        return False
+    if _as_aware(snapshot.updated_at) > now - timedelta(seconds=UNOWNED_RUN_CANCEL_GRACE_SECONDS):
+        return False
+    try:
+        won = await _transition(
+            run_id,
+            from_state="running",
+            to_state="cancelled",
+            values={"error_code": _ERROR_CODE_CANCELLED, "finished_at": now},
+        )
+    except Exception:  # noqa: BLE001 - 自救失败保持现状，启动清扫兜底
+        logger.warning("run %s 取消自救的终态迁移失败，保持 running", run_id, exc_info=True)
+        return False
+    if not won:
+        return False
+    await _append_terminal_error_event(
+        run_id,
+        message=_CANCELLED_EVENT_MESSAGE,
+        retryable=False,
+        label="取消自救",
+    )
+    logger.info("run %s 无活任务且超过取消宽限 %.0fs，直接判 cancelled", run_id, UNOWNED_RUN_CANCEL_GRACE_SECONDS)
+    return True
+
+
 async def request_cancel(run_id: str, user_id: uuid.UUID) -> RunSnapshot:
     """请求取消一个 run（设计 §4.3），返回提交后的快照；不属于/不存在抛 `RunNotFoundError`（端点 404）。
 
@@ -463,6 +568,8 @@ async def request_cancel(run_id: str, user_id: uuid.UUID) -> RunSnapshot:
       executor 在下一个分片检查点（与 deadline 检查同一处，不另起轮询）中止当前 segment 并把行
       落 `cancelled` 终态。分片之间正在跑的单条工具调用不会被立即掐断——取消调的只是
       `CancellationToken` 与生成器收尾，沙箱命令进程按既有语义在容器里跑完，不在本批改动；
+      若本进程没有该 run 的活任务且行 `updated_at` 已早于取消宽限（`UNOWNED_RUN_CANCEL_GRACE_SECONDS`），
+      说明 executor 已不在、意图没人消费，同一次调用直接 CAS 到 `cancelled` 并补终态事件；
     - `queued`/`waiting_approval`/`paused`：无 segment 在跑，直接条件迁移落 `cancelled` 终态
       （`error_code=cancelled_by_user`，只存类别不存原文）。`queued` 的 CAS 输给起任务方时
       按输者重读处理（下条）；
@@ -488,6 +595,7 @@ async def request_cancel(run_id: str, user_id: uuid.UUID) -> RunSnapshot:
                 if row.cancel_requested_at is not None:
                     # 已受理过：幂等。顺手重写提示键（首写失败/键已过期时让 executor 更快探到）。
                     await _write_cancel_hint(run_id, current.deadline_at, now=now)
+                    await _cancel_unowned_running(run_id, current, now=now)
                     return await get_owned_run(run_id, user_id)
                 result = await session.execute(
                     update(ChatRun)
@@ -504,6 +612,8 @@ async def request_cancel(run_id: str, user_id: uuid.UUID) -> RunSnapshot:
                 if won:
                     # 提示在提交之后（sync 先例同序）：executor 不会探到还没落库的意图。
                     await _write_cancel_hint(run_id, current.deadline_at, now=now)
+                    # 意图落库后确认本进程有没有 executor 会消费它；没有且行已过宽限就当场收尾。
+                    await _cancel_unowned_running(run_id, current, now=now)
                     return await get_owned_run(run_id, user_id)
                 continue
             # queued / waiting_approval / paused：无活任务，直接落终态（CAS 与续跑抢同一行）。
@@ -626,13 +736,12 @@ async def sweep_orphaned_runs_on_startup(*, now: datetime | None = None) -> int:
         state_hint = dict(candidates)[run_id]
         if state_hint == "paused":
             continue
-        try:
-            payload = StreamError(message="生成意外中断，请重试", retryable=True).model_dump_json()
-            client = get_redis()
-            await client.rpush(events_key(run_id), payload)
-            await client.expire(events_key(run_id), int(settings.chat_background_run_event_retention_seconds))
-        except Exception:  # noqa: BLE001 - 补事件是尽力而为：行已判终态，补不进不回滚清扫
-            warn_throttled("chat_run_event_store", f"run {run_id} 启动清扫终态事件补写失败")
+        await _append_terminal_error_event(
+            run_id,
+            message="生成意外中断，请重试",
+            retryable=True,
+            label="启动清扫",
+        )
     if swept_ids:
         logger.info("启动清扫残留后台 run: %d 个判 failed", len(swept_ids))
     return len(swept_ids)
@@ -1281,9 +1390,8 @@ async def execute_segment(
                 logger.warning("run %s 转 waiting_approval 时 CAS 未命中，行状态已被他人改变", run_id)
         else:
             assert final_state is not None  # 上面的无声结束分支已给全单结局
-            won = await _transition(
+            won = await _transition_final_with_retry(
                 run_id,
-                from_state="running",
                 to_state=final_state,
                 values={
                     "last_seq": seq,
@@ -1298,6 +1406,9 @@ async def execute_segment(
                 await client.expire(key, int(settings.chat_background_run_event_retention_seconds))
             except Exception:  # noqa: BLE001
                 warn_throttled("chat_run_event_store", f"run {run_id} 终态 TTL 重置失败")
+    except _FinalTransitionRetryExhaustedError:
+        # helper 已记 error（含 run_id 与目标状态）；行保持 running，交给取消自救/启动清扫。
+        pass
     except Exception:  # noqa: BLE001 - 状态迁移失败不该让任务以未捕获异常形态死掉
         logger.exception("run %s 状态迁移失败（段已结束，行状态待清扫核对）", run_id)
 
@@ -1307,8 +1418,11 @@ async def execute_segment(
 
 
 __all__ = [
+    "FINAL_TRANSITION_MAX_ATTEMPTS",
+    "FINAL_TRANSITION_RETRY_BACKOFF_SECONDS",
     "FOLLOW_POLL_INTERVAL_SECONDS",
     "ORPHAN_RUN_GRACE_SECONDS",
+    "UNOWNED_RUN_CANCEL_GRACE_SECONDS",
     "WORKER_HEARTBEAT_INTERVAL_SECONDS",
     "WORKER_KEY_TTL_SECONDS",
     "ActiveRunConflictError",

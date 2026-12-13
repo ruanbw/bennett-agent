@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import uuid
 from collections.abc import AsyncIterator
 from types import SimpleNamespace
@@ -910,6 +911,195 @@ async def _wait_for_events(run_id: str, count: int) -> None:
             return
         await asyncio.sleep(0.02)
     raise AssertionError(f"事件未在期限内落到 {count} 条")
+
+
+# ---------------------------------------------------------------------
+# 收尾迁移重试：DB 抖动不再把行永久留在 running
+# ---------------------------------------------------------------------
+async def _start_running_row(db_factory, user_id):  # noqa: ANN001, ANN202
+    """建一行并 CAS 到 running（绕过 executor），供终态迁移失败注入用例使用。"""
+    row = await runs.create_run_row(
+        user_id=user_id, conversation_id="sess_run_test", model_key="test/model", client_message_id=None
+    )
+    assert await runs._transition(row.run_id, from_state="queued", to_state="running", values={})
+    return row
+
+
+async def _completed_source() -> AsyncIterator:  # noqa: ANN202
+    yield ContentDelta(delta="x")
+    yield Done()
+
+
+async def test_final_transition_retries_connection_error_then_completes(db_factory, monkeypatch):
+    """收尾第一次迁移抛连接错误、第二次成功：run 落 completed，尝试次数不超过常量。"""
+    user_id = uuid.uuid4()
+    await _seed_user(db_factory, user_id)
+    row = await _start_running_row(db_factory, user_id)
+    real_transition = runs._transition
+    calls: list[tuple[str, str]] = []
+
+    async def flaky_transition(run_id, *, from_state, to_state, values=None):  # noqa: ANN001, ANN202
+        calls.append((from_state, to_state))
+        if len(calls) == 1:
+            raise ConnectionError("db connection lost")
+        return await real_transition(run_id, from_state=from_state, to_state=to_state, values=values)
+
+    monkeypatch.setattr(runs, "_transition", flaky_transition)
+
+    result = await runs.execute_segment(
+        row.run_id,
+        user_id=user_id,
+        event_source=_completed_source(),
+        deadline_at=runs._now() + runs.timedelta(hours=1),
+    )
+    assert result == "completed"
+    snapshot = await runs.get_owned_run(row.run_id, user_id)
+    assert snapshot.state == "completed" and snapshot.error_code is None
+    assert calls == [("running", "completed"), ("running", "completed")]
+    assert len(calls) <= runs.FINAL_TRANSITION_MAX_ATTEMPTS
+
+
+async def test_final_transition_exhausts_retries_logs_and_keeps_running(db_factory, monkeypatch, caplog):
+    """收尾迁移持续抛错：按常量次数重试后放弃，记含 run_id 与目标状态的 error，行仍 running。"""
+    user_id = uuid.uuid4()
+    await _seed_user(db_factory, user_id)
+    row = await _start_running_row(db_factory, user_id)
+    calls: list[str] = []
+
+    async def always_failing_transition(run_id, *, from_state, to_state, values=None):  # noqa: ANN001, ANN202
+        calls.append(to_state)
+        raise ConnectionError("db connection lost")
+
+    monkeypatch.setattr(runs, "_transition", always_failing_transition)
+
+    with caplog.at_level(logging.WARNING, logger="app.services.chat_run_service"):
+        result = await runs.execute_segment(
+            row.run_id,
+            user_id=user_id,
+            event_source=_completed_source(),
+            deadline_at=runs._now() + runs.timedelta(hours=1),
+        )
+    # executor 仍按本段结局返回；行因迁移失败保持 running，等取消自救/启动清扫。
+    assert result == "completed"
+    assert len(calls) == runs.FINAL_TRANSITION_MAX_ATTEMPTS
+    snapshot = await runs.get_owned_run(row.run_id, user_id)
+    assert snapshot.state == "running"
+    retry_warnings = [
+        record for record in caplog.records if record.levelno == logging.WARNING and "终态迁移" in record.getMessage()
+    ]
+    assert len(retry_warnings) == runs.FINAL_TRANSITION_MAX_ATTEMPTS - 1
+    errors = [record.getMessage() for record in caplog.records if record.levelno == logging.ERROR]
+    assert any(row.run_id in message and "completed" in message and "重试耗尽" in message for message in errors)
+
+
+async def test_final_transition_cas_loser_is_not_retried(db_factory, monkeypatch):
+    """CAS 输给别的迁移（返回 False）：不重试，赢家落下的终态原样保留。"""
+    user_id = uuid.uuid4()
+    await _seed_user(db_factory, user_id)
+    row = await _start_running_row(db_factory, user_id)
+    real_transition = runs._transition
+    calls: list[str] = []
+
+    async def losing_transition(run_id, *, from_state, to_state, values=None):  # noqa: ANN001, ANN202
+        calls.append(to_state)
+        # 模拟另一个写者先赢：行已被推到 cancelled，本 executor 的 completed CAS 自然输。
+        assert await real_transition(
+            run_id,
+            from_state="running",
+            to_state="cancelled",
+            values={"error_code": "cancelled_by_user", "finished_at": runs._now()},
+        )
+        return False
+
+    monkeypatch.setattr(runs, "_transition", losing_transition)
+
+    result = await runs.execute_segment(
+        row.run_id,
+        user_id=user_id,
+        event_source=_completed_source(),
+        deadline_at=runs._now() + runs.timedelta(hours=1),
+    )
+    assert result == "completed"
+    assert calls == ["completed"]
+    snapshot = await runs.get_owned_run(row.run_id, user_id)
+    assert snapshot.state == "cancelled"
+    assert snapshot.error_code == "cancelled_by_user"
+
+
+async def test_cancel_running_without_live_task_after_grace_lands_cancelled(db_factory):
+    """无活任务且超过取消宽限：request_cancel 直接 CAS 到 cancelled 并补取消终态事件。"""
+    user_id = uuid.uuid4()
+    await _seed_user(db_factory, user_id)
+    run_id = await _seed_run_row(
+        db_factory,
+        user_id,
+        "running",
+        updated_at=runs._now() - runs.timedelta(seconds=runs.UNOWNED_RUN_CANCEL_GRACE_SECONDS + 5),
+    )
+
+    cancelled = await runs.request_cancel(run_id, user_id)
+    assert cancelled.state == "cancelled"
+    assert cancelled.error_code == "cancelled_by_user"
+    assert cancelled.cancel_requested is True
+    assert cancelled.finished_at is not None
+    stored = await runs.read_events_after(run_id, 0)
+    assert len(stored) == 1
+    payload = json.loads(stored[0][1])
+    assert payload["type"] == "error"
+    assert payload["message"] == "生成已取消"
+    assert payload["retryable"] is False
+
+
+async def test_cancel_running_without_live_task_within_grace_only_records_intent(db_factory):
+    """无活任务但仍在宽限内：保持现状，只写取消意图，不抢在可能的 executor 收尾之前落终态。"""
+    user_id = uuid.uuid4()
+    await _seed_user(db_factory, user_id)
+    run_id = await _seed_run_row(
+        db_factory,
+        user_id,
+        "running",
+        updated_at=runs._now() - runs.timedelta(seconds=runs.UNOWNED_RUN_CANCEL_GRACE_SECONDS - 5),
+    )
+
+    accepted = await runs.request_cancel(run_id, user_id)
+    assert accepted.state == "running"
+    assert accepted.cancel_requested is True
+    assert accepted.error_code is None
+    assert await runs.events_length(run_id) == 0
+
+
+async def test_cancel_running_with_live_task_keeps_intent_even_when_stale(db_factory, monkeypatch):
+    """有活任务时行为不变：即使 updated_at 已过宽限，也只能记意图，等 executor 自己收尾。"""
+    user_id = uuid.uuid4()
+    await _seed_user(db_factory, user_id)
+    gate = asyncio.Event()
+
+    async def make_gen(kwargs) -> AsyncIterator:  # noqa: ANN001
+        yield ContentDelta(delta="跑到一半")
+        await gate.wait()  # 模拟分片之间没有事件的长工具执行
+        yield Done()  # pragma: no cover - 取消先到
+
+    _install_fake_stream(monkeypatch, make_gen)
+    created = await runs.create_and_start_segment(
+        user_id=user_id, snapshot=SimpleNamespace(key="test/model"), request=_request()
+    )
+    await _wait_for_events(created.run_id, 1)
+
+    from sqlalchemy import update
+
+    async with db_factory() as session:
+        await session.execute(
+            update(ChatRun)
+            .where(ChatRun.id == created.run_id)
+            .values(updated_at=runs._now() - runs.timedelta(seconds=runs.UNOWNED_RUN_CANCEL_GRACE_SECONDS + 5))
+        )
+        await session.commit()
+
+    accepted = await runs.request_cancel(created.run_id, user_id)
+    assert accepted.state == "running" and accepted.cancel_requested is True
+
+    gate.set()
+    assert await _wait_segment(created.run_id) == "cancelled"
 
 
 async def test_cancel_running_accepted_then_executor_lands_cancelled(db_factory, monkeypatch):
