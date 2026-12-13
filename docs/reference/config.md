@@ -108,7 +108,7 @@ Redis 故障时的行为由限流那两个字段决定（见下一节），缓�
 | `S3_REGION` | str | `us-east-1` | 签名 region。与桶实际 region 不一致会被拒为 `AuthorizationHeaderMalformed`。 |
 | `S3_ACCESS_KEY` | str | `""` | 敏感。与 secret 成对出现，必须与存储服务容器里的一致。 |
 | `S3_SECRET_KEY` | str | `""` | 敏感。生产由密钥管理注入，不写进镜像或 compose 文件。 |
-| `S3_BUCKET` | str | `bennett-artifacts` | 沙箱产物桶名。必须匹配 `^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$`，否则启动失败（`app/config/settings.py:752`）。 |
+| `S3_BUCKET` | str | `bennett-artifacts` | 沙箱产物与聊天附件的桶名。必须匹配 `^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$`，否则启动失败（`app/config/settings.py:752`）。 |
 | `S3_PREFIX` | str | `sandbox` | 桶内键前缀。键名只用固定前缀 + 服务端生成的 ID 拼接，不拼用户提供的文件名。 |
 | `S3_USE_PATH_STYLE` | bool | `True` | path-style 寻址（`endpoint/bucket/key`）。RustFS / MinIO 等自建网关基本只支持这种；AWS 官方 S3 建议关掉。 |
 | `S3_CREATE_BUCKET` | bool | `True` | 沙箱启用时启动确保桶存在（幂等）。生产建议关掉，改由 IaC 建桶并只授予最小权限。 |
@@ -116,7 +116,22 @@ Redis 故障时的行为由限流那两个字段决定（见下一节），缓�
 | `S3_CONNECT_TIMEOUT` | float | `3.0` | 建连超时（秒，>0）。 |
 | `S3_READ_TIMEOUT` | float | `60.0` | 读写超时（秒，>0），比对话上游宽松：上传几十 MB 是正常操作。 |
 
-对象存储只服务沙箱产物导出。`SANDBOX_ENABLED=false` 时整段配置可以留空，启动也完全跳过对象存储检查（`app/server.py:162`）。
+对象存储服务两件事：沙箱产物导出，以及聊天附件原件（输入框里的图片/文本）。两者都关闭（`SANDBOX_ENABLED=false` 且不用附件）时整段可以留空；启动时的对象存储检查只跟随沙箱开关（`app/server.py:162`），附件上传在未配置时返回 503。
+
+## 聊天附件
+
+| 变量 | 类型 | 默认值 | 说明 |
+| --- | --- | --- | --- |
+| `ATTACHMENT_MAX_BYTES` | int | `10485760` | 单张图片的字节上限（10 MiB，1024–32 MiB）。 |
+| `ATTACHMENT_MAX_TEXT_BYTES` | int | `262144` | 单个文本附件的字节上限（256 KiB）。文本会内联进 prompt，中文 256 KiB 已是约 8 万 token。 |
+| `ATTACHMENT_MAX_PER_MESSAGE` | int | `6` | 单条用户消息最多携带的附件数。 |
+| `ATTACHMENT_MAX_PER_REQUEST` | int | `24` | 整份回放历史最多解析的附件数；历史全量回放，只限单条挡不住总量。 |
+| `ATTACHMENT_MAX_REQUEST_BYTES` | int | `41943040` | 单次请求读取的附件总字节（默认 40 MiB）。附件一次性读入内存，没有这道上限时 24 张 10MB 图片就是 240MB。 |
+| `ATTACHMENT_MAX_TEXT_TOTAL_BYTES` | int | `262144` | 单次请求内联的文本附件总字节（默认 256 KiB）。文本不能降采样，256KB 中文约 8.5 万 token。 |
+| `ATTACHMENT_RATE_LIMIT_PER_MINUTE` | int | `30` | 每用户每分钟的上传次数，0 表示不限制；与对话限流分开计数。 |
+| `ATTACHMENT_MAX_TOTAL_BYTES_PER_USER` | int | `209715200` | 每用户附件总字节配额（默认 200 MiB，下限 10 MiB）。孤儿回收后自动释放。 |
+| `ATTACHMENT_MAX_FILES_PER_USER` | int | `500` | 每用户附件条数上限（10–100000），防大量小文件刷满行数。 |
+| `ATTACHMENT_ORPHAN_RETENTION_HOURS` | int | `24` | 上传后从未被聊天引用的附件保留小时数，超过后由回收循环删除。 |
 
 ## 认证与会话
 

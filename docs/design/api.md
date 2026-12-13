@@ -34,6 +34,20 @@ HttpOnly Cookie 会话。这页给的是接口面的契约与约定：路径、�
 | POST | `/api/chat/title` | Cookie | 账号桶 | 由首条提示词生成会话标题，失败回退截断首行 |
 | POST | `/api/chat` | Cookie | 账号桶 | SSE 流式对话 |
 
+### attachments（`app/api/attachments.py`）
+
+| 方法 | 路径 | 认证 | 说明 |
+| --- | --- | --- | --- |
+| POST | `/api/attachments?filename=…` | Cookie | 请求体是文件原始字节，`Content-Type` 为声明类型；返回 `{id, name, content_type, size, kind}` |
+| GET | `/api/attachments/{id}` | Cookie | 按 `(id, user_id)` 鉴权后代理原件；支持图片与文本预览、`Cache-Control: private` |
+
+上传限制：图片 PNG/JPEG/GIF/WebP ≤ `ATTACHMENT_MAX_BYTES`（默认 10 MB），文本
+txt/md/csv/json/log/yml/yaml/xml/tsv ≤ `ATTACHMENT_MAX_TEXT_BYTES`（默认 256 KB，必须 UTF-8）。
+扩展名与魔数必须一致；SVG/PDF/Office 文档不在白名单。错误：400 文件不合法、409 用户
+附件配额超限（总字节/条数）、413 单文件超限、429 上传过于频繁、503 对象存储不可用。
+附件是用户私有的：所有查询都带 `user_id`，不存在与不属于当前用户都返回 404
+（不区分，避免用 id 探测）。
+
 ### capabilities（`app/api/capabilities.py`）
 
 | 方法 | 路径 | 认证 | 限流 | 说明 |
@@ -164,8 +178,14 @@ X-RateLimit-Reset: 12
 等于让调用方注入系统提示词。`tool_calls` 只允许挂在 assistant 消息上，且不收结果文本：
 工具结果由服务端产生，回放等于允许伪造「删除已成功」。
 
-`content` 可以是字符串或分片数组；非文本分片（`image` / `file`）直接拒绝并说明
-「后端目前只接受纯文本」。静默丢掉更糟：用户以为图片传上去了，模型只看到一句文字。
+`content` 可以是字符串或分片数组；非文本分片（`image` / `file`）直接拒绝——附件不走
+正文，而是走消息上的 `attachments` 字段：`[{id: "<uuid>"}]`，指向
+`POST /api/attachments` 返回的附件 id。文件名、类型、大小以服务端库里的记录为准，
+客户端传不了；服务端按 `(id, user_id)` 校验存在性与归属，图片转成 `BinaryContent`
+交给多模态模型，文本按文件名包成文本块内联。单条消息 ≤6 个、整份历史 ≤24 个。
+
+附件在第二轮及以后由服务端从对象存储重新读取，不要求客户端每轮重发 base64：
+10 MB 图片 base64 后约 13 MB，6 张就会撞穿 32 MB 请求体上限。
 
 ### 同步的请求响应
 

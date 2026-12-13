@@ -153,7 +153,7 @@ local=stdio:/usr/local/bin/my-mcp-server --port 8080
 
 ## 对象存储
 
-只服务沙箱产物：机器销毁前把 workspace 打包导出到这里，再按预签名 URL 提供下载（唯一用法见 `app/services/sandbox/artifacts.py`）。没开沙箱时整段可以留空。
+服务沙箱产物（机器销毁前把 workspace 打包导出，再按预签名 URL 下载，见 `app/services/sandbox/artifacts.py`）与聊天附件原件（见 `app/services/attachments/`）。两者都不用时整段可以留空。
 
 | 变量 | 默认 | 作用 |
 | --- | --- | --- |
@@ -309,6 +309,16 @@ python3 -c 'import secrets; print(secrets.token_urlsafe(48))'
 | `LOG_ACCESS` | 关闭 | 是否输出 uvicorn 访问日志 |
 | `ASSISTANT_NAME` | `Bennett` | 展示给用户的助手名称，同时进 API 标题 |
 | `MAX_REQUEST_BODY_BYTES` | `33554432` | 单个 HTTP 请求体硬上限（32 MB），下限 1024 |
+| `ATTACHMENT_MAX_BYTES` | `10485760` | 单张图片附件上限（10 MB） |
+| `ATTACHMENT_MAX_TEXT_BYTES` | `262144` | 单个文本附件上限（256 KB，必须 UTF-8） |
+| `ATTACHMENT_MAX_PER_MESSAGE` | `6` | 单条消息最多附件数 |
+| `ATTACHMENT_MAX_PER_REQUEST` | `24` | 整份回放历史最多附件数 |
+| `ATTACHMENT_MAX_REQUEST_BYTES` | `41943040` | 单次请求读取的附件总字节（40 MB） |
+| `ATTACHMENT_MAX_TEXT_TOTAL_BYTES` | `262144` | 单次请求内联文本附件的总字节（256 KB） |
+| `ATTACHMENT_RATE_LIMIT_PER_MINUTE` | `30` | 每用户每分钟上传次数（0 = 不限制） |
+| `ATTACHMENT_MAX_TOTAL_BYTES_PER_USER` | `209715200` | 每用户附件总字节配额（200 MB） |
+| `ATTACHMENT_MAX_FILES_PER_USER` | `500` | 每用户附件条数上限 |
+| `ATTACHMENT_ORPHAN_RETENTION_HOURS` | `24` | 从未发送的孤儿附件保留小时数 |
 
 `ENABLE_API_DOCS` 留空 = 自动：`APP_ENV=production` 时关闭，其余环境开启。文档页把端点结构白送给未认证访客，生产默认关掉；确实需要时再显式打开，并挡在内网或反代白名单后面。
 
