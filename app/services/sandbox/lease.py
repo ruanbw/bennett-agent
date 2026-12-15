@@ -663,7 +663,8 @@ async def mark_destroyed(
     artifact_uri: str | None = None,
 ) -> None:
     """`destroying → destroyed`。只允许从 `destroying` 迁移。
-    `reason` 由调用方判定时决定并原样传下来（重算会把归因写错）；`artifact_uri` 可为空。
+    `reason` 由调用方判定时决定并原样传下来（重算会把归因写错）。`artifact_uri` 为空时保留租约上
+    已有的键：`finish_reset` 不导出产物，不能把 export-now / destroy_failed 已落库的键抹掉。
     """
     await session.execute(
         update(SandboxLease)
@@ -674,7 +675,7 @@ async def mark_destroyed(
             # 清掉：留着会让「下次销毁」的 age 门槛拿上一次的时间算，永远判成立。
             destroying_since=None,
             destroy_reason=reason,
-            artifact_uri=artifact_uri,
+            artifact_uri=func.coalesce(artifact_uri, SandboxLease.artifact_uri),
         )
     )
     await session.commit()

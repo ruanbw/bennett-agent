@@ -1221,6 +1221,39 @@ async def test_persisted_artifact_survives_a_retry_after_the_machine_is_gone(rea
     assert reap.destroyed == [("sbx_art2", DESTROY_ERROR, "artifacts/u/x.tar.gz")]
 
 
+async def test_finish_reset_preserves_an_existing_artifact_key(lease_db):
+    """reset 收尾调用 `mark_destroyed(artifact_uri=None)` 不能把已导出的键抹掉。
+
+    `export-now` 在活租约上落了键，随后 reset（或 destroy_failed 带键的重试）走到这里：
+    旧实现无条件 `artifact_uri=None` 覆盖，桶里还有文件却再也签不出下载链接。
+    """
+    user_id = uuid.uuid4()
+    async with lease_db() as session:
+        session.add(
+            SandboxLease(
+                id="sbx_keep_art",
+                user_id=user_id,
+                session_id="sess_keep",
+                provider="fake",
+                provider_ref="fake-1",
+                template="tpl",
+                template_version="1",
+                state=STATE_DESTROYING,
+                artifact_uri="artifacts/u/kept.tar.gz",
+                hard_expires_at=datetime.now(timezone.utc),
+            )
+        )
+        await session.commit()
+
+    await lease_service.finish_reset("sbx_keep_art")
+
+    async with lease_db() as session:
+        row = await session.get(SandboxLease, "sbx_keep_art")
+    assert row is not None
+    assert row.state == STATE_DESTROYED
+    assert row.artifact_uri == "artifacts/u/kept.tar.gz"
+
+
 async def test_destroy_timeout_marks_failed_and_the_loop_continues(reap: ReapHarness, monkeypatch):
     """卡死的 exec/destroy 不能把整轮回收拖住：超时落 destroy_failed，下一台继续。"""
     monkeypatch.setattr(reaper, "REAP_OPERATION_TIMEOUT_SECONDS", 0.01)
