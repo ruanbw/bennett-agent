@@ -85,3 +85,24 @@ export function createQueryClient(): QueryClient {
 }
 
 export const queryClient = createQueryClient()
+
+/**
+ * 给 client 接上写操作的统一错误提示，同时保留查询侧的默认策略。
+ *
+ * `setDefaultOptions` 是整对象替换：只传 `{ mutations }` 会把 createQueryClient
+ * 配的 queries.staleTime / retry 一起抹掉。所以先取出现有 defaults 再合并。
+ */
+export function setMutationErrorHandler(
+  client: QueryClient,
+  onError: (error: unknown) => void
+): void {
+  const defaults = client.getDefaultOptions()
+  client.setDefaultOptions({
+    ...defaults,
+    mutations: {
+      ...defaults.mutations,
+      retry: false,
+      onError,
+    },
+  })
+}

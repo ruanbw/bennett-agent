@@ -4,6 +4,7 @@ import {
   clearQueriesForIdentityChange,
   createQueryClient,
   createUnauthorizedHandler,
+  setMutationErrorHandler,
   setUnauthorizedHandler,
 } from './query-client'
 
@@ -159,5 +160,24 @@ describe('主体变化时清空 query cache', () => {
     )
     // 一直是未登录：没有主体变化，不做无谓清理
     expect(clearQueriesForIdentityChange(client, null, null)).toBe(false)
+  })
+})
+
+describe('启动时接上 mutation 错误提示', () => {
+  it('不抹掉查询默认策略：staleTime 与 401/403/404 不重试仍在', async () => {
+    const client = createQueryClient()
+    const onError = vi.fn()
+
+    // main.tsx 的启动接线：setDefaultOptions 只传 mutations 会把整份默认值换掉
+    setMutationErrorHandler(client, onError)
+
+    const defaults = client.getDefaultOptions()
+    expect(defaults.queries?.staleTime).toBe(15_000)
+    expect(defaults.mutations?.retry).toBe(false)
+    expect(defaults.mutations?.onError).toBe(onError)
+
+    // retry 逻辑同样保留：404 不重试，500 仍重试一次
+    expect(await failWith(404, client)).toBe(1)
+    expect(await failWith(500, client)).toBe(2)
   })
 })

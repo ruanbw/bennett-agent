@@ -10,6 +10,7 @@ import { describeFailure } from './lib/admin'
 import {
   createUnauthorizedHandler,
   queryClient,
+  setMutationErrorHandler,
   setUnauthorizedHandler,
 } from './lib/query-client'
 // Generated Routes
@@ -41,11 +42,8 @@ setUnauthorizedHandler(
 
 // 写操作的失败统一走 toast。后端已经写了中文业务说明（`AdminApiError.message`），
 // 没有状态码也没有 detail 的网络故障才走兜底文案。
-queryClient.setDefaultOptions({
-  mutations: {
-    retry: false,
-    onError: (error) => toast.error(describeFailure(error)),
-  },
+setMutationErrorHandler(queryClient, (error) => {
+  toast.error(describeFailure(error))
 })
 
 // Register the router instance for type safety
