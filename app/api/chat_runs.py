@@ -283,8 +283,9 @@ async def follow_run_events(
     seq 当游标即可「不重不丢」（重复投递由客户端按 `seq <= last_seen` 丢弃，设计 §4.2）。
 
     游标过期回 410 + `code=run_events_expired`：游标大于当前 List 长度（日志已被保留期淘汰
-    或 run 刚被清理）、或 List 已空而运行态行上 `last_seq` 大于 0。客户端对 410 的动作是放弃
-    事件回放，改读快照 + sync 拉终态消息，不要重试同一个游标。
+    或 run 刚被清理）、或 List 已空而行上 `last_seq` 大于 0（不分终态/等待态：日志没了就是
+    没了，空流 200 会假装「还没有事件」）。客户端对 410 的动作是放弃事件回放，改读快照 +
+    sync 拉终态消息，不要重试同一个游标。
     """
     _require_enabled()
     snapshot = await _get_owned_or_404(run_id, user.id)
@@ -293,9 +294,7 @@ async def follow_run_events(
     except Exception:  # noqa: BLE001 - 事件面读不到就503，不要假装空流（设计 §6.4 失败关闭）
         warn_throttled("chat_run_event_store", f"run {run_id} 续看读取 List 长度失败")
         raise HTTPException(status_code=503, detail="事件日志暂不可用，请稍后重试") from None
-    expired = after_seq > length or (
-        length == 0 and snapshot.last_seq > 0 and snapshot.state in CHAT_RUN_TERMINAL_STATES
-    )
+    expired = after_seq > length or (length == 0 and snapshot.last_seq > 0)
     if expired:
         return JSONResponse(
             status_code=410,

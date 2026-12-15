@@ -892,6 +892,27 @@ async def test_follow_after_seq_beyond_log_returns_410(db_factory, monkeypatch):
     assert response2.status_code == 410
 
 
+async def test_follow_paused_run_with_empty_event_log_returns_410(db_factory):
+    """非终态（paused）run 的 List 已空但 last_seq > 0：同样 410，不能回空流 200。
+
+    旧谓词只在终态才把「空日志 + last_seq>0」判过期；暂停/等待审批的行会被当成「还没
+    有事件」返回一条空 200 流，客户端永远等不到回放。
+    """
+    user_id = uuid.uuid4()
+    await _seed_user(db_factory, user_id)
+    run_id = await _seed_run_row(db_factory, user_id, "paused")
+    async with db_factory() as session:
+        from sqlalchemy import update
+
+        await session.execute(update(ChatRun).where(ChatRun.id == run_id).values(last_seq=3))
+        await session.commit()
+    assert await runs.events_length(run_id) == 0
+
+    response = await chat_runs_api.follow_run_events(run_id, after_seq=0, user=_user(user_id))
+    assert response.status_code == 410
+    assert json.loads(response.body)["code"] == "run_events_expired"
+
+
 async def test_follow_connection_cap(db_factory, monkeypatch):
     """单 run 续看连接数上限：占满后再开一条回 429（设计 §5.1，先此口径）。"""
     monkeypatch.setattr(settings, "chat_background_run_max_followers", 2)
