@@ -672,8 +672,11 @@ async def test_delete_own_attachment_frees_quota(monkeypatch: pytest.MonkeyPatch
     monkeypatch.setattr(app_settings, "attachment_max_total_bytes_per_user", 800)
 
     # 删前条数已满（2 >= 2）：配额拒绝。
-    with pytest.raises(attachment_service.AttachmentQuotaExceeded):
+    with pytest.raises(attachment_service.AttachmentQuotaExceeded) as quota_error:
         await attachment_service._enforce_quota(session, user_id, 1)  # type: ignore[arg-type]
+    # 已使用附件不能删除，配额文案不能继续叫用户「删除不再需要的附件」。
+    assert "已被对话引用的附件不能删除" in str(quota_error.value)
+    assert "尚未使用" in str(quota_error.value)
     before_count = len(session.rows)
     before_total = sum(row.size_bytes for row in session.rows)
 
@@ -724,6 +727,61 @@ async def test_delete_missing_attachment_returns_none(monkeypatch: pytest.Monkey
 
     assert result is None
     assert session.rows == []
+    assert session.deleted == []
+    assert session.commits == 0
+    assert store.deleted == []
+
+
+async def test_delete_used_attachment_is_rejected(monkeypatch: pytest.MonkeyPatch) -> None:
+    """已被聊天引用的附件不能删：删了之后历史消息每轮都会因「附件不存在」永久失败。"""
+    from datetime import datetime, timezone
+
+    from app.services.attachments import service as attachment_service
+
+    user_id = uuid.uuid4()
+    row = _attachment_row(user_id)
+    row.used_at = datetime.now(timezone.utc)
+    session = _DeleteFakeSession([row])
+    store = _FakeStore()
+    store.objects = {row.storage_key: b"data"}
+    monkeypatch.setattr(attachment_service, "get_object_store", lambda: store)
+
+    with pytest.raises(attachment_service.AttachmentInUseError, match="已被对话引用"):
+        await attachment_service.delete_attachment(session, user_id=user_id, attachment_id=row.id)  # type: ignore[arg-type]
+
+    assert session.rows == [row]
+    assert session.deleted == []
+    assert session.commits == 0
+    assert store.deleted == []
+    assert store.objects[row.storage_key] == b"data"
+
+
+async def test_delete_attachment_endpoint_rejects_used_attachment_with_409(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from datetime import datetime, timezone
+    from types import SimpleNamespace
+
+    from fastapi import HTTPException
+
+    from app.api import attachments as api_module
+    from app.services.attachments import service as attachment_service
+
+    user_id = uuid.uuid4()
+    used = _attachment_row(user_id)
+    used.used_at = datetime.now(timezone.utc)
+    session = _DeleteFakeSession([used])
+    store = _FakeStore()
+    store.objects = {used.storage_key: b"data"}
+    monkeypatch.setattr(attachment_service, "get_object_store", lambda: store)
+    user = SimpleNamespace(id=user_id)
+
+    with pytest.raises(HTTPException) as excinfo:
+        await api_module.delete_attachment(used.id, user=user, session=session)  # type: ignore[arg-type]
+
+    assert excinfo.value.status_code == 409
+    assert "已被对话引用" in str(excinfo.value.detail)
+    assert used in session.rows
     assert session.deleted == []
     assert session.commits == 0
     assert store.deleted == []

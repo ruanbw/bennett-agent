@@ -262,7 +262,7 @@ X-RateLimit-Reset: 12
 | --- | --- | --- | --- | --- | --- |
 | POST | `/api/attachments?filename=...` | Cookie | 附件桶 | 原始字节 → 201 `AttachmentRead` | 请求体就是文件本身（不是 multipart）；`filename` 是必填查询参数（1..300 字符），只用于展示与判定类型；成功回 201 与附件元数据 |
 | GET | `/api/attachments/{attachment_id}` | Cookie | 无 | — → 文件字节 | 按 `(id, user_id)` 查；`Content-Disposition: inline`、`Cache-Control: private, max-age=3600`、`X-Content-Type-Options: nosniff`；不存在与不属于自己统一 404 |
-| DELETE | `/api/attachments/{attachment_id}` | Cookie | 无 | — → 204 | 删除元数据行并尽力删除对象；对象删除失败只记 warning，仍回 204；不存在与不属于自己统一 404 |
+| DELETE | `/api/attachments/{attachment_id}` | Cookie | 无 | — → 204 | 只删未被聊天引用过的附件（`used_at` 为空）：删除元数据行并尽力删除对象；对象删除失败只记 warning，仍回 204；已被引用回 409，不存在与不属于自己统一 404 |
 
 请求头的 `Content-Type` 不参与判定：真正的类别由服务端按扩展名 + 魔数判定。图片只收 PNG/JPEG/GIF/WebP，
 文本收白名单扩展名且必须是 UTF-8。单文件上限图片默认 10 MB（`ATTACHMENT_MAX_BYTES`）、文本默认 256 KB
@@ -273,7 +273,7 @@ X-RateLimit-Reset: 12
 附件是用户私有的：三个端点都在 `current_active_user` 之下，所有查询都带 `user_id`，管理员也读不到别人的附件。
 
 错误：400 文件不合法（类型不支持、扩展名与内容不符、文本不是 UTF-8、空文件），404 附件不存在或不属于当前用户
-（下载时对象已从桶里丢失也是 404），409 用户附件配额超限（总字节或条数），413 单文件超限，503 对象存储未配置或不可用。
+（下载时对象已从桶里丢失也是 404），409 用户附件配额超限（总字节或条数）或删除已被对话引用的附件，413 单文件超限，503 对象存储未配置或不可用。
 
 ### `AttachmentRead`
 

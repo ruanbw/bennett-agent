@@ -1,6 +1,7 @@
 """聊天附件服务：上传落对象存储、按 id 解析、供聊天转换读取。"""
 
 from app.services.attachments.service import (
+    AttachmentInUseError,
     AttachmentQuotaExceeded,
     AttachmentTooLarge,
     ResolvedAttachment,
@@ -23,6 +24,7 @@ from app.services.attachments.validators import (
 __all__ = [
     "KIND_IMAGE",
     "KIND_TEXT",
+    "AttachmentInUseError",
     "AttachmentQuotaExceeded",
     "AttachmentTooLarge",
     "AttachmentValidationError",

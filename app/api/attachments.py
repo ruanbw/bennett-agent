@@ -15,6 +15,7 @@
 
 - 400：文件本身不合法（类型、编码、空文件）——用户改文件即可；
 - 404：附件不存在，或不属于当前用户（不区分两者，避免探测）；
+- 409：上传配额超限，或要删除的附件已被对话引用（删了会让历史消息永久失败）；
 - 413：超过单文件上限；
 - 503：对象存储不可用——运维问题，不是用户的错。
 """
@@ -34,6 +35,7 @@ from app.config import settings
 from app.db import User, get_async_session
 from app.services.attachments import (
     KIND_IMAGE,
+    AttachmentInUseError,
     AttachmentQuotaExceeded,
     AttachmentTooLarge,
     AttachmentValidationError,
@@ -217,12 +219,17 @@ async def delete_attachment(
     user: User = Depends(current_active_user),  # noqa: B008
     session: AsyncSession = Depends(get_async_session),  # noqa: B008
 ) -> Response:
-    """删除附件并释放配额。
+    """删除一条尚未使用的附件并释放配额。
 
     不存在与不属于当前用户一律 404（同下载端点，避免用 id 探测别人的附件）。
+    已被对话引用（`used_at` 非空）的附件回 409：历史消息还按 id 回放它，删掉后
+    每一轮都会因「附件不存在」失败。404 与 409 的区分不变：先按归属取行，再判引用。
     对象删除失败只在服务层记 warning，不影响 204：行已经删掉，桶里至多留孤儿对象。
     """
-    deleted = await delete_attachment_record(session, user_id=user.id, attachment_id=attachment_id)
+    try:
+        deleted = await delete_attachment_record(session, user_id=user.id, attachment_id=attachment_id)
+    except AttachmentInUseError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
     if deleted is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="附件不存在")
     return Response(status_code=status.HTTP_204_NO_CONTENT)

@@ -56,7 +56,8 @@ description: 按来源分组的错误目录：触发条件、状态码、错误�
 | 请求体超过 `MAX_REQUEST_BODY_BYTES` | 413 | `请求体过大，已拒绝` | 分批发送；附件单个上传，不要塞进聊天请求体 | `app/middleware.py:35-47`、`app/middleware.py:50-98` |
 | 单个附件超过图片/文本上限 | 413 | `文件超过上限 …` / `图片超过上限 …` | 压缩图片或拆分文本后再上传 | `app/services/attachments/service.py:104-111`、`app/api/attachments.py:112-135` |
 | 附件类型不支持 / 内容与扩展名不符 / 文本不是 UTF-8 | 400 | 具体到文件类型的说明 | 换 PNG/JPEG/GIF/WebP 图片或 UTF-8 文本 | `app/services/attachments/validators.py:116-183`、`app/api/attachments.py:138-139` |
-| 附件总容量或条数超配额 | 409 | `附件数量已达上限（500 个）…` / `附件总容量已达上限（200 MB）…` | 删除不再需要的附件，或调高配额 | `app/services/attachments/service.py:166-186`、`app/api/attachments.py:136-137` |
+| 附件总容量或条数超配额 | 409 | `附件数量已达上限（500 个）…` / `附件总容量已达上限（200 MB）…` | 删除尚未使用的附件，或调高配额 | `app/services/attachments/service.py:166-186`、`app/api/attachments.py:136-137` |
+| 删除已被对话引用的附件 | 409 | `该附件已被对话引用，不能删除…` | 保留该附件（历史消息还会回放它）；删除尚未使用的附件或调高配额 | `app/services/attachments/service.py:271-300`、`app/api/attachments.py:215-245` |
 | 附件不存在、不属于当前用户，或对象已丢失 | 404 | `附件不存在` / `附件不存在或已失效，请重新上传。` | 刷新列表或重新上传；不要复用别人的附件 id | `app/api/attachments.py:175-189`、`app/api/attachments.py:225-227` |
 | 对象存储未配置或不可用 | 503 | `附件存储暂不可用…` | 查对象存储配置与服务健康 | `app/api/attachments.py:140-151`、`app/api/attachments.py:190-195` |
 | 请求体不满足 Pydantic 模型（含历史顺序、长度、审批形状） | 422 | `detail` 是逐字段数组（`loc` / `msg` / `type`） | 按 `loc` 指到的字段改请求 | `app/schemas/chat.py` |

@@ -46,14 +46,14 @@ HttpOnly Cookie 会话。这页给的是接口面的契约与约定：路径、�
 | --- | --- | --- | --- |
 | POST | `/api/attachments?filename=…` | Cookie | 请求体是文件原始字节，`Content-Type` 为声明类型；返回 `{id, name, content_type, size, kind}` |
 | GET | `/api/attachments/{id}` | Cookie | 按 `(id, user_id)` 鉴权后代理原件；支持图片与文本预览、`Cache-Control: private` |
-| DELETE | `/api/attachments/{id}` | Cookie | 删除自己的附件并释放配额；不存在与不属于自己统一 404，对象删除失败仍回 204 |
+| DELETE | `/api/attachments/{id}` | Cookie | 删除自己尚未被聊天引用的附件并释放配额；已被引用回 409，不存在与不属于自己统一 404，对象删除失败仍回 204 |
 
 上传限制：图片 PNG/JPEG/GIF/WebP ≤ `ATTACHMENT_MAX_BYTES`（默认 10 MB），文本
 txt/md/markdown/csv/json/log/yml/yaml/xml/tsv/py/ts/tsx/js/jsx/mjs/cjs/go/rs/java/c/h/
 cpp/cc/hpp/cs/rb/php/swift/kt/kts/scala/sql/sh/bash/zsh/toml/ini/cfg/conf/vue
 ≤ `ATTACHMENT_MAX_TEXT_BYTES`（默认 256 KB，必须 UTF-8）。
 扩展名与魔数必须一致；SVG/PDF/Office 文档不在白名单。错误：400 文件不合法、409 用户
-附件配额超限（总字节/条数）、413 单文件超限、429 上传过于频繁、503 对象存储不可用。
+附件配额超限（总字节/条数）或删除已被对话引用的附件、413 单文件超限、429 上传过于频繁、503 对象存储不可用。
 附件是用户私有的：所有查询都带 `user_id`，不存在与不属于当前用户都返回 404
 （不区分，避免用 id 探测）。
 

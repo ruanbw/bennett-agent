@@ -64,6 +64,10 @@ class AttachmentQuotaExceeded(AttachmentValidationError):
     """用户的附件总量 / 条数超出配额。"""
 
 
+class AttachmentInUseError(ValueError):
+    """附件已被对话引用过，不能删除：删掉会让引用它的历史消息永久无法发送。"""
+
+
 @dataclass(frozen=True)
 class ResolvedAttachment:
     """一条可直接交给模型 / 拼进 prompt 的附件。"""
@@ -179,11 +183,15 @@ async def _enforce_quota(session: AsyncSession, user_id: uuid.UUID, incoming_siz
     ).one()
     if int(count) >= settings.attachment_max_files_per_user:
         raise AttachmentQuotaExceeded(
-            f"附件数量已达上限（{settings.attachment_max_files_per_user} 个），请删除不再需要的附件后再上传。"
+            f"附件数量已达上限（{settings.attachment_max_files_per_user} 个）。"
+            "已被对话引用的附件不能删除；请删除尚未使用的附件，或联系管理员调高配额。"
         )
     total_mb = settings.attachment_max_total_bytes_per_user / (1024 * 1024)
     if int(total) + incoming_size > settings.attachment_max_total_bytes_per_user:
-        raise AttachmentQuotaExceeded(f"附件总容量已达上限（{total_mb:.0f} MB），请删除不再需要的文件。")
+        raise AttachmentQuotaExceeded(
+            f"附件总容量已达上限（{total_mb:.0f} MB）。"
+            "已被对话引用的附件不能删除；请删除尚未使用的附件，或联系管理员调高配额。"
+        )
 
 
 async def _spool_to_temp(chunks: AsyncIterator[bytes]) -> tuple[str, int, bytes]:
@@ -271,9 +279,11 @@ async def get_attachment(session: AsyncSession, user_id: uuid.UUID, attachment_i
 async def delete_attachment(
     session: AsyncSession, *, user_id: uuid.UUID, attachment_id: uuid.UUID
 ) -> Attachment | None:
-    """删除用户自己的一条附件，释放配额；不存在或不属于当前用户都返回 `None`。
+    """删除用户自己的一条**未使用**附件，释放配额；不存在或不属于当前用户都返回 `None`。
 
     按 `(id, user_id)` 双条件取行（同 `get_attachment`），不区分「不存在」与「不是你的」。
+    已被聊天引用过（`used_at` 非空）的附件拒绝删除：历史消息还会按 id 回放它，
+    删了之后每一轮都会因「附件不存在」失败，是一条永久死路。抛 `AttachmentInUseError`。
     删除顺序与孤儿回收（`db/maintenance.py:cleanup_unused_attachments`）一致：先删行并
     提交，再删对象——对象删除失败只记 warning 留下孤儿对象，不能让已成功的删除失败。
     返回被删行；行在 commit 后已过期，调用方只应判 `None` 与否，不要再读其属性。
@@ -281,6 +291,10 @@ async def delete_attachment(
     record = await get_attachment(session, user_id, attachment_id)
     if record is None:
         return None
+    if record.used_at is not None:
+        raise AttachmentInUseError(
+            "该附件已被对话引用，不能删除：删除会让引用它的历史消息永久无法发送。如要释放配额，请删除尚未使用的附件。"
+        )
     storage_key = record.storage_key
     await session.delete(record)
     await session.commit()
