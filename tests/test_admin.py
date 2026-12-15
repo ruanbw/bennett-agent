@@ -460,6 +460,34 @@ async def test_admin_update_provider_passes_explicit_empty_extra_headers_through
     assert provider.extra_headers == {}
 
 
+def test_provider_read_exposes_extra_headers_for_edit_round_trip():
+    """响应模型必须带出既有固定请求头：前端看不到它，编辑 Base URL 时就无从重供，
+    带 `anthropic-version` 的 Anthropic 预设会被换地址守卫一律 400 拒掉。"""
+    import uuid
+    from datetime import datetime, timezone
+    from types import SimpleNamespace
+
+    from app.api import admin as admin_api
+
+    provider = SimpleNamespace(
+        id=uuid.uuid4(),
+        name="Anthropic",
+        slug="anthropic",
+        base_url=_OLD_BASE_URL,
+        api_key="sk-old",
+        enabled=True,
+        models=[],
+        created_at=datetime.now(timezone.utc),
+        auth_style="x-api-key",
+        preset_key="anthropic",
+        extra_headers={"anthropic-version": "2023-06-01"},
+    )
+
+    read = admin_api._provider_read(provider)
+
+    assert read.extra_headers == {"anthropic-version": "2023-06-01"}
+
+
 # ---------------------------------------------------------------------
 # 用户搜索：LIKE 元字符按字面匹配
 # ---------------------------------------------------------------------

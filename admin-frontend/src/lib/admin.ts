@@ -27,6 +27,8 @@ export interface AdminProvider {
   auth_style: string
   /** 创建时使用的内置预设 key；自定义添加为 null。 */
   preset_key: string | null
+  /** 固定请求头（如 Anthropic 的 anthropic-version）。可选：老后端不返回时按空对象处理。 */
+  extra_headers?: Record<string, string>
 }
 
 export interface AdminModel {
@@ -374,6 +376,7 @@ export interface ProviderPayload {
   base_url?: string
   api_key?: string
   enabled?: boolean
+  extra_headers?: Record<string, string>
   /** 仅创建时有意义：从内置厂商预设一键创建，后端据此带入认证方式与固定头。 */
   preset_key?: string
 }
@@ -394,6 +397,8 @@ export interface ProviderDraft {
   enabled: boolean
   /** 编辑时显式清空已保存的密钥。 */
   clearApiKey: boolean
+  /** 已保存的固定请求头：编辑时从 AdminProvider.extra_headers 回填并原样回传。 */
+  extraHeaders?: Record<string, string>
 }
 
 /** 是否走厂商预设：`custom` 与「还没选」的空串都算自定义地址。 */
@@ -409,6 +414,11 @@ export function buildProviderPayload(
     name: draft.name.trim(),
     enabled: draft.enabled,
   }
+  // 编辑时把已保存的固定请求头原样回传：换 Base URL 的凭据表态守卫要求对既有
+  // extra_headers 重供或显式清空，前端不回传就会被 400 拒掉（Anthropic 预设就带
+  // anthropic-version）。创建时不发：空对象会覆盖后端预设带入的固定头。
+  if (Object.keys(draft.extraHeaders ?? {}).length > 0)
+    payload.extra_headers = draft.extraHeaders
 
   const apiKey = draft.apiKey.trim()
   if (mode === 'create') {

@@ -146,6 +146,9 @@ class ProviderRead(BaseModel):
     auth_style: str = "bearer"
     #: 创建时使用的内置预设 key；自定义添加为 None。
     preset_key: str | None = None
+    #: 固定请求头。编辑时应原样回传：换 Base URL 的凭据表态守卫要求对既有 extra_headers
+    #: 给出新值或显式 {}，没有这个字段前端就无从得知要回传什么。
+    extra_headers: dict[str, str] = Field(default_factory=dict)
 
 
 class ProviderPresetRead(BaseModel):

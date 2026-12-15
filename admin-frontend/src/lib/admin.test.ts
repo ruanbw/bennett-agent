@@ -313,6 +313,22 @@ describe('buildProviderPayload', () => {
     expect(payload.enabled).toBe(false)
   })
 
+  it('编辑时把已保存的 extra_headers 原样回传（换 Base URL 的凭据表态守卫需要）', () => {
+    const extraHeaders = { 'anthropic-version': '2023-06-01' }
+    const payload = buildProviderPayload(
+      draft({ baseUrl: 'https://new.example.com/v1', extraHeaders }),
+      'edit'
+    )
+
+    expect(payload.extra_headers).toEqual(extraHeaders)
+  })
+
+  it('没有 extra_headers 时不发该字段（创建时不能拿空对象覆盖预设的固定头）', () => {
+    expect(buildProviderPayload(draft(), 'create')).not.toHaveProperty(
+      'extra_headers'
+    )
+  })
+
   it('创建时选了预设就带 preset_key；地址留空则整个字段不发', () => {
     const payload = buildProviderPayload(
       draft({ presetKey: 'deepseek', name: '  DeepSeek  ', baseUrl: '  ' }),

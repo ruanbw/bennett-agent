@@ -106,6 +106,7 @@ def _provider_read(provider) -> ProviderRead:  # noqa: ANN001 - ORM 对象，避
         created_at=provider.created_at,
         auth_style=provider.auth_style,
         preset_key=provider.preset_key,
+        extra_headers=provider.extra_headers,
     )
 
 

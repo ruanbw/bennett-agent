@@ -50,6 +50,8 @@ export const providerDraftSchema = z
       ),
     enabled: z.boolean(),
     clearApiKey: z.boolean(),
+    // 已保存的固定请求头（编辑时从 AdminProvider 回填）；可选以兼容没有该字段的旧响应。
+    extraHeaders: z.record(z.string(), z.string()).optional(),
   })
   .superRefine((draft, ctx) => {
     const usingPreset = draft.presetKey !== 'custom' && draft.presetKey !== ''

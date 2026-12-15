@@ -72,6 +72,9 @@ function draftFromProvider(provider: AdminProvider | null): ProviderFormValues {
     apiKey: '',
     enabled: provider?.enabled ?? true,
     clearApiKey: false,
+    // 固定请求头随提供商保存（如 Anthropic 的 anthropic-version）：编辑时原样回填，
+    // `buildProviderPayload` 才能把它回传给换地址的凭据表态守卫。
+    extraHeaders: provider?.extra_headers ?? {},
   }
 }
 
