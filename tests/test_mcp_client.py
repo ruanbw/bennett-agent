@@ -1201,6 +1201,36 @@ async def test_tools_with_names_the_upstream_rejects_are_dropped(name):
     assert reported and name in reported[0]
 
 
+@pytest.mark.parametrize("name", ["read.file", "x" * 60], ids=["dot", "overlong"])
+async def test_discovery_omits_tool_names_the_runtime_would_drop(name, monkeypatch):
+    """发现侧也必须走同一条上游工具名判据：运行期会静默丢掉的名字不能进提示词/能力探针。"""
+
+    async def allow_all(_url: str) -> None:
+        return None
+
+    monkeypatch.setattr(mcp_client, "reject_unsafe_target", allow_all)
+
+    registry = McpRegistry(configs=[McpServerConfig(name="demo", url="https://demo.example/mcp")])
+    registry._toolsets = [
+        mcp_client.McpToolsetBinding(
+            config=registry.configs[0],
+            raw=_StubToolset([]),
+            exposed=_StubToolset([]),
+        )
+    ]
+
+    async def fake_list(_toolset):
+        return [(name, "bad"), ("echo", "Echo")]
+
+    monkeypatch.setattr(mcp_client, "_list_server_tools", fake_list)
+
+    tools = await registry.discover()
+
+    assert [info.name for info in tools] == ["echo"]
+    assert registry.qualified_names() == {"demo__echo"}
+    assert "不符合上游约束" in (registry.discovery_error or "")
+
+
 async def test_runtime_failure_is_reported_into_discovery_error(monkeypatch):
     """装配时要把上报回调接进容错层：否则运行期故障只留在日志里，
     能力探针还报「一切正常」，而用户看到的是工具一个个少掉。"""

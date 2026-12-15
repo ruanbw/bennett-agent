@@ -57,6 +57,16 @@ MAX_MCP_BINARY_BYTES = 1024 * 1024
 #: 「模型不可用」）。用 `fullmatch`：`match` 会让 70 字符的名字在前面 64 个字符上匹配成功。
 _UPSTREAM_TOOL_NAME = re.compile(r"[A-Za-z0-9_-]{1,64}")
 
+
+def _is_upstream_tool_name(name: str) -> bool:
+    """工具名（带 server 前缀的完整名）是否满足上游 function name 的硬约束。
+
+    发现与运行期过滤必须共用这一条判据：发现侧不筛，系统提示词与能力探针就会列出
+    一个永远挂不上、也调不到的工具。
+    """
+    return _UPSTREAM_TOOL_NAME.fullmatch(name) is not None
+
+
 #: 外部内容定界符。MCP 与 `tavily_search` **共用这一份**：两处各写一句措辞不同的话，模型看到的是
 #: 两套边界，而改一处忘另一处必然漂移。正文里原样出现这个串时会由 `neutralize_untrusted_markers`
 #: 中和——否则内容可以自己伪造一个「新的开头」，让模型分不清哪段是资料、哪段是边界。
@@ -348,7 +358,7 @@ class RiskAnnotatingToolset(WrapperToolset[None]):
         tools = await super().get_tools(ctx)
         accepted: dict[str, ToolsetTool[None]] = {}
         for name, tool in tools.items():
-            if not _UPSTREAM_TOOL_NAME.fullmatch(name):
+            if not _is_upstream_tool_name(name):
                 # 不改名：静默改名会让模型看到的工具名与 server 的文档对不上，排障时以为工具没接上。
                 logger.warning(
                     "MCP 工具 %s 的名字不符合上游约束（[A-Za-z0-9_-]、≤ 64），已丢弃：越界名会让整份 tools 数组被拒",
@@ -1076,16 +1086,28 @@ class McpRegistry:
         except Exception:  # noqa: BLE001 - 单个 server 失败不中断全部
             logger.warning("MCP server %s 工具发现失败", config.name, exc_info=True)
             return [], DISCOVERY_FAILURE_CATEGORY
-        return [
-            McpToolInfo(
-                server=config.name,
-                name=name,
-                qualified_name=f"{config.name}{NAME_SEPARATOR}{name}",
-                description=description,
-                risk_level=config.risk_level,
+        found: list[McpToolInfo] = []
+        for name, description in tools:
+            qualified_name = f"{config.name}{NAME_SEPARATOR}{name}"
+            if not _is_upstream_tool_name(qualified_name):
+                # 与 `RiskAnnotatingToolset.get_tools` 同一判据：运行期会被丢掉的名字，
+                # 发现结果里也不能报，否则提示词与能力探针会列出一个永远调不到的工具。
+                logger.warning(
+                    "MCP 工具 %s 的名字不符合上游约束（[A-Za-z0-9_-]、≤ 64），已丢弃：越界名会让整份 tools 数组被拒",
+                    qualified_name,
+                )
+                self._note_runtime_failure(config.name, f"工具名 {qualified_name} 不符合上游约束，已丢弃")
+                continue
+            found.append(
+                McpToolInfo(
+                    server=config.name,
+                    name=name,
+                    qualified_name=qualified_name,
+                    description=description,
+                    risk_level=config.risk_level,
+                )
             )
-            for name, description in tools
-        ], None
+        return found, None
 
     @property
     def discovery_error(self) -> str | None:
