@@ -259,6 +259,8 @@ class UserManager(UUIDIDMixin, BaseUserManager[User, uuid.UUID]):
             self._log_login_failure(credentials.username, reason="unknown_email")
             return None
 
+        await self.raise_if_account_failure_limit_reached(user)
+
         verified, updated_password_hash = await anyio.to_thread.run_sync(
             self.password_helper.verify_and_update,
             credentials.password,
@@ -289,14 +291,41 @@ class UserManager(UUIDIDMixin, BaseUserManager[User, uuid.UUID]):
         logger.warning("登录失败: email_hash=%s reason=%s", cls._email_digest(email), reason)
         metrics.increment(AUTH_LOGIN_FAILURES_TOTAL, reason=reason)
 
+    async def raise_if_account_failure_limit_reached(
+        self, user: User, *, status_code: int = status.HTTP_400_BAD_REQUEST
+    ) -> None:
+        """验密前查账号失败桶：已打满就按统一的凭据错误响应直接拒绝，不再调用校验。
+
+        原先只在验证失败后才查桶：打满之后的猜测仍会跑一次 Argon2（TOTP 同理），
+        「上限」只是多写一行日志。这里在跑哈希/验证码之前先看桶——打满后连正确密码/
+        验证码也不再接受。响应形状与普通凭据错误完全一致（密码 400 / 第二步 401，
+        都是 LOGIN_BAD_CREDENTIALS，不返回 429——否则「第 N 次变 429」就是存在性信号）。
+        `apeek` 只读不记：桶仍只由失败计数填充，成功登录不消耗配额。
+        """
+        if settings.account_login_failure_limit_per_hour <= 0:
+            return
+        allowed, retry_after = await get_account_failure_limiter().apeek(f"account:{user.id}")
+        if allowed:
+            return
+        # 与 `_enforce_account_failure_limit` 同一条附加标记：看板按 reason 分开看，
+        # 把三个 reason 相加不等于失败次数。
+        self._log_login_failure(user.email, reason="account_locked")
+        logger.info(
+            "账号失败次数已达上限，验密前直接按普通凭据错误返回（retry_after=%.0fs，避免邮箱枚举）",
+            retry_after,
+        )
+        raise HTTPException(status_code=status_code, detail=ErrorCode.LOGIN_BAD_CREDENTIALS)
+
     async def _enforce_account_failure_limit(self, user: User) -> None:
-        """账号维度的失败上限：超了就让这次失败变成 400（ASVS 2.2.1）。
+        """记一次账号失败并执行上限：超限后该账号的后续尝试一律按 400 拒绝（ASVS 2.2.1）。
 
         按 IP 的桶（`app/api/rate_limit.py:enforce_auth_rate_limit`）换个出口即绕过，分布式
         凭据填充只能按账号拦；默认 20/小时，比 ASVS 的 100/小时更严。
-        只在**失败**分支计数，所以正确密码永远能登录，被锁的只是「继续猜」——合法用户不会被
-        锁在门外，这也是这里不需要「成功即清零」的原因（限流器没有单键删除接口，整片
-        `reset()` 反而给了攻击者「登录自己的账号来解锁目标账号」的能力）。
+        桶只在这里（验证失败后）`acheck` 记数；打满后 `authenticate` 在 `verify_and_update`
+        之前就由 `raise_if_account_failure_limit_reached` 拒绝，不再跑 Argon2。所以这是
+        真的上限：打满后正确密码也进不来——「正确密码永远能登录」与封顶本身不相容。
+        成功登录不清零（限流器没有单键删除接口，整片 `reset()` 反而给了攻击者「登录自己
+        的账号来解锁目标账号」的能力）。
 
         响应必须与「邮箱不存在」完全一致：未知邮箱永远是 400 LOGIN_BAD_CREDENTIALS，
         而锁定分支若回 429，攻击者对同一邮箱发满额度就能判定它是否注册（存在性枚举）。
@@ -327,14 +356,16 @@ class UserManager(UUIDIDMixin, BaseUserManager[User, uuid.UUID]):
         理由：验证码只有一百万种可能（六位数字），且半程令牌只证明「密码对了」——不计数的话，
         只要拿到密码就能在一个小时里无限试验证码（IP 桶换出口即绕过那个量级的问题）。
         共用 `account:{user.id}` 桶后，密码猜测与验证码猜测加起来才封顶在
-        `ACCOUNT_LOGIN_FAILURE_LIMIT_PER_HOUR`（默认 20/小时），且只在失败分支计数，
-        正确密码/验证码永远能过（同 `_enforce_account_failure_limit` 的既有语义）。
+        `ACCOUNT_LOGIN_FAILURE_LIMIT_PER_HOUR`（默认 20/小时）。桶只在失败分支计数
+        （这里 `acheck`）；打满后 `mfa_verify` 在调用 `verify_totp_code` 之前就由
+        `raise_if_account_failure_limit_reached(..., status_code=401)` 拒绝，不再验码——
+        上限是真的上限，打满后正确验证码同样被挡。
         第一步成功不清零、第二步成功也不清零——计数器本就没有为这两个端点写「成功即清」，
         既有设计的理由（整片 reset 会被拿来解锁别人）对两个步骤同样成立。
 
         与 `_enforce_account_failure_limit` 的区别只有响应：这里不抛 400——第二步的失败契约是
         统一 401（码错与令牌失效不可区分），锁定的信号只进日志/指标，不进响应；计数本身
-        （调同一桶的 `acheck` 并在打满那次多记一条 `account_locked`）与密码分支逐项一致。
+        （调同一桶的 `acheck`）与密码分支逐项一致。
         `ACCOUNT_LOGIN_FAILURE_LIMIT_PER_HOUR=0` 时只留痕不计数，与密码分支同口径。
         """
         self._log_login_failure(user.email, reason="mfa_wrong_code")

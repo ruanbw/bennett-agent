@@ -476,11 +476,42 @@ async def test_mfa_failures_count_into_the_shared_account_bucket(_account_bucket
             )
         assert excinfo.value.status_code == 401  # 满格那次也不变样：锁定信号不进第二步响应
 
-    # 第一次成功的密码不会被桶挡住（只在失败分支计数）——改用失败密码验证同桶打满
+    # 桶已满：密码分支在验密前就被同一桶的 pre-check 挡住（正确密码也一样），同形 400。
     manager.password_helper.valid = False  # type: ignore[attr-defined]
     with pytest.raises(HTTPException) as excinfo:
         await manager.authenticate(_credentials(user))
     assert excinfo.value.status_code == 400  # _enforce 锁定分支与普通凭据错同形 400
+
+
+async def test_mfa_verify_checks_the_account_limit_before_verifying_the_code(_account_bucket, monkeypatch):
+    """打满后第三次 mfa_verify 不再调用 verify_totp_code：正确验证码也按统一 401 拒。"""
+    secret = pyotp.random_base32()
+    user = _enabled_user(secret)
+    db = _FakeUserDB({user.email: user})
+    manager = _manager(db, valid=True)
+    token = issue_mfa_token(user.id)
+
+    for _ in range(2):
+        with pytest.raises(HTTPException):
+            await mfa_verify(
+                MfaVerifyRequest(mfa_token=token, code=_wrong_code(secret)), None, manager, _FakeStrategy()
+            )
+
+    checked: list[str] = []
+
+    def _counting_verify(secret_: str | None, code: str) -> bool:
+        checked.append(code)
+        return True
+
+    monkeypatch.setattr(auth_api, "verify_totp_code", _counting_verify)
+    strategy = _FakeStrategy()
+    with pytest.raises(HTTPException) as excinfo:
+        await mfa_verify(MfaVerifyRequest(mfa_token=token, code=_code(secret)), None, manager, strategy)
+
+    assert excinfo.value.status_code == 401
+    assert excinfo.value.detail == "LOGIN_BAD_CREDENTIALS"
+    assert checked == []  # 没有调用 verify_totp_code
+    assert strategy.written_for == []
 
 
 # ---------------------------------------------------------------------

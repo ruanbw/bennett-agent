@@ -147,7 +147,7 @@ cpp/cc/hpp/cs/rb/php/swift/kt/kts/scala/sql/sh/bash/zsh/toml/ini/cfg/conf/vue
 提前 return，登录要求依然成立。
 
 另有两个不与这五个桶共用配额的计数：账号登录失败按 `account:<id>` 计（`ACCOUNT_LOGIN_FAILURE_LIMIT_PER_HOUR`
-默认 20/小时，只在失败分支累加，正确密码不被挡，响应仍是 400/401 而不是 429）；`POST /api/chat` 的非后台
+默认 20/小时，只在失败分支累加；打满后该账号的后续尝试在验密前就被拒（正确密码同样被挡），响应仍是 400/401 而不是 429）；`POST /api/chat` 的非后台
 同步流还有单账号同时进行中的上限 3 条（`CHAT_MAX_INFLIGHT_STREAMS`，超限 429 + `Retry-After: 5`；后台 run
 不占这个名额，改由每用户一个在途 run 约束），后台 run 的续看连接另按每个 run 的
 `CHAT_BACKGROUND_RUN_MAX_FOLLOWERS` 限。

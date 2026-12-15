@@ -35,6 +35,17 @@ def test_blocks_beyond_limit_and_suggests_retry_after():
     assert 0 < retry_after <= 60
 
 
+def test_peek_does_not_record_a_hit():
+    """`peek` 只读：重复调用不能把配额消耗掉（登录失败桶的验密前检查靠它）。"""
+    limiter = SlidingWindowLimiter(limit=2, window_seconds=60)
+    for _ in range(5):
+        assert limiter.peek("ip")[0] is True
+    assert limiter.check("ip")[0] is True
+    assert limiter.check("ip")[0] is True
+    assert limiter.peek("ip")[0] is False
+    assert 0 < limiter.peek("ip")[1] <= 60
+
+
 def test_keys_are_independent():
     limiter = SlidingWindowLimiter(limit=1, window_seconds=60)
     limiter.check("a")
@@ -343,6 +354,20 @@ async def test_redis_limiter_is_shared_between_instances():
 
     assert allowed is False
     assert 0 < retry_after <= 60
+
+
+async def test_redis_limiter_peek_is_read_only():
+    from app.api.rate_limit import RedisSlidingWindowLimiter
+
+    limiter = RedisSlidingWindowLimiter(limit=1, window_seconds=60)
+    await limiter.reset()
+    try:
+        assert (await limiter.apeek("peek-ip"))[0] is True
+        assert (await limiter.apeek("peek-ip"))[0] is True
+        assert (await limiter.acheck("peek-ip"))[0] is True
+        assert (await limiter.apeek("peek-ip"))[0] is False
+    finally:
+        await limiter.reset()
 
 
 async def test_redis_limiter_window_expires():

@@ -164,7 +164,7 @@ Redis 故障时的行为由限流那两个字段决定（见下一节），缓�
 | `CHAT_BACKGROUND_RUN_MAX_FOLLOWERS` | int | `3` | 单个 run 同时允许的续看（events SSE）连接数（≥1），超限 429。仅统计续看端点。 |
 | `AUTH_RATE_LIMIT_PER_MINUTE` | int | `10` | 单个**来源 IP** 每分钟的登录 / 注册请求数（≥0）。登录与注册各自一个桶（桶名取路径末段，`app/api/rate_limit.py:401`）。 |
 | `CHANGE_PASSWORD_RATE_LIMIT_PER_MINUTE` | int | `5` | 单个**账号**每分钟的改密请求数（≥0）。每次校验当前密码都是一次 Argon2 计算（`app/api/auth.py:147`）。 |
-| `ACCOUNT_LOGIN_FAILURE_LIMIT_PER_HOUR` | int | `20` | 单个**账号**每小时允许的登录失败次数（≥0，0 = 不限）。按 IP 的桶换个出口就能绕过，分布式凭据填充只能按账号拦（ASVS 2.2.1 的上限是每小时 100 次，这里更严）。只在失败分支累加，所以正确密码永远能登录，被锁住的只是「继续猜」；超限返回 429 带 `Retry-After`。 |
+| `ACCOUNT_LOGIN_FAILURE_LIMIT_PER_HOUR` | int | `20` | 单个**账号**每小时允许的登录失败次数（≥0，0 = 不限）。按 IP 的桶换个出口就能绕过，分布式凭据填充只能按账号拦（ASVS 2.2.1 的上限是每小时 100 次，这里更严）。只在失败分支累加；打满后该账号的后续尝试在验密前就被拒（正确密码同样被挡），响应仍是统一的 400 `LOGIN_BAD_CREDENTIALS`、不返回 429。 |
 | `RATE_LIMIT_BACKEND` | `Literal["redis","memory"]` | `redis` | 计数存储。`memory` = 进程内（单 worker 够用）；配额变化时会重建限流器（`app/api/rate_limit.py:324`）。 |
 | `RATE_LIMIT_ON_REDIS_ERROR` | `Literal["local_fallback","fail_closed","fail_open"]` | `local_fallback` | Redis 不可用时的处置：退到进程内计数 / 一律 429 / 一律放行（`app/api/rate_limit.py:290`）。三种都会告警并累加 `redis_unavailable_total`。 |
 | `TRUSTED_PROXY_HEADERS` | str | `""` | 受信任的代理 IP 标头，如 `X-Forwarded-For,X-Real-IP`。只有直连对端落在 `TRUSTED_PROXY_IPS` 内才采信。 |

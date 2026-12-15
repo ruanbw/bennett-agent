@@ -6,7 +6,7 @@
    线程 id 而不是耗时：耗时在 CI 上不稳定，而「跑在哪个线程」是被测代码的直接后果。
 2. **rehash-on-login 仍然落库**：这段主体是从框架复制过来的，升级后最容易悄悄丢的就是它。
 3. **账号维度的失败上限**：IP 桶换个出口即绕过，分布式凭据填充只能按 `user.id` 拦；
-   而正确密码永远能登录——锁住的只是「继续猜」。
+   打满后下一次尝试在验密前就被拒，不再跑 Argon2——正确密码同样被挡。
 4. **登录失败留痕**：日志只写邮箱摘要（不落明文），指标按 `reason` 分桶。
 
 另有几条与会话存储直接相关的锁：会话库只按摘要查询、不允许回退到原文（最后一节），以及
@@ -219,18 +219,24 @@ async def test_account_limit_does_not_leak_across_accounts(_account_bucket):
     assert await manager.authenticate(_credentials(email=other.email)) is None
 
 
-async def test_account_limit_never_blocks_a_correct_password(_account_bucket):
-    """只在失败分支计数：被「锁」的账号用正确密码依然能登录，合法用户不会被挡在门外。"""
+async def test_account_limit_blocks_the_next_attempt_before_verifying(_account_bucket):
+    """打满之后下一次尝试在验密前直接拒绝：不再调用 verify_and_update，正确密码也挡。
+
+    旧语义「只在失败分支计数，所以正确密码永远能登录」与封顶不相容：若先验完再查桶，
+    每个猜测仍要付一次 Argon2。桶满 = 这个账号停止接受任何登录尝试。
+    """
     manager, helper = _manager()
     assert await manager.authenticate(_credentials()) is None
     assert await manager.authenticate(_credentials()) is None
-    with pytest.raises(HTTPException):
-        await manager.authenticate(_credentials())
+    assert len(helper.verify_threads) == 2
 
     helper.valid = True
-    user = await manager.authenticate(_credentials(password="right-password"))
+    with pytest.raises(HTTPException) as excinfo:
+        await manager.authenticate(_credentials(password="right-password"))
 
-    assert user is not None
+    assert excinfo.value.status_code == 400
+    assert excinfo.value.detail == "LOGIN_BAD_CREDENTIALS"
+    assert len(helper.verify_threads) == 2  # 没有再多跑一次 verify_and_update
 
 
 async def test_account_limit_uses_the_shared_redis_bucket(monkeypatch):

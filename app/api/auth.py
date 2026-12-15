@@ -646,6 +646,9 @@ async def mfa_verify(
             detail=ErrorCode.LOGIN_BAD_CREDENTIALS,
         )
 
+    # 先看账号失败桶：打满后不再调用 verify_totp_code（正确验证码也按统一 401 拒）。
+    await user_manager.raise_if_account_failure_limit_reached(user, status_code=status.HTTP_401_UNAUTHORIZED)
+
     # secret 解不开时 EncryptedText 给 None：verify_totp_code 对空 secret 直接判 False，
     # 第二步 fail-closed（统一 401），且这次失败照常计入账号桶，不因密钥事故静默放行。
     if not verify_totp_code(getattr(user, "totp_secret", None), payload.code):

@@ -63,7 +63,8 @@ SSE 对话是例外：HTTP 已经返回 200，失败在流里以 `{"type":"error
 另有两条独立的计数，不与上面五个桶共用配额：
 
 - 账号登录失败：`account:<user_id>`，`ACCOUNT_LOGIN_FAILURE_LIMIT_PER_HOUR`（默认 20，固定一小时窗口）。密码错误与
-  `mfa/verify` 验证码错误共用同一个桶；只在**失败分支**计数，正确密码/验证码永远能过。打满后响应不变
+  `mfa/verify` 验证码错误共用同一个桶；只在**失败分支**计数。打满后该账号的后续尝试在验密前就被拒（正确密码/验证码
+  同样被挡），响应不变
   （登录仍是 400 `LOGIN_BAD_CREDENTIALS`、第二步仍是统一 401），只在日志与指标里多一条 `account_locked`。
 - 在途对话流：`{redis_key_prefix}:inflight:user:<user_id>`，单账号最多 3 条同时进行中的 SSE（`CHAT_MAX_INFLIGHT_STREAMS`），
   超限 429、`Retry-After: 5`；只挂在 `POST /api/chat` 的非后台路径（灰度开关关闭时的默认同步流）。后台 run 不占

@@ -73,7 +73,7 @@ description: fastapi-users 的 HttpOnly Cookie 会话、三档 RBAC 边界、限
 
 五项都是 `ge=0`，配成 0 表示关掉该桶（不是「一律拒绝」）；窗口固定 60 秒。登出不在限流范围内——它既不是暴力破解目标，被限流还会让人连登出都做不了。
 
-另有两个独立计数：账号登录失败按 `account:<user_id>`、`ACCOUNT_LOGIN_FAILURE_LIMIT_PER_HOUR` 默认 20 次/小时（固定 3600 秒窗口；密码错误与 `mfa/verify` 验证码错误共用，只在失败分支累加，正确密码永远能过，响应不变、不返回 429）；`POST /api/chat` 的非后台同步流单账号同时最多 3 条（`CHAT_MAX_INFLIGHT_STREAMS`，超限 429 + `Retry-After: 5`；后台 run 不占该名额，改由每用户一个在途 run 约束），后台 run 的续看连接另按每个 run 的 `CHAT_BACKGROUND_RUN_MAX_FOLLOWERS` 限。
+另有两个独立计数：账号登录失败按 `account:<user_id>`、`ACCOUNT_LOGIN_FAILURE_LIMIT_PER_HOUR` 默认 20 次/小时（固定 3600 秒窗口；密码错误与 `mfa/verify` 验证码错误共用，只在失败分支累加；打满后该账号的后续尝试在验密前就被拒，正确密码同样被挡，响应不变、不返回 429）；`POST /api/chat` 的非后台同步流单账号同时最多 3 条（`CHAT_MAX_INFLIGHT_STREAMS`，超限 429 + `Retry-After: 5`；后台 run 不占该名额，改由每用户一个在途 run 约束），后台 run 的续看连接另按每个 run 的 `CHAT_BACKGROUND_RUN_MAX_FOLLOWERS` 限。
 
 认证按 IP，对话、同步与附件上传按账号，是因为攻击面不同：暴力破解与批量注册的目标是常量账号，所以按来源 IP；对话消耗上游额度，同步只消耗本机数据库，两者分开才不会被互相拖累。附件上传也按账号计数，否则一次脚本循环就能把桶刷满。认证端点还按路径末段分桶（`login`、`register`、`reset-password`、`mfa/verify` 各自一个），共用一桶时有人在同一 NAT 出口猛试密码会把正常注册一起打掉。
 
@@ -168,7 +168,7 @@ IP 取值只采信受信代理标头：直连对端必须落在 `TRUSTED_PROXY_I
 **限流与失败计数联动（定版）**：
 
 - `verify` 是未登录端点，挂认证 IP 桶（`enforce_auth_rate_limit`，按路径末段 `verify` 自成分桶，与重置密码消费同先例），默认 10/分钟。
-- 验证码失败计入**同一个** per-account 登录失败计数桶（`account:{user_id}`，每小时上限 `ACCOUNT_LOGIN_FAILURE_LIMIT_PER_HOUR` 默认 20，指标多一个 `reason=mfa_wrong_code` 标签）——密码猜测和验证码猜测加起来才封顶，验证码只有一百万种可能，只靠 IP 桶挡不住换出口爆破。第一步成功不清零、第二步成功也不清零（计数器本就没有为这两个端点写「成功即清」，理由与既有密码桶相同）；锁定信号只进日志与指标，第二步响应恒为统一 401、不因打满而变样。
+- 验证码失败计入**同一个** per-account 登录失败计数桶（`account:{user_id}`，每小时上限 `ACCOUNT_LOGIN_FAILURE_LIMIT_PER_HOUR` 默认 20，指标多一个 `reason=mfa_wrong_code` 标签）——密码猜测和验证码猜测加起来才封顶，验证码只有一百万种可能，只靠 IP 桶挡不住换出口爆破。第一步成功不清零、第二步成功也不清零（计数器本就没有为这两个端点写「成功即清」，理由与既有密码桶相同）；打满后该账号的后续尝试在验码前就被拒（不再调用验证码校验，正确验证码同样被挡），锁定信号只进日志与指标，第二步响应恒为统一 401、不因打满而变样。
 - setup/confirm/disable 与改密/step-up 共用账号桶 `change-password:user:{id}`（5/分钟）：disable 要验当前密码，分开计数等于把当前密码的猜测配额翻倍。
 
 **关闭**：`POST /api/auth/mfa/disable {password, code}` 必须同时验对当前密码（Argon2 路径与改密同一条）和验证码，任一错都不关（400 带各自机器码）。关 MFA 是高敏动作：只持有会话 cookie 的人（或一台被解锁的设备）不该能单独把它关掉。成功清 secret + 关启用位（204），不删会话。

@@ -92,9 +92,33 @@ class SlidingWindowLimiter:
         hits.append(now)
         return True, 0.0
 
+    def peek(self, key: str) -> tuple[bool, float]:
+        """只读判断该 key 是否已到限额，不记一次命中。
+
+        登录失败桶的验密前检查用：桶已满时要在跑 Argon2/TOTP 之前拒绝，但这次拒绝不能
+        再占一个配额（否则每个被拒的请求都会把窗口续上）。窗口裁剪与 `check` 同口径。
+        """
+        if self.limit <= 0:
+            return True, 0.0
+        hits = self._hits.get(key)
+        if not hits:
+            return True, 0.0
+        now = time.monotonic()
+        cutoff = now - self.window_seconds
+        while hits and hits[0] <= cutoff:
+            hits.popleft()
+        if len(hits) < self.limit:
+            return True, 0.0
+        retry_after = max(0.0, hits[0] + self.window_seconds - now) if hits else self.window_seconds
+        return False, retry_after
+
     async def acheck(self, key: str) -> tuple[bool, float]:
         """异步入口：内存实现直接复用同步逻辑（调用方统一 await）。"""
         return self.check(key)
+
+    async def apeek(self, key: str) -> tuple[bool, float]:
+        """异步入口：只读判断（与 `acheck` 同形）。"""
+        return self.peek(key)
 
     def reset(self) -> None:
         """清空计数。供测试使用。"""
@@ -139,6 +163,33 @@ class RedisSlidingWindowLimiter:
     return {1, 0}
     """
 
+    #: 只读判断该 key 是否已到限额，不 ZADD 新 member：登录失败桶的验密前检查用。
+    #: KEYS[1] = 限流键；ARGV = limit, window_ms。
+    _PEEK_SCRIPT = """
+    local key = KEYS[1]
+    local limit = tonumber(ARGV[1])
+    local window = tonumber(ARGV[2])
+
+    local t = redis.call('TIME')
+    local now = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
+    local cutoff = now - window
+
+    redis.call('ZREMRANGEBYSCORE', key, 0, cutoff)
+    local count = redis.call('ZCARD', key)
+
+    if count >= limit then
+        local oldest = redis.call('ZRANGE', key, 0, 0, 'WITHSCORES')
+        local retry = window
+        if oldest[2] then
+            retry = tonumber(oldest[2]) + window - now
+        end
+        if retry < 0 then retry = 0 end
+        return {0, retry}
+    end
+
+    return {1, 0}
+    """
+
     def __init__(self, *, limit: int, window_seconds: float) -> None:
         if limit < 1:
             raise ValueError("RedisSlidingWindowLimiter 的 limit 必须 >= 1")
@@ -172,7 +223,26 @@ class RedisSlidingWindowLimiter:
         retry_ms = int(result[1])
         return allowed, max(0.0, retry_ms / 1000.0)
 
-    def _on_redis_failure(self, key: str, warn_throttled) -> tuple[bool, float]:  # noqa: ANN001
+    async def apeek(self, key: str) -> tuple[bool, float]:
+        """只读判断该 key 是否已到限额，不写 ZSET（登录失败桶的验密前检查用）。"""
+        from app.services.redis_client import get_redis, warn_throttled
+
+        try:
+            result = await get_redis().eval(
+                self._PEEK_SCRIPT,
+                1,
+                self._key(key),
+                self.limit,
+                int(self.window_seconds * 1000),
+            )
+        except Exception:  # noqa: BLE001 - 与 acheck 同一套降级决策
+            return self._on_redis_failure(key, warn_throttled, record=False)
+
+        allowed = int(result[0]) == 1
+        retry_ms = int(result[1])
+        return allowed, max(0.0, retry_ms / 1000.0)
+
+    def _on_redis_failure(self, key: str, warn_throttled, *, record: bool = True) -> tuple[bool, float]:  # noqa: ANN001
         """按配置的失败模式决定放行还是拒绝。"""
         mode = settings.rate_limit_on_redis_error
         warn_throttled(
@@ -183,7 +253,7 @@ class RedisSlidingWindowLimiter:
             return True, 0.0
         if mode == "fail_closed":
             return False, self.window_seconds
-        return self._fallback.check(key)
+        return self._fallback.check(key) if record else self._fallback.peek(key)
 
     async def reset(self) -> None:
         """清空本限流器的计数（测试与「人工解封」用）。
