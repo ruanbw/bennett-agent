@@ -953,14 +953,20 @@ def _require_spec(key: str) -> SettingSpec:
     return spec
 
 
+#: 注册在「限流与配额」组，但 `=0` 等于关掉登录防护，与安全组同一道 superadmin 门槛：
+#: `AUTH_RATE_LIMIT_PER_MINUTE=0` 关掉登录 IP 限流，`ACCOUNT_LOGIN_FAILURE_LIMIT_PER_HOUR=0`
+#: 关掉账号登录失败计数。只按 `spec.group == "security"` 判会让这两项漏给普通 admin。
+_AUTH_THROTTLE_CONFIG_KEYS = frozenset({"AUTH_RATE_LIMIT_PER_MINUTE", "ACCOUNT_LOGIN_FAILURE_LIMIT_PER_HOUR"})
+
+
 def _require_config_authority(spec: SettingSpec, admin: User) -> None:
-    """安全组的配置只允许 superadmin 改。
+    """安全组与认证限流类的配置只允许 superadmin 改。
 
     `PERMISSION_CEILING` 是「客户端能声明的权限上界」，`AUTH_RATE_LIMIT_PER_MINUTE=0`
     会直接关掉登录限流。这些不是日常运维项，交给最低一档 admin 等于让一个被盗的后台账号
     能单方面拆掉审批闸门与暴力破解防护。文档也把上限定义为 operator 的决定。
     """
-    if spec.group == "security" and admin.role_level < Role.SUPERADMIN:
+    if (spec.group == "security" or spec.key in _AUTH_THROTTLE_CONFIG_KEYS) and admin.role_level < Role.SUPERADMIN:
         raise HTTPException(status_code=403, detail="安全与权限配置仅超级管理员可修改")
 
 

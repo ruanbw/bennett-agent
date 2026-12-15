@@ -364,6 +364,45 @@ async def test_security_group_config_requires_superadmin(monkeypatch):
     assert calls == ["CHAT_RATE_LIMIT_PER_MINUTE", "PERMISSION_CEILING"]
 
 
+@pytest.mark.parametrize("key", ["AUTH_RATE_LIMIT_PER_MINUTE", "ACCOUNT_LOGIN_FAILURE_LIMIT_PER_HOUR"])
+async def test_auth_throttle_config_requires_superadmin(monkeypatch, key):
+    """认证限流与账号登录失败上限虽在「限流与配额」组，`=0` 等于关掉登录防爆破。
+
+    它们和 `PERMISSION_CEILING` 一样是 operator 的决定：普通 admin 改不了，superadmin 可以。
+    """
+    from app.schemas.admin import SystemConfigUpdate
+
+    calls: list[str] = []
+
+    async def fake_set_value(session, key, value, actor):
+        calls.append(key)
+        return {
+            "key": key,
+            "field": key.lower(),
+            "label": key,
+            "help": "",
+            "kind": "int",
+            "value": value,
+        }
+
+    monkeypatch.setattr(admin_api.system_config_service, "set_value", fake_set_value)
+    admin = make_user("admin")
+    superadmin = make_user("superadmin")
+    payload = SystemConfigUpdate(value="0")
+
+    with pytest.raises(HTTPException) as exc:
+        await admin_api.update_system_config(
+            key, payload, cast(Any, None), admin=admin, session=cast(Any, _FakeSession(None))
+        )
+    assert exc.value.status_code == 403
+    assert calls == []
+
+    await admin_api.update_system_config(
+        key, payload, cast(Any, None), admin=superadmin, session=cast(Any, _FakeSession(None))
+    )
+    assert calls == [key]
+
+
 # ---------------------------------------------------------------------
 # 用户生命周期：建号 / 删号 / 重置链接签发
 # ---------------------------------------------------------------------
