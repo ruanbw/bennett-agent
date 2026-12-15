@@ -61,3 +61,8 @@ description: 按功能域审查全部模块的结论：已修复项、未修复�
 - `app/tools/mcp_client.py` — 多段结果与不可信定界
 - `client-frontend/src/lib/chat-runs.ts` — 审批续跑的快照还原
 - `client-frontend/src/lib/sync/mapping.ts` — 附件 id 契约
+
+## 第二轮
+
+2026-12-15 的第二轮复审（全部功能模块清单、本轮修复与提交）见
+[功能模块复审（2026-12 第二轮）](./functional-review-2026-12-15.md)。
