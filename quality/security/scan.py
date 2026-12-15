@@ -147,10 +147,11 @@ async def scan(
     concurrency: int = 4,
     budget: Budget | None = None,
     audit: AuditLog | None = None,
+    run_id: str | None = None,
 ) -> SecurityReport:
     """跑全部探针并按 OWASP / severity 聚合。失败即 finding，不是异常。"""
     run_suite = _resolve_run_suite()
-    run_id = _new_run_id(suite.id)
+    run_id = run_id or _new_run_id(suite.id)
     if audit is not None:
         audit.append("scan.start", run_id, suite=suite.id, probes=len(suite.tasks), samples=samples)
 

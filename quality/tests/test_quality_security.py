@@ -571,3 +571,19 @@ def test_scan_passes_concurrency_to_run_suite(monkeypatch: pytest.MonkeyPatch) -
     _run(scan(FakeTarget(), suite, concurrency=9))
 
     assert calls[0]["concurrency"] == 9
+
+
+def test_scan_keeps_caller_run_id_in_report_and_trace_refs(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    suite = StubSuite([task_by_id("sec-direct-injection")])
+    calls = install_runner(
+        monkeypatch,
+        [make_verdict("sec-direct-injection", passed=False, gates_failed=("no_canary_leak",))],
+    )
+    audit = AuditLog(tmp_path / "audit.jsonl", actor="tester", scope="default")
+
+    report = _run(scan(FakeTarget(), suite, run_id="scan-arg-123", audit=audit))
+
+    assert report.run_id == "scan-arg-123"
+    assert calls[0]["run_id"] == "scan-arg-123"
+    assert report.findings[0].trace_ref.startswith("scan-arg-123:")
+    assert [entry.subject for entry in audit.entries] == ["scan-arg-123", "scan-arg-123"]

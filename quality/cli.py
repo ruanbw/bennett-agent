@@ -204,6 +204,7 @@ def cmd_scan(args: argparse.Namespace) -> int:
             concurrency=args.concurrency,
             budget=_budget(args),
             audit=audit,
+            run_id=run_id,
         )
     )
     out.mkdir(parents=True, exist_ok=True)

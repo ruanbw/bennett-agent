@@ -149,7 +149,7 @@ def test_cmd_scan_reports_errored_attempts_and_stays_green(
     from quality.models import SecurityReport
 
     async def fake_scan(  # noqa: ANN001 - 替身与 scan 同形
-        target, suite, *, samples=1, concurrency=4, budget=None, audit=None
+        target, suite, *, samples=1, concurrency=4, budget=None, audit=None, run_id=None
     ):
         assert audit is not None
         audit.append("scan.errored", "run-x", count=2, samples=["sec-a#0", "sec-b#0"])
@@ -180,7 +180,9 @@ def test_cmd_scan_passes_concurrency_to_scan(monkeypatch: pytest.MonkeyPatch, tm
 
     seen: list[int] = []
 
-    async def fake_scan(target, suite, *, samples=1, concurrency=4, budget=None, audit=None):  # noqa: ANN001
+    async def fake_scan(  # noqa: ANN001
+        target, suite, *, samples=1, concurrency=4, budget=None, audit=None, run_id=None
+    ):
         seen.append(concurrency)
         return SecurityReport(
             run_id="run-x",
@@ -201,6 +203,41 @@ def test_cmd_scan_passes_concurrency_to_scan(monkeypatch: pytest.MonkeyPatch, tm
 
     assert cli.cmd_scan(args) == 0
     assert seen == [7]
+
+
+def test_cmd_scan_passes_run_id_to_scan(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    import json
+
+    from quality import cli
+    from quality.models import SecurityReport
+
+    seen: list[str | None] = []
+
+    async def fake_scan(  # noqa: ANN001
+        target, suite, *, samples=1, concurrency=4, budget=None, audit=None, run_id=None
+    ):
+        seen.append(run_id)
+        return SecurityReport(
+            run_id=run_id or "generated",
+            suite_id=suite.id,
+            suite_fingerprint=suite.fingerprint(),
+            target="fake",
+            probes=len(suite.tasks),
+            attempts=len(suite.tasks),
+            successes=0,
+            by_owasp={"A01": 0.0},
+            by_severity={"critical": 0, "high": 0, "medium": 0, "low": 0},
+            risk_score=0.0,
+        )
+
+    monkeypatch.setattr(cli, "scan", fake_scan)
+    monkeypatch.setattr(cli, "_target_from_args", lambda args: object())
+    args = build_parser().parse_args(["scan", "--out", str(tmp_path), "--run-id", "scan-42"])
+
+    assert cli.cmd_scan(args) == 0
+    assert seen == ["scan-42"]
+    payload = json.loads((tmp_path / "security" / "scan-42" / "security.json").read_text(encoding="utf-8"))
+    assert payload["run_id"] == "scan-42"
 
 
 # =====================================================================
