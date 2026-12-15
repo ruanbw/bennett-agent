@@ -138,9 +138,67 @@ def test_partition_schema_version_insert_separates_only_the_marker_insert():
 
 def test_sql_statements_drops_comment_only_chunks():
     """基线文件整份只有注释：切分后应为空语句列表，而不是一条注释当查询发给 PG。"""
-    sql_text = "-- 只有注释\n-- 没有语句;\nALTER TABLE t ADD COLUMN IF NOT EXISTS c INTEGER;\n-- 尾部注释"
+    assert db_schema._sql_statements("-- 只有注释\n-- 没有语句") == []
 
-    assert db_schema._sql_statements(sql_text) == ["ALTER TABLE t ADD COLUMN IF NOT EXISTS c INTEGER"]
+    sql_text = "-- 前导注释\nALTER TABLE t ADD COLUMN IF NOT EXISTS c INTEGER;\n-- 尾部注释"
+
+    assert db_schema._sql_statements(sql_text) == ["-- 前导注释\nALTER TABLE t ADD COLUMN IF NOT EXISTS c INTEGER"]
+
+
+def test_sql_statements_keeps_dollar_quoted_do_block_whole():
+    """README 的幂等加约束写法是 DO $$ ...; ...; END $$;：块内分号不能把语句切碎。"""
+    sql_text = (
+        "DO $$\n"
+        "BEGIN\n"
+        "    ALTER TABLE provider_model ADD CONSTRAINT ck_provider_model_min_role\n"
+        "        CHECK (min_role IN ('user', 'admin', 'superadmin'));\n"
+        "EXCEPTION WHEN duplicate_object THEN NULL;\n"
+        "END\n"
+        "$$;\n"
+    )
+
+    statements = db_schema._sql_statements(sql_text)
+
+    assert len(statements) == 1
+    assert statements[0].startswith("DO $$")
+    assert statements[0].endswith("$$")
+    assert "duplicate_object THEN NULL;" in statements[0]
+
+
+def test_sql_statements_keeps_tagged_dollar_quoted_block_whole():
+    sql_text = "SELECT $body$ a; b; c $body$; SELECT 2;"
+
+    assert db_schema._sql_statements(sql_text) == ["SELECT $body$ a; b; c $body$", "SELECT 2"]
+
+
+def test_sql_statements_ignores_semicolons_inside_quotes_and_comments():
+    sql_text = (
+        "INSERT INTO t (v) VALUES ('a;b''c');\n"
+        'SELECT "col;name" FROM t; -- comment; still comment\n'
+        "SELECT 1; /* block; comment */ SELECT 2;"
+    )
+
+    statements = db_schema._sql_statements(sql_text)
+
+    assert len(statements) == 4
+    assert statements[0] == "INSERT INTO t (v) VALUES ('a;b''c')"
+    assert statements[1] == 'SELECT "col;name" FROM t'
+    assert statements[2].endswith("SELECT 1")
+    assert statements[3] == "/* block; comment */ SELECT 2"
+
+
+def test_sql_statements_keeps_real_model_acl_migration_whole():
+    """004 的 DO 块必须原样作为一整条发出，否则存量库启动走 _run_migrations 时被切碎报错。"""
+    manifest = db_schema._migration_manifest()
+    sql_text = manifest[-1].path.read_text(encoding="utf-8")
+
+    statements = db_schema._sql_statements(sql_text)
+
+    assert len(statements) == 3
+    assert "ALTER TABLE provider_model ADD COLUMN IF NOT EXISTS min_role" in statements[0]
+    assert "ALTER TABLE provider_model ADD COLUMN IF NOT EXISTS supports_vision" in statements[1]
+    assert statements[2].startswith("DO $$")
+    assert statements[2].endswith("$$")
 
 
 def test_model_acl_migration_covers_provider_model_acl_columns_and_check():

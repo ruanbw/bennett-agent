@@ -66,22 +66,102 @@ def init_sql_text() -> str:
     return INIT_SQL_PATH.read_text(encoding="utf-8")
 
 
-def _sql_statements(sql_text: str) -> list[str]:
-    """把整段 SQL 按 `;` 切成逐句执行的语句，并丢掉纯注释的片段。
+_DOLLAR_QUOTE_TAG_RE = re.compile(r"\$(?:[A-Za-z_][A-Za-z0-9_]*)?\$")
 
-    与原来的内联切法（`split(";")` 后丢空片）等价，只是多丢一类：整片只有 `--` 注释时
-    没有可执行代码。基线迁移文件（001_baseline.sql）整份只有注释，若当成一条语句发给
-    Postgres，等于发一条无语句的查询——不同驱动对此的处理不一致，故在切分层丢掉。
+
+def _skip_sql_quoted(sql_text: str, start: int) -> int:
+    """从 `start` 的开引号扫到闭合引号之后；`''` / `""` 连写是 SQL 的引号转义。"""
+    quote = sql_text[start]
+    i = start + 1
+    while i < len(sql_text):
+        if sql_text[i] == quote:
+            if i + 1 < len(sql_text) and sql_text[i + 1] == quote:
+                i += 2
+                continue
+            return i + 1
+        i += 1
+    return i
+
+
+def _skip_sql_block_comment(sql_text: str, start: int) -> int:
+    """从 `start` 的 `/*` 扫到配对的 `*/` 之后（PostgreSQL 块注释可嵌套）。"""
+    depth = 0
+    i = start
+    while i < len(sql_text):
+        if sql_text.startswith("/*", i):
+            depth += 1
+            i += 2
+        elif sql_text.startswith("*/", i):
+            depth -= 1
+            i += 2
+            if depth == 0:
+                return i
+        else:
+            i += 1
+    return i
+
+
+def _sql_chunk_has_code(chunk: str) -> bool:
+    """片段里有没有注释以外的代码：整片只有注释时没有可执行语句，不能发给 PG。"""
+    i = 0
+    while i < len(chunk):
+        if chunk[i].isspace():
+            i += 1
+        elif chunk.startswith("--", i):
+            newline = chunk.find("\n", i)
+            i = len(chunk) if newline == -1 else newline + 1
+        elif chunk.startswith("/*", i):
+            i = _skip_sql_block_comment(chunk, i)
+        else:
+            return True
+    return False
+
+
+def _sql_statements(sql_text: str) -> list[str]:
+    """把整段 SQL 按顶层 `;` 切成逐句执行的语句，并丢掉纯注释的片段。
+
+    不能直接 `split(";")`：sql/migrations/README.md 规定的幂等加约束写法是
+    `DO $$ BEGIN ... EXCEPTION WHEN duplicate_object THEN NULL; END $$;`——美元引号块里的
+    `;` 属于同一条语句，切碎后每一段都不是合法 SQL，`_run_migrations` 会抛 RuntimeError
+    拒绝启动。这里逐字符扫描，跳过单引号字符串（`''` 转义）、双引号标识符（`""` 转义）、
+    `--` 行注释、`/* */` 块注释与 `$tag$...$tag$` 美元引号块，只在顶层 `;` 处切断。
+
     含代码的片段保留原文（行首注释随语句一起发，PG 侧合法，与既有 init.sql 执行方式一致）。
+    整片只有注释时没有可执行代码：基线迁移文件（001_baseline.sql）整份只有注释，若当成
+    一条语句发给 Postgres，等于发一条无语句的查询——不同驱动对此的处理不一致，故丢掉。
     """
     statements: list[str] = []
-    for chunk in sql_text.split(";"):
-        chunk = chunk.strip()
-        if not chunk:
+    start = 0
+    i = 0
+    n = len(sql_text)
+    while i < n:
+        ch = sql_text[i]
+        if ch in ("'", '"'):
+            i = _skip_sql_quoted(sql_text, i)
             continue
-        code_lines = [line for line in chunk.splitlines() if not line.strip().startswith("--")]
-        if any(line.strip() for line in code_lines):
-            statements.append(chunk)
+        if sql_text.startswith("--", i):
+            newline = sql_text.find("\n", i)
+            i = n if newline == -1 else newline + 1
+            continue
+        if sql_text.startswith("/*", i):
+            i = _skip_sql_block_comment(sql_text, i)
+            continue
+        if ch == "$":
+            match = _DOLLAR_QUOTE_TAG_RE.match(sql_text, i)
+            previous = sql_text[i - 1] if i else ""
+            if match is not None and not (previous.isalnum() or previous == "_"):
+                closing = sql_text.find(match.group(0), match.end())
+                i = n if closing == -1 else closing + len(match.group(0))
+                continue
+        if ch == ";":
+            chunk = sql_text[start:i].strip()
+            if chunk and _sql_chunk_has_code(chunk):
+                statements.append(chunk)
+            start = i + 1
+        i += 1
+    tail = sql_text[start:].strip()
+    if tail and _sql_chunk_has_code(tail):
+        statements.append(tail)
     return statements
 
 
