@@ -65,12 +65,7 @@ CREATE TABLE IF NOT EXISTS provider_model (
 );
 -- 不再单独建 ix_provider_model_provider_id：上面前导列已覆盖，同列索引是纯写放大。
 -- （存量库可能还留着这条索引，DROP INDEX 随时可做，不影响正确性。）
--- min_role / supports_vision 是这次新增的两列：CREATE TABLE IF NOT EXISTS 对存量表是 no-op，不会补列，
--- 存量库需手工 ALTER 后再用新代码：
---   ALTER TABLE provider_model ADD COLUMN min_role VARCHAR(20) NOT NULL DEFAULT 'user';
---   ALTER TABLE provider_model ADD COLUMN supports_vision BOOLEAN;
---   ALTER TABLE provider_model ADD CONSTRAINT ck_provider_model_min_role
---       CHECK (min_role IN ('user', 'admin', 'superadmin'));
+-- min_role / supports_vision 的存量库补列与 CHECK 由 sql/migrations/004_model_acl.sql 负责（幂等）。
 
 -- is_active = false 即封禁
 CREATE TABLE IF NOT EXISTS "user" (
@@ -362,5 +357,5 @@ ON CONFLICT (email) DO NOTHING;
 -- 应用启动时会跳过这一行（留作缺失），让运行器按版本 0 起补齐全部迁移后自行置位。
 -- bump 流程见文件头注释。
 INSERT INTO app_setting (key, value, updated_at)
-VALUES ('schema_version', '3', now())
+VALUES ('schema_version', '4', now())
 ON CONFLICT (key) DO NOTHING;

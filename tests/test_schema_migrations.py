@@ -61,13 +61,14 @@ def test_migration_manifest_of_missing_directory_is_empty(tmp_path: Path):
 
 
 def test_real_migration_manifest_is_the_baseline_only():
-    """本仓库当前有基线版 1 + chat_run 版 2 + TOTP 版 3，且与 init.sql 写入的版本对齐（bump 流程的起点）。"""
+    """本仓库当前有基线版 1 + chat_run 版 2 + TOTP 版 3 + 模型 ACL 版 4，且与 init.sql 写入的版本对齐（bump 起点）。"""
     manifest = db_schema._migration_manifest()
 
     assert [(m.version, m.name) for m in manifest] == [
         (1, "001_baseline.sql"),
         (2, "002_chat_run.sql"),
         (3, "003_totp.sql"),
+        (4, "004_model_acl.sql"),
     ]
     assert db_schema._declared_init_schema_version(db_schema.init_sql_text()) == manifest[-1].version
     assert db_schema._sql_statements(manifest[0].path.read_text(encoding="utf-8")) == []
@@ -77,12 +78,13 @@ def test_real_migration_manifest_is_the_baseline_only():
 # init.sql 版本对齐
 # ---------------------------------------------------------------------
 def test_ensure_init_version_matches_manifest_accepts_aligned(tmp_path: Path):
-    # 基线版本随 bump 推进（当前 init.sql 声明 3）：对齐用例必须跟到目录最高序号，
+    # 基线版本随 bump 推进（当前 init.sql 声明 4）：对齐用例必须跟到目录最高序号，
     # 否则它测的是「声明的版本恰好等于合成清单」而不是对齐逻辑本身。
     migrations = [
         db_schema.MigrationFile(version=1, name="001_baseline.sql", path=tmp_path / "001_baseline.sql"),
         db_schema.MigrationFile(version=2, name="002_chat_run.sql", path=tmp_path / "002_chat_run.sql"),
         db_schema.MigrationFile(version=3, name="003_totp.sql", path=tmp_path / "003_totp.sql"),
+        db_schema.MigrationFile(version=4, name="004_model_acl.sql", path=tmp_path / "004_model_acl.sql"),
     ]
 
     db_schema._ensure_init_version_matches_manifest(migrations, db_schema.init_sql_text())  # 不抛即过
@@ -90,7 +92,7 @@ def test_ensure_init_version_matches_manifest_accepts_aligned(tmp_path: Path):
 
 def test_ensure_init_version_matches_manifest_rejects_misaligned(tmp_path: Path):
     """忘了 bump 其中一处就必须在启动前炸：新库会被标到不存在的版本、增量被跳过。"""
-    migrations = [db_schema.MigrationFile(version=4, name="004_x.sql", path=tmp_path / "004_x.sql")]
+    migrations = [db_schema.MigrationFile(version=5, name="005_x.sql", path=tmp_path / "005_x.sql")]
 
     with pytest.raises(RuntimeError, match="结构版本不一致"):
         db_schema._ensure_init_version_matches_manifest(migrations, db_schema.init_sql_text())
@@ -139,6 +141,22 @@ def test_sql_statements_drops_comment_only_chunks():
     sql_text = "-- 只有注释\n-- 没有语句;\nALTER TABLE t ADD COLUMN IF NOT EXISTS c INTEGER;\n-- 尾部注释"
 
     assert db_schema._sql_statements(sql_text) == ["ALTER TABLE t ADD COLUMN IF NOT EXISTS c INTEGER"]
+
+
+def test_model_acl_migration_covers_provider_model_acl_columns_and_check():
+    """004 是 559029b 两列的唯一存量库补票：缺了它，_missing_columns 的守卫会拒绝存量库启动。"""
+    manifest = db_schema._migration_manifest()
+    migration = next(m for m in manifest if m.name == "004_model_acl.sql")
+    sql_text = migration.path.read_text(encoding="utf-8")
+
+    assert (
+        "ALTER TABLE provider_model ADD COLUMN IF NOT EXISTS min_role VARCHAR(20) NOT NULL DEFAULT 'user';" in sql_text
+    )
+    assert "ALTER TABLE provider_model ADD COLUMN IF NOT EXISTS supports_vision BOOLEAN;" in sql_text
+    assert "ck_provider_model_min_role" in sql_text
+    assert "CHECK (min_role IN ('user', 'admin', 'superadmin'))" in sql_text
+    # 加约束没有 IF NOT EXISTS：必须走 README 规定的 DO ... EXCEPTION WHEN duplicate_object 幂等写法。
+    assert "EXCEPTION WHEN duplicate_object THEN NULL" in sql_text
 
 
 # ---------------------------------------------------------------------
