@@ -1143,6 +1143,17 @@ async def _list_server_tools(toolset: MCPToolset) -> list[tuple[str, str]]:
 
 _registry: McpRegistry | None = None
 
+#: 全局注册表的代次：每次 `_registry` 被成功重置或重发现换代后自增。
+#: 装配缓存键必须带上它——两代 server 名与工具名完全相同时（只换了 URL），
+#: `_mcp_prompt_names()` 分不出它们，旧 Agent 会一直命中。
+_registry_generation = 0
+
+
+def get_mcp_registry_generation() -> int:
+    """当前全局 MCP 注册表的代次（只增不减）。"""
+    return _registry_generation
+
+
 #: 一次重发现进行中的布尔锁（不排队）。检查与置位之间没有 await，单线程事件循环里是原子的；
 #: 不用 `asyncio.Lock` 是因为它在测试的多循环切换下会把锁绑到旧循环上。
 _rediscovering = False
@@ -1162,12 +1173,13 @@ def get_mcp_registry() -> McpRegistry:
 
 def reset_mcp_registry() -> None:
     """重建全局 MCP 注册中心（配置变化或测试隔离时用）。"""
-    global _registry, _rediscovering
+    global _registry, _rediscovering, _registry_generation
     try:
         _registry = _build_registry()
     finally:
         # 配置写错时构建会抛 ValueError：旧注册表保留，但锁要放开（测试隔离依赖这一点）。
         _rediscovering = False
+    _registry_generation += 1
 
 
 async def rediscover_mcp_tools(*, timeout: float | None = None) -> McpRediscoveryResult:
@@ -1186,7 +1198,7 @@ async def rediscover_mcp_tools(*, timeout: float | None = None) -> McpRediscover
       逐 server 类别短语表达「换了但没换全」，见 `McpRediscoveryResult`。
     - 已有一次在发现：直接返回「正在发现中」，不排队（配置只会被下一次调用重新读到）。
     """
-    global _registry, _rediscovering
+    global _registry, _rediscovering, _registry_generation
     if _rediscovering:
         return McpRediscoveryResult(ok=False, errors=["正在发现中"], in_progress=True)
     _rediscovering = True
@@ -1233,6 +1245,7 @@ async def rediscover_mcp_tools(*, timeout: float | None = None) -> McpRediscover
         errors = [f"{server.name}: {server.error}" for server in servers if server.error]
         # 原子替换：单次赋值完成换代，上面没有任何 await 夹在「发现完成」与这里之间被改写。
         _registry = candidate
+        _registry_generation += 1
         logger.info(
             "MCP 重发现完成：%d 个 server，%d 个工具%s",
             len(servers),
@@ -1377,6 +1390,7 @@ __all__ = [
     "RuntimeFailureReporter",
     "build_toolset",
     "get_mcp_registry",
+    "get_mcp_registry_generation",
     "load_server_configs",
     "make_result_processor",
     "mcp_tool_permissions",

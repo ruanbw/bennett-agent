@@ -128,6 +128,38 @@ async def test_rediscover_success_replaces_registry_generation(monkeypatch):
     assert settings.mcp_servers == "demo=url:https://demo.example/mcp;fs=url:https://fs.example/mcp"
 
 
+async def test_rediscover_with_same_names_invalidates_cached_agent(monkeypatch):
+    """同名同工具的新一代也要换掉装配缓存：只改了 URL 时 `_mcp_prompt_names()` 完全一样。
+
+    否则在异步重发现窗口里用一个聊天按新 settings 建出的 Agent 会绑着旧注册表缓存在新
+    设置键下，等注册表换代后键仍然不变，旧 Agent 永远命中。
+    """
+    from app.services import agent_factory
+
+    old = _install_old_registry(monkeypatch)
+    old._discovered = [McpToolInfo(server="demo", name="echo", qualified_name="demo__echo", description="")]
+    monkeypatch.setattr(settings, "mcp_servers", "demo=url:https://old.example/mcp")
+    agent_factory.reset_agent_cache()
+    try:
+        before = agent_factory.build_agent("openai/gpt-4o")
+
+        # 管理员改了 URL：settings 键变了，但发现还没完成，注册表仍是旧一代。
+        monkeypatch.setattr(settings, "mcp_servers", "demo=url:https://new.example/mcp")
+        during = agent_factory.build_agent("openai/gpt-4o")
+        assert during is not before
+
+        generation_before = mcp_client.get_mcp_registry_generation()
+        _patch_list(monkeypatch, lambda _server_id: [("echo", "Echo")])
+        result = await admin_api.rediscover_mcp_servers(admin=make_user("admin"))
+        assert result.installed is True
+        assert mcp_client.get_mcp_registry_generation() > generation_before
+
+        after = agent_factory.build_agent("openai/gpt-4o")
+        assert after is not during
+    finally:
+        agent_factory.reset_agent_cache()
+
+
 async def test_rediscover_empty_config_installs_empty_generation(monkeypatch):
     """管理员把 server 全删掉再重发现：新一代就是空工具集，这是删配置的预期结果。"""
     _install_old_registry(monkeypatch)

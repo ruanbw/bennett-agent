@@ -443,6 +443,13 @@ def _mcp_prompt_names() -> tuple[str, ...]:
     return tuple(sorted(get_mcp_registry().qualified_names()))
 
 
+def _mcp_registry_generation() -> int:
+    """当前 MCP 注册表的代次：同名同工具的另一代（如只改 URL）靠它区分。"""
+    from app.tools.mcp_client import get_mcp_registry_generation
+
+    return get_mcp_registry_generation()
+
+
 @lru_cache(maxsize=AGENT_CACHE_SIZE)
 def _build_agent_cached(
     model_name: str,
@@ -502,7 +509,7 @@ def _mcp_toolsets() -> list[AbstractToolset[Any]]:
 
     这里返回的列表对单个已构建的 Agent 是快照：工具重发现（`mcp_client.rediscover_mcp_tools`）
     换掉的是全局注册表的新一代，已构建 Agent 手里的旧列表不受影响，在途流用旧工具集跑完；
-    新对话构建时经缓存键里的工具名变化拿到新一代。
+    新对话构建时经缓存键里的注册表代次变化拿到新一代。
     """
     from app.tools.mcp_client import get_mcp_registry
 
@@ -528,11 +535,12 @@ def build_agent(
     客户端换大小写就能把 32 个槽位挤满。`target` 由调用方异步查库解析，`None` 走环境变量。
     """
     # 发现结果进缓存键：lifespan 先发现再服务，但测试/热重载可能先装配后补发现；
-    # 不进键的话第一次渲染的空 MCP 段会被永久缓存。
+    # 不进键的话第一次渲染的空 MCP 段会被永久缓存。注册表代次也必须进键：换代后
+    # server 名、工具名可能完全相同（只改了 URL），只看名字会永远命中绑着旧 toolset 的 Agent。
     return _build_agent_cached(
         model_name,
         normalize_reasoning_effort(reasoning_effort),
-        (*_settings_cache_key(), _mcp_prompt_names()),
+        (*_settings_cache_key(), _mcp_prompt_names(), _mcp_registry_generation()),
         target,
     )
 
