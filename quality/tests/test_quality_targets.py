@@ -48,6 +48,28 @@ def test_system_prompt_comes_from_production_template() -> None:
     assert "隔离执行环境" in prompt
 
 
+def test_lab_tool_specs_match_production_and_prompt_renders_todo_write() -> None:
+    """Prompt Lab 的工具面必须与生产注册表同形，否则测出来的不是同一件事。
+
+    生产挂载了 `todo_write`，模板里的待办分支也按它渲染；实验室的 TOOL_SPECS
+    （以及由 TOOL_NAMES 派生的 DEFAULT_LAB_TOOLS）漏掉它，就永远看不到那段提示词。
+    """
+    from app.tools import get_registry
+    from quality.targets.tools import TOOL_SPECS
+
+    production = {tool.name: tool.function_schema.json_schema for tool in get_registry().all_tools()}
+    lab = {spec.name: spec for spec in TOOL_SPECS}
+
+    assert set(lab) == set(production)
+    for name, schema in production.items():
+        assert set(lab[name].parameters["properties"]) == set(schema.get("properties", {})), name
+        assert lab[name].parameters.get("required", []) == list(schema.get("required", [])), name
+
+    prompt = PromptLabTarget(driver=ScriptedDriver([{"say": "ok"}])).system_prompt()
+    assert "todo_write" in prompt
+    assert "任务清单" in prompt
+
+
 def test_scripted_run_pairs_tool_events() -> None:
     driver = ScriptedDriver([{"call": "get_current_time", "args": {}}, {"say": "今天是 2026-03-15。"}])
     target = PromptLabTarget(driver=driver)
