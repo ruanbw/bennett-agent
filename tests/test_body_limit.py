@@ -6,6 +6,8 @@ Starlette/uvicorn 默认不限制 body；同步接口的单条 payload 校验发
 
 import logging
 
+import pytest
+
 from app import server
 from app.config import settings
 from app.middleware import MaxBodySizeMiddleware
@@ -180,3 +182,44 @@ def test_middleware_limit_follows_the_live_setting():
         settings.max_request_body_bytes = original
     # 显式传入的值仍然优先：测试要固定阈值时不必改全局配置
     assert MaxBodySizeMiddleware(lambda *_: None, max_bytes=99).limit == 99  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("mode", ["chunked", "understated-content-length"])
+async def test_over_limit_body_is_413_through_the_full_middleware_stack(monkeypatch, mode):
+    """完整中间件栈里超限也是 413，不能被内侧的 UnhandledErrorMiddleware 吞成 500。
+
+    `UnhandledErrorMiddleware` 注册在 `MaxBodySizeMiddleware` 内侧：路由读 body 时
+    `limited_receive` 抛出的 `_BodyTooLarge` 会先经过它。原来的裸 `except Exception`
+    把它当未处理异常回 500，`request_body_too_large_total` 也不计数。这里用
+    `create_app()` 的真实中间件顺序加一条只读原始 body 的临时路由走通整条链路；
+    `chunked` 没有 Content-Length，`understated-content-length` 声明的值小于实际上限。
+    """
+    import httpx
+    from fastapi import Request
+
+    app = server.create_app()
+
+    @app.post("/api/_test_body_limit_probe")
+    async def read_body(request: Request) -> dict[str, bool]:
+        await request.body()
+        return {"ok": True}
+
+    monkeypatch.setattr(settings, "max_request_body_bytes", 100)
+    before = metrics.counter_value(REQUEST_BODY_TOO_LARGE_TOTAL, phase="before_response_started")
+
+    async def chunks():
+        yield b"x" * 60
+        yield b"x" * 60
+
+    transport = httpx.ASGITransport(app=app, raise_app_exceptions=False)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        if mode == "chunked":
+            response = await client.post("/api/_test_body_limit_probe", content=chunks())
+        else:
+            response = await client.post(
+                "/api/_test_body_limit_probe", content=b"x" * 120, headers={"content-length": "10"}
+            )
+
+    assert response.status_code == 413, response.text
+    assert response.json()["detail"] == "请求体过大，已拒绝"
+    assert metrics.counter_value(REQUEST_BODY_TOO_LARGE_TOTAL, phase="before_response_started") == before + 1

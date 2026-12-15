@@ -12,6 +12,7 @@ from typing import Any
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.openapi.utils import get_openapi
+from starlette.requests import ClientDisconnect
 
 from app.api.admin import router as admin_router
 from app.api.attachments import router as attachments_router
@@ -37,7 +38,7 @@ from app.db import (
     run_tombstone_sweeper,
     verify_schema_at_head,
 )
-from app.middleware import MaxBodySizeMiddleware, OriginGuardMiddleware, SecurityHeadersMiddleware
+from app.middleware import MaxBodySizeMiddleware, OriginGuardMiddleware, SecurityHeadersMiddleware, _BodyTooLarge
 from app.observability import HttpMetricsMiddleware, RequestContextMiddleware
 from app.prompts import prompt_manager
 from app.services.agent_factory import aclose_agent_clients
@@ -583,6 +584,11 @@ class UnhandledErrorMiddleware:
 
         try:
             await self.app(scope, receive, send_wrapper)
+        except (_BodyTooLarge, ClientDisconnect):
+            # 这两个不是未处理异常：前者是 MaxBodySizeMiddleware 的请求体上限控制流
+            # （由它负责回 413 并计数），后者是客户端主动断开。必须原样放给外层中间件，
+            # 不能被下面的 500 兜底抢走。
+            raise
         except Exception:
             if started:
                 # SSE / 流式响应已经发出 200：只能交给最外层记录并断开，不能再写第二个响应。
