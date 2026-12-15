@@ -418,6 +418,9 @@ function scheduleTimeoutRetry(gen: number): void {
 
 /** 4xx 里除了游标/限流都是「请求本身不对」：重试只会一直撞同一面墙。 */
 function isRetryable(err: unknown): boolean {
+  // 游标循环守卫的结论是「停止自动重试」：它不是网络故障，再 scheduleRetry 只会
+  // 重入 pump、再次 giveup，把「停下来」变成另一种无限重试。
+  if (err instanceof SyncCursorLoopError) return false;
   if (err instanceof SyncHttpError) return !err.isFatal;
   return true;
 }

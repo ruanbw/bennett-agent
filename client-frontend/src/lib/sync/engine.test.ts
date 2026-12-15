@@ -405,4 +405,41 @@ describe('游标失效循环守卫', () => {
       if (fakeTimers) vi.useRealTimers();
     }
   });
+
+  it('守卫放弃后不再安排重试：推进退避时间也不会再发拉取请求', async () => {
+    let fakeTimers = false;
+    try {
+      vi.stubGlobal('navigator', { onLine: true });
+      await seedCursor('u_cursor_loop2');
+      vi.useFakeTimers();
+      fakeTimers = true;
+      let nextCursor = 2;
+      mocks.pullRows.mockImplementation(async (requestedCursor: string | null) => {
+        if (requestedCursor !== null) throw new SyncHttpError('游标已失效', 410, 'invalid_cursor');
+        return {
+          cursor: `v1:${nextCursor++}`,
+          has_more: false,
+          conversations: [],
+          messages: [],
+        };
+      });
+
+      startSync('u_cursor_loop2');
+      for (let i = 0; i < 100 && getStatus().lastError === null; i += 1) {
+        await vi.advanceTimersByTimeAsync(100);
+      }
+      expect(getStatus().lastError).toContain('已停止自动重试');
+      const callsAtGiveUp = mocks.pullRows.mock.calls.length;
+      expect(callsAtGiveUp).toBe(7);
+
+      // 原本 scheduleRetry 会在退避（2s 起）后重入 pump，又一次 410 → giveup，无限循环。
+      // 守卫已经给出「停止自动重试」的结论，推进再久也不该再多打一次拉取。
+      await vi.advanceTimersByTimeAsync(120_000);
+      expect(mocks.pullRows).toHaveBeenCalledTimes(callsAtGiveUp);
+      expect(getStatus().lastError).toContain('已停止自动重试');
+    } finally {
+      stopSync();
+      if (fakeTimers) vi.useRealTimers();
+    }
+  });
 });
