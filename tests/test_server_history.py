@@ -303,6 +303,26 @@ def test_unsynced_tail_requires_the_request_prefix_to_match_the_rebuilt_history(
     assert server_history.adapt_sync_rows(synced_rows, request_messages=request, approvals=None) is None
 
 
+def test_window_is_taken_before_shaping_to_match_the_client_replay():
+    """客户端先 slice(-30) 再 shape；服务端必须先切窗再 _shape。
+
+    这批 32 行里最后 30 行含 3 条相邻 assistant，shape 会合并成 1 条（30 → 28）。
+    先 shape 再切窗的话会多留 m0/m1 这两条旧行（30 条），与客户端的 28 条不一致。
+    """
+    roles = ["user" if index % 2 == 0 else "assistant" for index in range(32)]
+    roles[4] = "assistant"  # 与 m3、m5 连成 3 条相邻 assistant（shape 合并 3→1）
+    rows = [row(roles[index], {"content": f"m{index}"}, seq=index + 1) for index in range(32)]
+
+    expected = [("user", "m2"), ("assistant", "m3\n\nm4\n\nm5")]
+    expected += [("user" if index % 2 == 0 else "assistant", f"m{index}") for index in range(6, 32)]
+    request = [ChatMessage(role=role, content=content) for role, content in expected]
+    request.append(ChatMessage(role="user", content="尾问题"))
+
+    rebuilt = server_history.adapt_sync_rows(rows, request_messages=request, approvals=None)
+    assert rebuilt is not None
+    assert [message.content for message in rebuilt] == [content for _role, content in expected] + ["尾问题"]
+
+
 def test_malformed_payload_shapes_fall_back_instead_of_guessing():
     reply = [ChatMessage(role="user", content="问")]
     # content 不是字符串：前端记录里 content 恒为字符串，出现别类型是损坏，整批回落。

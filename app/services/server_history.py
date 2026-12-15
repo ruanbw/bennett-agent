@@ -36,9 +36,10 @@
 
 一期范围（诚实收窄，不是最终形态）：
 
-- 窗口取最近 30 行（`SERVER_HISTORY_WINDOW`，与前端 `HISTORY_LIMIT` 同值），镜像
-  `loadContextMessages` 的取窗方式，让「同内容两种来源 → 同一模型消息序列」的不变量在
-  长会话上也成立；全量重建 + 服务端窗口管理是二期的事。
+- 窗口先对适配后的行按前端 `slice(-limit)` 取最近 30 条（`SERVER_HISTORY_WINDOW`，与前端
+  `HISTORY_LIMIT` 同值）再 `_shape`，与 `loadContextMessages` 的 `slice → shape` 同序；
+  若反过来先 shape 再切窗，窗口内的空白 user / 相邻同角色被整理掉后不足 30 条，会往回
+  多补 1–2 条旧行。全量重建 + 服务端窗口管理是二期的事。
 - 不复制前端的字符裁剪（单条截断 / 总量丢最旧 / 附件预算裁剪）：适配中超出 `ChatMessage`
   自身字段上限的行直接整批回落回放，让既有裁剪路径继续兜底。重建结果按 `chat_history_chars`
   的同一口径（`content` + `thinking` + 工具调用三字段）超过 `MAX_HISTORY_CHARS` 时也整批
@@ -68,8 +69,10 @@ logger = logging.getLogger(__name__)
 
 #: 重建窗口的行数，与前端 `HISTORY_LIMIT`（`client-frontend/src/lib/constants.ts`）同值：
 #: 客户端回放本来就只取最近 30 条记录，服务端副本若取全量，同一会话在两种来源下会给模型
-#: 完全不同的上下文（尤其长会话会直接撞 `MAX_HISTORY_CHARS` 被拒）。多取 2 行是给形状整理
-#: （丢空白 user、合并同角色相邻、丢首条非 user）留的余量，最终在适配末尾再裁回窗口。
+#: 完全不同的上下文（尤其长会话会直接撞 `MAX_HISTORY_CHARS` 被拒）。窗口必须先切再整理
+#: 形状（同前端 `slice(-limit)` → `shapeContextMessages`）：反过来先 shape 时，窗口里的
+#: 空白 user / 相邻同角色会先被丢掉／合并，条数不足 30，切窗就会多补 1–2 条旧行。
+#: 多取 2 行是给续跑先剔掉末行待审批 assistant 后仍能切满 30 行留的余量。
 SERVER_HISTORY_WINDOW = 30
 _FETCH_ROWS = SERVER_HISTORY_WINDOW + 2
 
@@ -266,7 +269,7 @@ def _shape(messages: list[ChatMessage]) -> list[ChatMessage]:
 
 
 def _window(messages: list[ChatMessage]) -> list[ChatMessage]:
-    """裁回最近 `SERVER_HISTORY_WINDOW` 条并丢开头非 user（与前端slice再对齐同序）。"""
+    """在 `_shape` 之前按前端 `slice(-limit)` 的次序取最近 `SERVER_HISTORY_WINDOW` 条。"""
     windowed = messages[-SERVER_HISTORY_WINDOW:]
     while windowed and windowed[0].role != "user":
         windowed = windowed[1:]
@@ -326,6 +329,9 @@ def adapt_sync_rows(
             return None
         adapted.append(message)
 
+    # 先切窗再整理形状（同前端 slice(-limit) → shapeContextMessages 的先后）：若先 _shape
+    # 再 _window，窗口里的相邻同角色被合并后条数不足 30，窗口会往回多补旧行。
+    adapted = _window(adapted)
     shaped = _shape(adapted)
 
     if resuming:
@@ -335,8 +341,8 @@ def adapt_sync_rows(
             # 副本在待审批行之前还有一条 assistant（占位行被同步过的异常形状）：
             # 合成条会与它相邻同角色，回落回放而不是发一份必然非法的历史。
             return None
-        result = _window([*shaped, synthetic])
-        # 合成条被窗口裁掉或开头被丢成非 user 开头都意味着形状已坏，回落比硬发更安全。
+        result = [*shaped, synthetic]
+        # 合成条缺失或开头被丢成非 user 开头都意味着形状已坏，回落比硬发更安全。
         if not result or result[-1] is not synthetic and result[-1] != synthetic:
             return None
         if result[0].role != "user":
@@ -361,7 +367,7 @@ def adapt_sync_rows(
         else:
             # 副本为空、或副本尾部 user 与请求末条不是同一条：两边已分叉，回落。
             return None
-        result = _window(shaped)
+        result = shaped
         if not result or result[-1].role != "user":
             return None
 
