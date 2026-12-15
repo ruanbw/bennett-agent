@@ -455,8 +455,9 @@ class ResilientToolset(WrapperToolset[None]):
         self, name: str, tool_args: dict[str, Any], ctx: RunContext[None], tool: ToolsetTool[None]
     ) -> Any:  # noqa: ANN401
         if self._unavailable:
-            # 进入阶段已确认 server 不可用：直接给模型现成的失败文案，不再碰底层 toolset。
-            return _tool_unreachable_message(name, self._entry_error or "RuntimeError")
+            # 进入阶段已确认 server 不可用：不再碰底层 toolset，但失败必须走 `ToolFailed`，
+            # 返回普通字符串会被 pydantic-ai 记成 `outcome=success`。
+            raise _tool_unreachable_error(name, self._entry_error or "RuntimeError")
         try:
             return await self.wrapped.call_tool(name, tool_args, ctx, tool)
         except ToolFailed:
@@ -469,7 +470,7 @@ class ResilientToolset(WrapperToolset[None]):
             # 必须抛 `ToolFailed` 而不是返回文案：普通字符串会被包成 `outcome=success` 的
             # `ToolReturnPart`，断连与协议错误在轨迹里显示成绿色成功、`tool_executions_total`
             # 的 failed 永不计数——而这一层存在的理由正是这些故障。
-            raise _tool_unreachable_error(name, exc) from exc
+            raise _tool_unreachable_error(name, type(exc).__name__) from exc
 
 
 @dataclass(frozen=True)
@@ -553,9 +554,9 @@ def _tool_unreachable_message(name: str, error_type: str) -> str:
     )
 
 
-def _tool_unreachable_error(name: str, exc: BaseException) -> Exception:
+def _tool_unreachable_error(name: str, error_type: str) -> Exception:
     """把 `_tool_unreachable_message` 包成 `ToolFailed`：调用阶段的失败必须落成 failed outcome。"""
-    return ToolFailed(_tool_unreachable_message(name, type(exc).__name__))
+    return ToolFailed(_tool_unreachable_message(name, error_type))
 
 
 def _tool_binary_too_large_error(config: McpServerConfig, name: str, size: int) -> Exception:

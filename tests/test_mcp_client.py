@@ -1024,8 +1024,11 @@ async def test_enter_failure_is_retried_next_round_and_recovers():
     assert stub.exit_calls == 1
 
 
-async def test_call_tool_after_enter_failure_returns_failure_text():
-    """进入失败后底层连接不存在：`call_tool` 要给现成的失败文案，而不是再抛一次连接错误。"""
+async def test_call_tool_after_enter_failure_raises_tool_failed():
+    """进入失败后底层连接不存在：`call_tool` 要给现成的失败文案，但必须抛 `ToolFailed`。
+
+    返回普通字符串会被 pydantic-ai 记成 `outcome=success`，与真正的失败在轨迹里分不出来。
+    """
     stub = _StubToolset(
         ["dead__echo"],
         enter_error=ConnectionError("server gone"),
@@ -1034,12 +1037,13 @@ async def test_call_tool_after_enter_failure_returns_failure_text():
     toolset = ResilientToolset(stub, server="dead")
     await toolset.__aenter__()
 
-    result = await toolset.call_tool("dead__echo", {}, run_context(), stub.make_tool("dead__echo"))
+    with pytest.raises(ToolFailed) as exc:
+        await toolset.call_tool("dead__echo", {}, run_context(), stub.make_tool("dead__echo"))
 
-    assert isinstance(result, str)
-    assert "MCP 工具 dead__echo 本次调用失败" in result
-    assert "ConnectionError" in result
-    assert "不要原样重试" in result
+    message = str(exc.value)
+    assert "MCP 工具 dead__echo 本次调用失败" in message
+    assert "ConnectionError" in message
+    assert "不要原样重试" in message
 
 
 async def test_one_dead_server_does_not_block_a_live_one_in_the_same_run():
