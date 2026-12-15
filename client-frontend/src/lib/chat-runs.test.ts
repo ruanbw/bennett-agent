@@ -831,4 +831,84 @@ describe('stopChatRun（停止键：灰度路径先请求取消再断跟随）',
     expect(mocks.cancelChatRun).not.toHaveBeenCalled()
     expect(getRun('a')?.controller.signal.aborted).toBe(true)
   })
+
+  it('run id 还没回来就点停止：记下意图，onRunId 到达后补发一次取消再断本地', async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const order: string[] = [];
+    mocks.streamChat.mockImplementation(async function* (params: {
+      onRunId?: (id: string) => void;
+      signal: AbortSignal;
+    }) {
+      await gate;
+      params.onRunId?.('run_late_stop');
+      // 重复回调不能把已经消费掉的意图再兑现一次
+      params.onRunId?.('run_late_stop');
+      await new Promise<void>((_resolve, reject) => {
+        const abort = (): void => {
+          order.push('abort');
+          reject(Object.assign(new Error('已中止'), { name: 'AbortError' }));
+        };
+        if (params.signal.aborted) abort();
+        else params.signal.addEventListener('abort', abort, { once: true });
+      });
+      yield { type: 'done' } as const;
+    });
+    mocks.cancelChatRun.mockImplementation(async (runId: string) => {
+      order.push(`cancel:${runId}`);
+      return { run_id: runId, state: 'running', segment_no: 1, last_seq: 1, cancel_requested: true };
+    });
+
+    start();
+    await vi.waitFor(() => expect(mocks.streamChat).toHaveBeenCalled());
+
+    await stopChatRun('a');
+
+    // run id 还在路上：连接不能先断（断了就永远读不到响应头），也还发不了取消
+    expect(mocks.cancelChatRun).not.toHaveBeenCalled();
+    expect(getRun('a')?.controller.signal.aborted).toBe(false);
+
+    release();
+    await vi.waitFor(() => expect(getRun('a')?.finished).toBe(true));
+
+    // 取消先于本地断观看，且整个意图只兑现一次
+    expect(order).toEqual(['cancel:run_late_stop', 'abort']);
+    expect(mocks.cancelChatRun).toHaveBeenCalledTimes(1);
+    expect(getRun('a')?.stopped).toBe(true);
+  });
+
+  it('停止早于响应头且老服务端没有 run id：头处理完确认后立刻断本地，不一直等 id', async () => {
+    let settleHeaders!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      settleHeaders = resolve;
+    });
+    mocks.streamChat.mockImplementation(async function* (params: {
+      onRunIdSettled?: () => void;
+      signal: AbortSignal;
+    }) {
+      await gate;
+      params.onRunIdSettled?.();
+      await new Promise<void>((_resolve, reject) => {
+        const abort = (): void =>
+          reject(Object.assign(new Error('已中止'), { name: 'AbortError' }));
+        if (params.signal.aborted) abort();
+        else params.signal.addEventListener('abort', abort, { once: true });
+      });
+      yield { type: 'done' } as const;
+    });
+
+    start();
+    await vi.waitFor(() => expect(mocks.streamChat).toHaveBeenCalled());
+
+    await stopChatRun('a');
+    expect(getRun('a')?.controller.signal.aborted).toBe(false);
+
+    settleHeaders();
+    await vi.waitFor(() => expect(getRun('a')?.finished).toBe(true));
+
+    expect(mocks.cancelChatRun).not.toHaveBeenCalled();
+    expect(getRun('a')?.stopped).toBe(true);
+  });
 })

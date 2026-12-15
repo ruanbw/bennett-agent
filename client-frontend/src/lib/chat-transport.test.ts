@@ -943,6 +943,40 @@ describe('后台 run 灰度路径（响应头 run_id / 帧 seq / 续看）', () 
     expect(runIds).toEqual([])
   })
 
+  it('响应头处理完回调 onRunIdSettled：有 run id 时在 onRunId 之后，没有时也通知', async () => {
+    stubFetch({
+      body: bodyFrom([frame({ type: 'done' })]),
+      headers: { 'content-type': 'text/event-stream', 'x-chat-run-id': 'run_settled1' },
+    })
+    const withId: string[] = []
+    for await (const _ of streamChat({
+      sessionId: SESSION_ID,
+      model: null,
+      reasoningEffort: null,
+      messages: [],
+      onRunId: (id) => withId.push(`id:${id}`),
+      onRunIdSettled: () => withId.push('settled'),
+      signal: NO_SIGNAL,
+    })) {
+      // 只关心回调顺序
+    }
+    expect(withId).toEqual(['id:run_settled1', 'settled'])
+
+    stubFetch({ body: bodyFrom([frame({ type: 'done' })]) })
+    const withoutId: string[] = []
+    for await (const _ of streamChat({
+      sessionId: SESSION_ID,
+      model: null,
+      reasoningEffort: null,
+      messages: [],
+      onRunIdSettled: () => withoutId.push('settled'),
+      signal: NO_SIGNAL,
+    })) {
+      // 老服务端没有这个头，但「不会再有 onRunId」这件事仍要通知
+    }
+    expect(withoutId).toEqual(['settled'])
+  })
+
   it('续跑带 approvals 时上行 run_id；普通请求不带', async () => {
     const fetchMock = stubFetch({ body: bodyFrom([frame({ type: 'done' })]) })
     const bodies: Array<Record<string, unknown>> = []

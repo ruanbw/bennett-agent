@@ -150,13 +150,45 @@ export function abortAllRuns(): void {
 export async function stopChatRun(sessionId: string): Promise<void> {
   const run = getRun(sessionId);
   if (!run || run.finished) return;
-  if (run.serverRunId) {
-    const snapshot = await cancelChatRun(run.serverRunId);
-    if (!snapshot) {
-      console.warn('后台 run 取消请求未获确认，仍按本地停止收尾（服务端意图未落库）:', run.serverRunId);
+  if (!run.serverRunId) {
+    if (runIdSettled.has(run)) {
+      // 响应头已经处理完（或首帧已到）且没有 run id：老路径没有可取消的服务端 run，
+      // 保持纯断开语义。
+      abortRun(sessionId);
+    } else {
+      // run id 还在路上（executeRun 可能还在 loadContextMessages / 等响应头）。
+      // 此刻不能 abort：连接一断，X-Chat-Run-Id 就永远读不到，服务端后台 run 无人取消。
+      // 先记下意图，等 onRunId 回来再补发取消。
+      pendingServerCancels.add(run);
     }
+    return;
   }
-  abortRun(sessionId);
+  await cancelRunAndAbort(run);
+}
+
+/**
+ * 点停止时 run id 还没回来（响应头在途）的取消意图。onRunId 到达后消费一次：
+ * 取消请求发完再把那一轮本地观看断掉。
+ */
+const pendingServerCancels = new WeakSet<RunState>();
+
+/**
+ * 已经确认不会再有 serverRunId 的 run：响应头处理完（有无 run id 都算），或者已经
+ * 收到首个事件（没有新的响应头回调时，收到事件同样说明头早已处理过）。
+ *
+ * stopChatRun 靠它区分「run id 还在路上」与「老路径根本没有 run id」。
+ */
+const runIdSettled = new WeakSet<RunState>();
+
+/** 取消一个已经知道 run id 的 run，随后断掉本地观看。 */
+async function cancelRunAndAbort(run: RunState): Promise<void> {
+  const runId = run.serverRunId;
+  if (!runId) return;
+  const snapshot = await cancelChatRun(runId);
+  if (!snapshot) {
+    console.warn('后台 run 取消请求未获确认，仍按本地停止收尾（服务端意图未落库）:', runId);
+  }
+  abortRun(run.sessionId);
 }
 
 /**
@@ -603,12 +635,25 @@ async function executeRun(
       runId: resuming ? run.serverRunId : null,
       onRunId: (id) => {
         run.serverRunId = id;
+        // 停止早于响应头：run id 现在才到，补发取消（意图消费一次）。
+        if (pendingServerCancels.delete(run)) void cancelRunAndAbort(run);
+      },
+      onRunIdSettled: () => {
+        runIdSettled.add(run);
+        // 响应头处理完仍没有 id（灰度开关关闭 / 老服务端）：老路径没有可取消的服务端
+        // run，若用户已点停止，直接断本地观看。
+        if (!run.serverRunId && pendingServerCancels.delete(run)) {
+          run.controller.abort();
+        }
       },
       onSeq: (seq) => {
         if (seq > (run.lastSeq ?? 0)) run.lastSeq = seq;
       },
       signal: controller.signal,
     })) {
+      // 读到首帧时响应头早已处理过：此时还没有 serverRunId 就确认是老路径（没有 run
+      // id 可等），停止键据此立刻走纯断开路径（也兜住未提供 onRunIdSettled 的调用）。
+      if (!run.serverRunId) runIdSettled.add(run);
       if (applyEvent(sessionId, event)) flushPartial();
     }
   } catch (err) {

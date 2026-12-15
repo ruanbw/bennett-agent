@@ -154,6 +154,11 @@ export interface StreamChatParams {
    * 刷新后凭它续看。开关关闭时老服务端没有这个头，回调不触发。
    */
   onRunId?: (runId: string) => void;
+  /**
+   * 响应头已处理完（有没有 `X-Chat-Run-Id` 都会调一次）：调用方据此知道不会再收到
+   * `onRunId` 了。停止键靠它区分「run id 还在路上」与「老路径根本没有 run id」。
+   */
+  onRunIdSettled?: () => void;
   /** 每帧 `id: <seq>` 的回调：游标推进的唯一信号（持续化层据此落 lastSeq）。无 id 的老帧不触发。 */
   onSeq?: (seq: number) => void;
   signal: AbortSignal;
@@ -414,6 +419,7 @@ export async function* streamChat({
   approvalToken = null,
   runId = null,
   onRunId,
+  onRunIdSettled,
   onSeq,
   signal,
 }: StreamChatParams): AsyncGenerator<ChatEvent> {
@@ -481,6 +487,8 @@ export async function* streamChat({
   // 保证 saveProgress 写下的记录里 run_id 与首批内容配对。
   const headerRunId = response.headers.get('x-chat-run-id');
   if (headerRunId) onRunId?.(headerRunId);
+  // 头处理完就通知一次：此后不会再有 onRunId（有的话已经在上面的同步调用里报过）。
+  onRunIdSettled?.();
 
   let sawTerminal = false;
   let damaged = false;
