@@ -471,8 +471,9 @@ _API_TAGS = [
 
 
 #: 不需要登录、因而不该在文档里标「需要 cookie 会话」的端点。
+#: reset-password / mfa/verify 只凭请求体里的令牌 / 半程令牌，不依赖当前用户 cookie。
 #: 刻意显式：新增公开端点必须改这里，`tests/test_server.py` 会逼你做这个决定。
-_PUBLIC_PATHS = frozenset({"/api/auth/register", "/api/auth/login"})
+_PUBLIC_PATHS = frozenset({"/api/auth/register", "/api/auth/login", "/api/auth/reset-password", "/api/auth/mfa/verify"})
 
 #: OpenAPI 里的 HTTP 方法（`paths` 下还有 `parameters` 这类非方法键，必须过滤掉）。
 _HTTP_METHODS = frozenset({"get", "post", "put", "patch", "delete", "head", "options"})

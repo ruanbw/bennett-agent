@@ -191,6 +191,19 @@ def test_openapi_marks_session_endpoints_but_not_the_public_ones():
     assert spec["paths"]["/api/auth/register"]["post"].get("security") is None
 
 
+def test_openapi_marks_token_only_auth_routes_as_public():
+    """reset-password 与 mfa/verify 只凭令牌 / 半程令牌，不依赖当前会话 cookie。
+
+    `_PUBLIC_PATHS` 漏了这两条时，生成的 OpenAPI 会标 `APIKeyCookie`，客户端生成器在
+    尚未登录时就会伸手要会话 cookie（与 login/register 同一个死循环）。
+    """
+    spec = server.create_app().openapi()
+
+    for path in ("/api/auth/reset-password", "/api/auth/mfa/verify"):
+        assert path in server._PUBLIC_PATHS
+        assert spec["paths"][path]["post"].get("security") is None
+
+
 def test_every_operation_outside_the_public_list_requires_the_cookie():
     """新增一个公开端点必须显式改清单，而不是悄悄多出一个没有认证说明的接口。"""
     spec = server.create_app().openapi()
