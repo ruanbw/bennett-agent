@@ -17,12 +17,13 @@
 import json
 import logging
 import uuid
+from types import SimpleNamespace
 
 import pytest
 
 from app.config import settings
 from app.services.model_service import gateway as gateway_module
-from app.services.model_service import provider_sync, upstream
+from app.services.model_service import provider_repo, provider_sync, upstream
 from app.services.model_service.gateway import (
     build_models_url,
     fallback_model_list,
@@ -1157,3 +1158,88 @@ async def test_gateway_small_streamed_response_parses_normally(monkeypatch):
     assert [model.id for model in result.models] == ["a/one"]
     assert result.default_model == "a/one"
     assert result.models[0].is_default is True
+
+
+# ---------------------------------------------------------------------
+# 全局默认模型：并发切换必须串行化
+# ---------------------------------------------------------------------
+
+
+class _DefaultSwitchSession(_FakeSessionCtx):
+    """默认模型写路径替身：记录 execute，`bind` 用来声明数据库方言。"""
+
+    def __init__(self, *, dialect: str = "postgresql") -> None:
+        super().__init__()
+        self.bind = SimpleNamespace(dialect=SimpleNamespace(name=dialect))
+        self.executed: list = []
+        self.added: list = []
+        self.model: object | None = None
+        self.is_default_at_execute: list[bool | None] = []
+
+    async def execute(self, statement):  # noqa: ANN001, ANN202
+        self.executed.append(statement)
+        self.is_default_at_execute.append(getattr(self.model, "is_default", None))
+        return None
+
+    def add(self, row) -> None:  # noqa: ANN001
+        self.added.append(row)
+
+    async def get(self, *_args):  # noqa: ANN002, ANN202
+        return self.model
+
+
+async def test_clear_default_model_takes_postgres_advisory_lock_before_clearing():
+    """Postgres 上要先取事务级锁再清默认：否则两个并发请求都清 0 行再各自设默认，会留下两条默认。"""
+    session = _DefaultSwitchSession()
+
+    await provider_repo.clear_default_model(session)
+
+    assert len(session.executed) == 2
+    lock_sql = str(session.executed[0])
+    assert "pg_advisory_xact_lock" in lock_sql
+    assert "hashtext('provider_model:default')" in lock_sql
+    clear_sql = str(session.executed[1])
+    assert "UPDATE provider_model" in clear_sql
+    assert session.executed[1].compile().params["is_default"] is False
+
+
+async def test_clear_default_model_skips_advisory_lock_off_postgres():
+    """SQLite 没有 advisory lock：只发清默认的 UPDATE，单测/本地 sqlite 不被不存在的函数打断。"""
+    session = _DefaultSwitchSession(dialect="sqlite")
+
+    await provider_repo.clear_default_model(session)
+
+    assert len(session.executed) == 1
+    assert "pg_advisory_xact_lock" not in str(session.executed[0])
+    assert session.executed[0].compile().params["is_default"] is False
+
+
+async def test_update_model_default_switch_takes_lock_before_clear_and_set(monkeypatch):
+    """设默认的写路径必须在清旧默认、置 `is_default=True` 之前先拿到锁（锁覆盖整段切换）。"""
+    model = SimpleNamespace(
+        id=uuid.uuid4(),
+        model_id="vendor/model",
+        display_name="模型",
+        description=None,
+        reasoning=None,
+        supported_reasoning_levels=[],
+        context_window=None,
+        max_output_tokens=None,
+        enabled=True,
+        is_default=False,
+        min_role="user",
+        supports_vision=None,
+    )
+    session = _DefaultSwitchSession()
+    session.model = model
+    monkeypatch.setattr(provider_sync, "async_session_maker", lambda: session)
+    monkeypatch.setattr(provider_sync, "_log_provider_write", _noop_async)
+
+    result = await provider_sync.update_provider_model(model.id, is_default=True)
+
+    assert result is model
+    assert len(session.executed) == 2
+    assert "pg_advisory_xact_lock" in str(session.executed[0])
+    assert session.is_default_at_execute == [False, False], "取锁与清旧默认必须发生在设默认之前"
+    assert model.is_default is True
+    assert session.commits == 1

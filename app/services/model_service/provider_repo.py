@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from types import MappingProxyType
 
-from sqlalchemy import delete, select, update
+from sqlalchemy import delete, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -411,7 +411,18 @@ async def delete_model(session: AsyncSession, model_uuid: uuid.UUID) -> bool:
 
 
 async def clear_default_model(session: AsyncSession, *, keep_id: uuid.UUID | None = None) -> None:
-    """清掉默认标记，只留 `keep_id`：全局只能有一个默认模型。"""
+    """清掉默认标记，只留 `keep_id`：全局只能有一个默认模型。
+
+    先在 PostgreSQL 上取事务级 advisory lock，让「清默认 + 设默认」整段串行执行。否则两个
+    并发请求在 READ COMMITTED 下都先清、各自都看不到对方尚未提交的行，再各自设默认，库里
+    就会留下两条 `is_default=true`。等锁的请求拿到锁后，下面这条 UPDATE 能看到并清掉前一个
+    请求已提交的默认行。锁在事务结束（提交/回滚）时自动释放；SQLite 没有 advisory lock，
+    单测（无 `bind` 的假 session）与 SQLite 方言都跳过。
+    """
+    bind = getattr(session, "bind", None)
+    if getattr(getattr(bind, "dialect", None), "name", None) == "postgresql":
+        await session.execute(text("SELECT pg_advisory_xact_lock(hashtext('provider_model:default'))"))
+
     stmt = update(ProviderModel).values(is_default=False)
     if keep_id is not None:
         stmt = stmt.where(ProviderModel.id != keep_id)
