@@ -911,4 +911,76 @@ describe('stopChatRun（停止键：灰度路径先请求取消再断跟随）',
     expect(mocks.cancelChatRun).not.toHaveBeenCalled();
     expect(getRun('a')?.stopped).toBe(true);
   });
+
+  it('取消请求在飞期间旧 run 结束、同会话起了新 run：不误伤新 run 的控制器', async () => {
+    let releaseCancel!: (snapshot: unknown) => void;
+    mocks.cancelChatRun.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          releaseCancel = resolve;
+        }),
+    );
+
+    let releaseFirst!: () => void;
+    mocks.streamChat.mockImplementationOnce(async function* (params: {
+      onRunId?: (id: string) => void;
+    }) {
+      params.onRunId?.('run_stop_old');
+      yield { type: 'content', delta: 'A' } as ChatEvent;
+      await new Promise<void>((resolve) => {
+        releaseFirst = resolve;
+      });
+      yield { type: 'done' } as const;
+    });
+
+    start();
+    await vi.waitFor(() => expect(getRun('a')?.serverRunId).toBe('run_stop_old'));
+
+    const stopping = stopChatRun('a');
+    await vi.waitFor(() => expect(mocks.cancelChatRun).toHaveBeenCalledWith('run_stop_old'));
+
+    // 取消请求还在等：旧 run 自己走到了终点
+    releaseFirst();
+    await vi.waitFor(() => expect(getRun('a')?.finished).toBe(true));
+
+    mocks.streamChat.mockImplementationOnce(async function* (params: {
+      onRunId?: (id: string) => void;
+      signal: AbortSignal;
+    }) {
+      params.onRunId?.('run_stop_new');
+      yield { type: 'content', delta: 'B' } as ChatEvent;
+      await new Promise<void>((_resolve, reject) => {
+        const abort = (): void =>
+          reject(Object.assign(new Error('已中止'), { name: 'AbortError' }));
+        if (params.signal.aborted) abort();
+        else params.signal.addEventListener('abort', abort, { once: true });
+      });
+    });
+
+    const next = startChatRun({
+      sessionId: 'a',
+      assistantMsgId: 'm_b',
+      model: null,
+      reasoningEffort: null,
+    });
+    expect(next).not.toBeNull();
+    await vi.waitFor(() => expect(getRun('a')?.serverRunId).toBe('run_stop_new'));
+
+    // 取消终于回包：只该 abort 当初那一个 run（它已经结束），不能碰新 run
+    releaseCancel({
+      run_id: 'run_stop_old',
+      state: 'cancelled',
+      segment_no: 1,
+      last_seq: 1,
+      cancel_requested: true,
+    });
+    await stopping;
+
+    expect(next!.controller.signal.aborted).toBe(false);
+    expect(getRun('a')).toBe(next);
+
+    // 清理：别让悬挂的新 run 留到 afterEach
+    next!.controller.abort();
+    await vi.waitFor(() => expect(getRun('a')?.finished).toBe(true));
+  });
 })

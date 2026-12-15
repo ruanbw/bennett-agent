@@ -188,7 +188,9 @@ async function cancelRunAndAbort(run: RunState): Promise<void> {
   if (!snapshot) {
     console.warn('后台 run 取消请求未获确认，仍按本地停止收尾（服务端意图未落库）:', runId);
   }
-  abortRun(run.sessionId);
+  // 只断**当初被停止的那个 run**的控制器：取消请求最多等 5s，这段时间里旧 run 完全
+  // 可能已结束、同一会话甚至起了下一轮。await 之后再按 sessionId 查表会 abort 新 run。
+  run.controller.abort();
 }
 
 /**
