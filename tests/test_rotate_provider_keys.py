@@ -1,4 +1,4 @@
-"""密钥轮换脚本：两处密文（model_provider / app_setting）都要被重加密。
+"""密钥轮换脚本：三处密文（model_provider / app_setting / user.totp_secret）都要被重加密。
 
 脚本不参与服务运行，但它是「删掉上一把密钥」之前唯一的安全检查；漏掉一处，运维按文档
 走完流程就会永久丢失那一条凭据。这里用假 session 锁住收集与写回的语句形状。
@@ -60,10 +60,11 @@ class _Result:
 
 
 class _Session:
-    def __init__(self, module, *, provider_rows, setting_rows, rowcounts=None) -> None:
+    def __init__(self, module, *, provider_rows, setting_rows, user_rows=None, rowcounts=None) -> None:
         self.module = module
         self.provider_rows = provider_rows
         self.setting_rows = setting_rows
+        self.user_rows = user_rows or []
         self.rowcounts = list(rowcounts or [])
         self.executed = []
         self.committed = False
@@ -81,6 +82,8 @@ class _Session:
             return _Result(self.provider_rows)
         if sql.startswith("SELECT key, value FROM app_setting"):
             return _Result(self.setting_rows)
+        if sql.startswith('SELECT id, totp_secret FROM "user"'):
+            return _Result(self.user_rows)
         rowcount = self.rowcounts.pop(0) if self.rowcounts else 1
         return _Result(rowcount=rowcount)
 
@@ -122,6 +125,34 @@ async def test_collect_reencrypts_provider_and_system_config_secrets(monkeypatch
     assert [name for _row_id, name in broken] == ["lost"]
 
 
+async def test_collect_reencrypts_user_totp_secrets(monkeypatch):
+    module = _load_script()
+    user_id = uuid.uuid4()
+    broken_id = uuid.uuid4()
+    session = _Session(
+        module,
+        provider_rows=[],
+        setting_rows=[],
+        user_rows=[
+            (user_id, "enc:old:totp-pending"),
+            (uuid.uuid4(), "enc:new:totp-current"),
+            (broken_id, "enc:old:broken"),
+        ],
+    )
+    _install(monkeypatch, module, session)
+
+    pending, broken, up_to_date = await module._collect()
+
+    assert [(item.table, item.row_id, item.name) for item in pending] == [
+        ("user", str(user_id), str(user_id)),
+    ]
+    assert pending[0].ciphertext == "enc:new:totp-pending"
+    assert pending[0].expected_ciphertext == "enc:old:totp-pending"
+    assert up_to_date == 1
+    assert broken == [(str(broken_id), str(broken_id))]
+    assert any('FROM "user"' in sql and "totp_secret IS NOT NULL" in sql for sql, _params in session.executed)
+
+
 async def test_apply_updates_both_tables_with_optimistic_lock(monkeypatch):
     module = _load_script()
     provider_id = uuid.uuid4()
@@ -153,3 +184,29 @@ async def test_apply_updates_both_tables_with_optimistic_lock(monkeypatch):
     assert provider_params["row_id"] == provider_id
     assert "UPDATE app_setting" in setting_sql and "value = :expected_ciphertext" in setting_sql
     assert setting_params["row_id"] == "config:TAVILY_API_KEY"
+
+
+async def test_apply_updates_user_totp_secret_with_optimistic_lock(monkeypatch):
+    module = _load_script()
+    user_id = uuid.uuid4()
+    pending = [
+        module._Pending(
+            table="user",
+            row_id=str(user_id),
+            name=str(user_id),
+            ciphertext="enc:new:totp",
+            expected_ciphertext="enc:old:totp",
+        ),
+    ]
+    session = _Session(module, provider_rows=[], setting_rows=[], rowcounts=[1])
+    _install(monkeypatch, module, session)
+
+    skipped = await module._apply(pending)
+
+    assert skipped == []
+    ((sql, params),) = session.executed
+    assert 'UPDATE "user" SET totp_secret' in sql
+    assert "totp_secret = :expected_ciphertext" in sql
+    assert params["row_id"] == user_id
+    assert params["expected_ciphertext"] == "enc:old:totp"
+    assert session.committed is True

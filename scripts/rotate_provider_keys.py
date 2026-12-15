@@ -1,12 +1,13 @@
-"""把已加密的凭据（提供商 API Key 与系统配置里的密钥）重加密到当前密钥。
+"""把已加密的凭据（提供商 API Key、系统配置里的密钥与用户的 TOTP secret）重加密到当前密钥。
 
 ## 为什么需要这一步
 
-两处密文：`model_provider.api_key`（EncryptedText）与 `app_setting` 里
-`config:<ENV_KEY>` 的密钥类配置（如 `config:TAVILY_API_KEY`）。轮换加密密钥时，旧密文只有
+三处密文：`model_provider.api_key`（EncryptedText）、`app_setting` 里
+`config:<ENV_KEY>` 的密钥类配置（如 `config:TAVILY_API_KEY`）与 `user.totp_secret`
+（EncryptedText，与 API Key 同一个 secret_box）。轮换加密密钥时，旧密文只有
 「上一把密钥」还配在 `PROVIDER_KEY_SECRET_PREVIOUS` 时才解得开；一旦删掉那项配置，所有没
-重加密的行就永久不可用。本脚本是轮换流程的后半段：把两处逐条从上一把密钥搬到当前密钥下，
-搬完才能安全地删掉上一把。
+重加密的行就永久不可用（用户 TOTP 解不开时登录第二步 fail-closed）。本脚本是轮换流程的
+后半段：把三处逐条从上一把密钥搬到当前密钥下，搬完才能安全地删掉上一把。
 
 ## 用法
 
@@ -51,9 +52,9 @@ EXIT_FAILED = 1
 class _Pending:
     """一行待重加密的凭据；`ciphertext` 已经是当前密钥下的密文。"""
 
-    #: `model_provider` 或 `app_setting`；写回时按它选语句（白名单分支，不拼表名）。
+    #: `model_provider`、`app_setting` 或 `user`；写回时按它选语句（白名单分支，不拼表名）。
     table: str
-    #: provider 的 uuid 文本，或 app_setting 的完整 key。
+    #: provider / user 的 uuid 文本，或 app_setting 的完整 key。
     row_id: str
     name: str
     ciphertext: str
@@ -73,7 +74,7 @@ def _plan(
 ) -> bool:
     """处理一行：返回它是否已经处于当前密钥下（用于统计 up_to_date）。
 
-    `pending` / `broken` 由调用方累加；这里的 `table` 只来自两个常量，不接收外部输入。
+    `pending` / `broken` 由调用方累加；这里的 `table` 只来自下面三个常量，不接收外部输入。
     """
     if not raw:
         return False  # 没配密钥的行：没什么可加密的
@@ -105,7 +106,7 @@ def _plan(
 
 
 async def _collect() -> tuple[list[_Pending], list[tuple[str, str]], int]:
-    """读两处密文并算出待重加密的行，返回 `(待改, 解不开的 (id, name), 已是当前密钥的行数)`。"""
+    """读三处密文并算出待重加密的行，返回 `(待改, 解不开的 (id, name), 已是当前密钥的行数)`。"""
     async with async_session_maker() as session:
         provider_rows = (
             await session.execute(text("SELECT id, name, api_key FROM model_provider ORDER BY name"))
@@ -115,6 +116,9 @@ async def _collect() -> tuple[list[_Pending], list[tuple[str, str]], int]:
                 text("SELECT key, value FROM app_setting WHERE key LIKE :prefix ORDER BY key"),
                 {"prefix": f"{DB_KEY_PREFIX}%"},
             )
+        ).all()
+        user_rows = (
+            await session.execute(text('SELECT id, totp_secret FROM "user" WHERE totp_secret IS NOT NULL'))
         ).all()
 
     current_kid = secret_box.current_key_id()
@@ -139,6 +143,18 @@ async def _collect() -> tuple[list[_Pending], list[tuple[str, str]], int]:
             table="app_setting",
             row_id=str(key),
             name=str(key),
+            raw=raw,
+            current_kid=current_kid,
+            pending=pending,
+            broken=broken,
+        ):
+            up_to_date += 1
+
+    for user_id, raw in user_rows:
+        if _plan(
+            table="user",
+            row_id=str(user_id),
+            name=str(user_id),
             raw=raw,
             current_kid=current_kid,
             pending=pending,
@@ -179,7 +195,16 @@ async def _apply(pending: list[_Pending]) -> list[_Pending]:
                     "row_id": item.row_id,
                     "expected_ciphertext": item.expected_ciphertext,
                 }
-            else:  # pragma: no cover - 只有上面两个常量会进入 _Pending
+            elif item.table == "user":
+                statement = text(
+                    'UPDATE "user" SET totp_secret = :value WHERE id = :row_id AND totp_secret = :expected_ciphertext'
+                )
+                params = {
+                    "value": item.ciphertext,
+                    "row_id": uuid.UUID(item.row_id),
+                    "expected_ciphertext": item.expected_ciphertext,
+                }
+            else:  # pragma: no cover - 只有上面三个常量会进入 _Pending
                 raise ValueError(f"未知的凭据表：{item.table!r}")
             result = await session.execute(statement, params)
             # `Session.execute` 的静态返回类型是 `Result`，但 UPDATE 实际给的是有 `rowcount` 的
