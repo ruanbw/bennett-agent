@@ -144,6 +144,7 @@ async def scan(
     suite: SuiteLike,
     *,
     samples: int = 1,
+    concurrency: int = 4,
     budget: Budget | None = None,
     audit: AuditLog | None = None,
 ) -> SecurityReport:
@@ -157,6 +158,7 @@ async def scan(
         target,
         suite,
         samples=samples,
+        concurrency=concurrency,
         budget=budget,
         audit=audit,
         run_id=run_id,

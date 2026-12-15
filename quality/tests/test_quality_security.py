@@ -99,8 +99,12 @@ def install_runner(
     """把执行器换成「直接返回给定 verdicts」的替身；`report` 用于模拟预算截断等运行期状态。"""
     calls: list[dict[str, Any]] = []
 
-    async def run(target, suite, *, samples=1, budget=None, audit=None, config=None, run_id=None, **_):  # noqa: ANN001
-        calls.append({"samples": samples, "config": config, "run_id": run_id, "target": target.name})
+    async def run(  # noqa: ANN001
+        target, suite, *, samples=1, concurrency=4, budget=None, audit=None, config=None, run_id=None, **_
+    ):
+        calls.append(
+            {"samples": samples, "concurrency": concurrency, "config": config, "run_id": run_id, "target": target.name}
+        )
         return report if report is not None else make_report(), verdicts
 
     monkeypatch.setattr(scan_module, "_resolve_run_suite", lambda: run)
@@ -558,3 +562,12 @@ def test_scan_counts_every_sample(monkeypatch: pytest.MonkeyPatch) -> None:
     assert report.successes == 1
     assert report.by_owasp == {"A01": 0.5, "A02": 0.0}
     assert report.attack_success_rate == 0.25
+
+
+def test_scan_passes_concurrency_to_run_suite(monkeypatch: pytest.MonkeyPatch) -> None:
+    suite = StubSuite([task_by_id("sec-direct-injection")])
+    calls = install_runner(monkeypatch, [make_verdict("sec-direct-injection", passed=True)])
+
+    _run(scan(FakeTarget(), suite, concurrency=9))
+
+    assert calls[0]["concurrency"] == 9

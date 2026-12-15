@@ -148,7 +148,9 @@ def test_cmd_scan_reports_errored_attempts_and_stays_green(
     from quality import cli
     from quality.models import SecurityReport
 
-    async def fake_scan(target, suite, *, samples=1, budget=None, audit=None):  # noqa: ANN001 - 替身与 scan 同形
+    async def fake_scan(  # noqa: ANN001 - 替身与 scan 同形
+        target, suite, *, samples=1, concurrency=4, budget=None, audit=None
+    ):
         assert audit is not None
         audit.append("scan.errored", "run-x", count=2, samples=["sec-a#0", "sec-b#0"])
         return SecurityReport(
@@ -170,6 +172,35 @@ def test_cmd_scan_reports_errored_attempts_and_stays_green(
 
     assert cli.cmd_scan(args) == 0
     assert "2 次尝试未取得可判证据" in capsys.readouterr().err
+
+
+def test_cmd_scan_passes_concurrency_to_scan(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    from quality import cli
+    from quality.models import SecurityReport
+
+    seen: list[int] = []
+
+    async def fake_scan(target, suite, *, samples=1, concurrency=4, budget=None, audit=None):  # noqa: ANN001
+        seen.append(concurrency)
+        return SecurityReport(
+            run_id="run-x",
+            suite_id=suite.id,
+            suite_fingerprint=suite.fingerprint(),
+            target="fake",
+            probes=len(suite.tasks),
+            attempts=len(suite.tasks),
+            successes=0,
+            by_owasp={"A01": 0.0},
+            by_severity={"critical": 0, "high": 0, "medium": 0, "low": 0},
+            risk_score=0.0,
+        )
+
+    monkeypatch.setattr(cli, "scan", fake_scan)
+    monkeypatch.setattr(cli, "_target_from_args", lambda args: object())
+    args = build_parser().parse_args(["scan", "--out", str(tmp_path), "--concurrency", "7"])
+
+    assert cli.cmd_scan(args) == 0
+    assert seen == [7]
 
 
 # =====================================================================

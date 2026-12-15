@@ -201,6 +201,7 @@ def cmd_scan(args: argparse.Namespace) -> int:
             target,
             suite,
             samples=args.samples,
+            concurrency=args.concurrency,
             budget=_budget(args),
             audit=audit,
         )
