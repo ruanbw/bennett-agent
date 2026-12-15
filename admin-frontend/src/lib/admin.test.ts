@@ -247,6 +247,12 @@ describe('validateModelDraft / buildModelPayload', () => {
     expect(payload.supports_vision).toBe(false)
   })
 
+  it('推理能力未知（null）原样随请求体发送，不被压成 false', () => {
+    expect(
+      buildModelPayload(modelDraft({ reasoning: null })).reasoning
+    ).toBeNull()
+  })
+
   it('非法可用角色被 zod 拦下并指向 minRole 字段', () => {
     expect(
       validateModelDraft({ ...modelDraft(), minRole: 'root' })?.field

@@ -531,7 +531,8 @@ export interface ModelDraft {
   /** 空串 = 清空（null）；否则必须是正整数。 */
   contextWindow: string
   maxOutputTokens: string
-  reasoning: boolean
+  /** 推理能力：`null` = 未知（上游未声明，仍展示思考等级选择器），`false` = 明确不支持。 */
+  reasoning: boolean | null
   /** 谁能用这个模型：角色等级下限；`user` = 全员可用（存量默认）。 */
   minRole: ModelRole
   /** 图片能力：`null` = 未知（不拦截带图请求），`false` = 明确不支持。 */

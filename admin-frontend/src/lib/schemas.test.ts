@@ -214,6 +214,17 @@ describe('modelDraftSchema', () => {
       modelDraftSchema.safeParse(modelDraft({ supportsVision: 'yes' })).success
     ).toBe(false)
   })
+
+  it('推理能力三态（true/false/null）都合法，null 不会被拒', () => {
+    for (const reasoning of [true, false, null]) {
+      expect(
+        modelDraftSchema.safeParse(modelDraft({ reasoning })).success
+      ).toBe(true)
+    }
+    expect(
+      modelDraftSchema.safeParse(modelDraft({ reasoning: 'yes' })).success
+    ).toBe(false)
+  })
 })
 
 describe('validate 包装', () => {

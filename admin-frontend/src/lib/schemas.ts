@@ -108,7 +108,9 @@ export const modelDraftSchema = z.object({
     .refine((value) => isOptionalIntInRange(value, 1024, 10_000_000), {
       message: '最大输出 tokens 必须是 1024–10 000 000 之间的整数，或留空',
     }),
-  reasoning: z.boolean(),
+  // 推理能力三态：true=支持 / false=明确不支持（用户端不展示思考等级选择器）/ null=未知
+  //（上游未声明，仍展示选择器）。未知不能压成 false，否则一次无关的保存就把它写成「不支持」。
+  reasoning: z.boolean().nullable(),
   // 与后端 `app.roles.ALL_ROLES` 三档一致：谁能用这个模型（等级下限）。
   minRole: z.enum(['user', 'admin', 'superadmin'], {
     message: '可用角色必须是普通用户 / 管理员 / 超级管理员之一',

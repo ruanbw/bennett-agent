@@ -43,8 +43,13 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select'
-import { Switch } from '@/components/ui/switch'
-import { modelFormSchema } from '../lib/model-form'
+import {
+  draftFromModel,
+  modelFormSchema,
+  REASONING_OPTIONS,
+  triStateFromSelect,
+  triStateSelectValue,
+} from '../lib/model-form'
 
 /** 弹窗要作用的对象：新增时 `model` 为 `null`，编辑时是被编辑的那一行。 */
 export type ModelDialogTarget = {
@@ -60,22 +65,6 @@ export interface ModelDialogProps {
   onSaved: (providerId: string) => void
 }
 
-function draftFromModel(model: AdminModel | null): ModelFormValues {
-  return {
-    displayName: model?.display_name ?? '',
-    contextWindow: model?.context_window?.toString() ?? '',
-    maxOutputTokens: model?.max_output_tokens?.toString() ?? '',
-    reasoning: Boolean(model?.reasoning),
-    // 老后端/存量行读不到合法门槛时按存量默认 `user`（全员可用），不让表单因脏值卡死。
-    minRole:
-      model?.min_role === 'admin' || model?.min_role === 'superadmin'
-        ? model.min_role
-        : 'user',
-    // 未知就保留未知（null）：布尔开关会把「未知」与「明确不支持」都画成关，保存时误写 false。
-    supportsVision: model?.supports_vision ?? null,
-  }
-}
-
 const MODEL_ROLE_OPTIONS: { value: ModelRole; label: string }[] = [
   { value: 'user', label: `${ROLE_LABELS.user}及以上` },
   { value: 'admin', label: `${ROLE_LABELS.admin}及以上` },
@@ -83,7 +72,7 @@ const MODEL_ROLE_OPTIONS: { value: ModelRole; label: string }[] = [
 ]
 
 /**
- * 图片能力的三态选项与草稿值互转：`unknown` 专门留给 null（未知不拦截），
+ * 图片能力的三态选项：`unknown` 专门留给 null（未知不拦截），
  * 与 `false`（明确不支持、带图会被服务端预检拒绝）必须分开，否则选不出「未知」。
  */
 const VISION_OPTIONS = [
@@ -91,14 +80,6 @@ const VISION_OPTIONS = [
   { value: 'true', label: '支持图片' },
   { value: 'false', label: '不支持图片' },
 ] as const
-
-function visionSelectValue(value: boolean | null): string {
-  return value === null ? 'unknown' : String(value)
-}
-
-function visionFromSelect(value: string): boolean | null {
-  return value === 'true' ? true : value === 'false' ? false : null
-}
 
 /**
  * 模型元数据的新增 / 编辑弹窗。
@@ -310,22 +291,33 @@ function ModelForm({
           control={form.control}
           name='reasoning'
           render={({ field }) => (
-            <div className='flex items-center justify-between gap-3 rounded-lg border px-3 py-2'>
-              <div className='min-w-0 space-y-0.5'>
-                <div className='text-sm font-medium'>推理模型</div>
-                <p className='text-xs text-muted-foreground'>
-                  决定对话里是否展示思考等级选择器。
-                </p>
-              </div>
-              <Switch
-                checked={field.value}
-                onCheckedChange={field.onChange}
-                aria-label={
-                  model ? `推理能力 ${model.display_name}` : '该模型支持思考'
+            <FormItem>
+              <FormLabel>推理能力</FormLabel>
+              <Select
+                value={triStateSelectValue(field.value)}
+                onValueChange={(value) =>
+                  field.onChange(triStateFromSelect(value))
                 }
                 disabled={pending}
-              />
-            </div>
+              >
+                <FormControl>
+                  <SelectTrigger className='w-full' aria-label='推理能力'>
+                    <SelectValue />
+                  </SelectTrigger>
+                </FormControl>
+                <SelectContent>
+                  {REASONING_OPTIONS.map((option) => (
+                    <SelectItem key={option.value} value={option.value}>
+                      {option.label}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+              <p className='text-xs text-muted-foreground'>
+                决定对话里是否展示思考等级选择器；「未知」仍展示。
+              </p>
+              <FormMessage />
+            </FormItem>
           )}
         />
 
@@ -368,9 +360,9 @@ function ModelForm({
               <FormItem>
                 <FormLabel>图片支持</FormLabel>
                 <Select
-                  value={visionSelectValue(field.value)}
+                  value={triStateSelectValue(field.value)}
                   onValueChange={(value) =>
-                    field.onChange(visionFromSelect(value))
+                    field.onChange(triStateFromSelect(value))
                   }
                   disabled={pending}
                 >
