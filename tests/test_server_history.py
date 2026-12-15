@@ -319,6 +319,28 @@ def test_malformed_payload_shapes_fall_back_instead_of_guessing():
     )
 
 
+def test_over_budget_rebuilt_history_falls_back_to_the_client_replay():
+    """重建结果超过 MAX_HISTORY_CHARS 时整批回落，不能拿未裁剪的副本顶掉合法的客户端回放。"""
+    big = "字" * 30_000
+    rows = []
+    request = []
+    for index in range(14):
+        role = "user" if index % 2 == 0 else "assistant"
+        rows.append(row(role, {"content": big}, seq=index + 1))
+        request.append(ChatMessage(role=role, content=big))
+    request.append(ChatMessage(role="user", content="尾问题"))
+
+    # 14 条 × 30,000 = 42 万字符（单条未超字段上限）→ 超过 40 万预算，回落。
+    assert server_history.adapt_sync_rows(rows, request_messages=request, approvals=None) is None
+
+    # 同一形状压到预算内（14 条 × 28,500 + 尾问题 = 399,003）仍正常重建。
+    small = "字" * 28_500
+    small_rows = [row("user" if i % 2 == 0 else "assistant", {"content": small}, seq=i + 1) for i in range(14)]
+    small_request = [ChatMessage(role="user" if i % 2 == 0 else "assistant", content=small) for i in range(14)]
+    small_request.append(ChatMessage(role="user", content="尾问题"))
+    assert server_history.adapt_sync_rows(small_rows, request_messages=small_request, approvals=None) is not None
+
+
 # ---------------------------------------------------------------------
 # 路径选择（替身 session 驱动 load_server_history 与整条流）
 # ---------------------------------------------------------------------
@@ -524,8 +546,8 @@ async def test_stream_falls_back_to_replay_when_disabled_or_head_mismatch(monkey
         assert "回放第一问" in str(stream_kwargs["message_history"])
 
 
-async def test_over_limit_history_is_rejected_on_the_final_history_whichever_source(monkeypatch):
-    """总量超 MAX_HISTORY_CHARS：回放与重建同口径在编排入口拒绝（请求体侧的入口校验读不到副本）。"""
+async def test_over_limit_history_is_rejected_on_the_final_history(monkeypatch):
+    """总量超 MAX_HISTORY_CHARS：直调入口的回放路径在编排入口同一点被拒（不经 schema）。"""
     big = "字" * 30_000
     rows = []
     request = []
@@ -541,7 +563,8 @@ async def test_over_limit_history_is_rejected_on_the_final_history_whichever_sou
 
     monkeypatch.setattr(chat_service, "build_agent", _exploding_build_agent)
 
-    # 重建路径：副本 14 条共 42 万字符（单条未超字段上限）→ 最终历史预检拒绝。
+    # 重建路径：副本 14 条共 42 万字符（单条未超字段上限）→ 超预算回落请求体；
+    # 这份请求体自身也超限，入口预检照旧拒绝。
     monkeypatch.setattr(settings, "chat_server_history_enabled", True)
     session = _FakeSession(head=7, owned_id="sess_abc", rows=rows)
     monkeypatch.setattr(server_history, "async_session_maker", lambda: session)

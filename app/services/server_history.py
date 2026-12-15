@@ -40,9 +40,11 @@
   `loadContextMessages` 的取窗方式，让「同内容两种来源 → 同一模型消息序列」的不变量在
   长会话上也成立；全量重建 + 服务端窗口管理是二期的事。
 - 不复制前端的字符裁剪（单条截断 / 总量丢最旧 / 附件预算裁剪）：适配中超出 `ChatMessage`
-  自身字段上限的行直接整批回落回放，让既有裁剪路径继续兜底；总量由最终历史在
-  `stream_chat_events` 入口按 `MAX_HISTORY_CHARS` 同口径拒绝（与回放的入口校验无关、
-  与来源无关，两条路径共用同一点）。
+  自身字段上限的行直接整批回落回放，让既有裁剪路径继续兜底。重建结果按 `chat_history_chars`
+  的同一口径（`content` + `thinking` + 工具调用三字段）超过 `MAX_HISTORY_CHARS` 时也整批
+  回落：客户端回放已被前端裁剪到 380k 以内、能过入口校验，不能把一份合法回放替换成
+  超限的副本、让 `stream_chat_events` 入口报非回落的 StreamError。最终历史入口按同口径
+  的复查（与来源无关）仍是最后一道。
 - 附件引用总数超过 `attachment_max_per_request` 时整批回落（前端回放有自己的预算裁剪，
   比在服务端复刻一份「丢旧附件」逻辑更安全）。
 """
@@ -58,7 +60,8 @@ from sqlalchemy import select
 
 from app.config import settings
 from app.db import Conversation, Message, async_session_maker
-from app.schemas.chat import AttachmentRef, ChatMessage, ReplayedToolCall
+from app.schemas.chat import MAX_HISTORY_CHARS, AttachmentRef, ChatMessage, ReplayedToolCall
+from app.services.chat_history import chat_history_chars
 from app.services.sync_service import _head_version
 
 logger = logging.getLogger(__name__)
@@ -364,6 +367,10 @@ def adapt_sync_rows(
 
     total_refs = sum(len(message.attachments) for message in result)
     if total_refs > settings.attachment_max_per_request:
+        return None
+    # 客户端回放已被前端裁剪到 380k 以内、能过入口校验：未裁剪的副本若按同一口径
+    # 超过 MAX_HISTORY_CHARS，整批回落，不能把一份合法回放换成被入口拒掉的超限历史。
+    if chat_history_chars(result) > MAX_HISTORY_CHARS:
         return None
     return result
 
