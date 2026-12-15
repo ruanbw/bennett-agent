@@ -360,6 +360,39 @@ async def test_update_system_config_without_request_client_records_null_ip(monke
     assert calls[0][1] == {"ip": None}
 
 
+async def test_reset_system_config_records_audit_with_client_ip_and_no_value(monkeypatch):
+    """DELETE 成功后与 PUT 对称落一行：action 是 system_config.reset，target/changed 都是
+    规范化后的配置 key，ip 取端点的真实客户端地址；不记被清掉的原值。"""
+    calls = _stub_endpoint_record(monkeypatch)
+    cleared: list[str] = []
+
+    async def fake_clear_value(_session: Any, key: str) -> None:
+        cleared.append(key)
+
+    monkeypatch.setattr(admin_api.system_config_service, "clear_value", fake_clear_value)
+    admin = make_user("admin")
+
+    response = await admin_api.reset_system_config(
+        "chat_rate_limit_per_minute", _fake_request(), admin=admin, session=cast(Any, _FakeSession(None))
+    )
+
+    assert response.status_code == 204
+    assert cleared == ["CHAT_RATE_LIMIT_PER_MINUTE"]
+    assert calls == [
+        (
+            (
+                admin.id,
+                admin.email,
+                "system_config.reset",
+                "system_config",
+                "CHAT_RATE_LIMIT_PER_MINUTE",
+                ["CHAT_RATE_LIMIT_PER_MINUTE"],
+            ),
+            {"ip": "203.0.113.9"},
+        )
+    ]
+
+
 async def test_rejected_system_config_write_does_not_record_audit(monkeypatch):
     """安全组配置对普通 admin 被拒（403）时没有发生写操作，不落审计行。"""
     calls = _stub_endpoint_record(monkeypatch)

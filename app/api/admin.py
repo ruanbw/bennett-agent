@@ -1030,6 +1030,7 @@ async def update_system_config(
 )
 async def reset_system_config(
     key: str,
+    request: Request,
     admin: User = Depends(current_admin),  # noqa: B008
     session: AsyncSession = Depends(get_async_session),  # noqa: B008
 ) -> Response:
@@ -1041,6 +1042,15 @@ async def reset_system_config(
     spec = _require_spec(key)
     _require_config_authority(spec, admin)
     await system_config_service.clear_value(session, spec.key)
+    await admin_audit.record_admin_audit(
+        admin.id,
+        admin.email,
+        "system_config.reset",
+        "system_config",
+        spec.key,
+        [spec.key],
+        ip=_client_ip(request),
+    )
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
