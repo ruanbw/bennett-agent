@@ -15,6 +15,8 @@
  *   SecurityError——草稿是增强，不能因此让输入框打不了字。
  */
 
+import { DRAFT_WRITE_DEBOUNCE_MS } from './constants';
+
 /** 存储键：所有会话的草稿放在一个 JSON 里，读一次就够（不必遍历 localStorage）。 */
 export const COMPOSER_DRAFT_KEY = 'composer_drafts';
 /** 单条草稿的字符上限；超过就不存（避免一次粘贴把配额吃满）。 */
@@ -83,6 +85,71 @@ export function readDraft(
 ): string {
   if (!sessionId) return '';
   return readDrafts(storage)[sessionId]?.text ?? '';
+}
+
+/**
+ * 防抖窗口里那一份还没落盘的草稿（只活在本页内存里）。
+ *
+ * 切走空会话时 `useChatSessions` 要判断它是不是空占位：只读 localStorage 会看不到
+ * 刚敲进去、还在等 300ms 防抖写入的那句话，于是把会话墓碑掉，随后卸载时的 flush
+ * 再把草稿写进一个已经删掉的会话里。判空前先看这里。
+ */
+let pendingDraft: { sessionId: string; text: string } | null = null;
+let pendingDraftTimer: ReturnType<typeof setTimeout> | null = null;
+
+/**
+ * 记下一份待落盘草稿，并在防抖窗口结束时写入。
+ *
+ * 同一时间只会有一个输入框在编辑，所以只留最新的一份；连续输入重置文本但不重置
+ * 计时（与原先组件内的防抖行为一致：从第一次按键起 300ms 落盘）。
+ */
+export function scheduleDraftWrite(sessionId: string | null | undefined, text: string): void {
+  if (!sessionId) return;
+  pendingDraft = { sessionId, text };
+  if (pendingDraftTimer !== null) return;
+  pendingDraftTimer = setTimeout(() => {
+    pendingDraftTimer = null;
+    flushPendingDraft();
+  }, DRAFT_WRITE_DEBOUNCE_MS);
+}
+
+/**
+ * 立刻把待落盘草稿写进存储（卸载 / pagehide / 切会话时用）；没有就什么都不做。
+ *
+ * 传入 storage 是为了单测能注入假实现；生产调用不传，走浏览器 localStorage。
+ */
+export function flushPendingDraft(storage: DraftStorage | null = getDraftStorage()): void {
+  if (pendingDraftTimer !== null) {
+    clearTimeout(pendingDraftTimer);
+    pendingDraftTimer = null;
+  }
+  const pending = pendingDraft;
+  pendingDraft = null;
+  if (pending) writeDraft(storage, pending.sessionId, pending.text);
+}
+
+/** 丢掉某个会话还没落盘的草稿（发送/清空）：否则迟到的 flush 会把已清掉的内容写回去。 */
+export function cancelPendingDraft(sessionId: string | null | undefined): void {
+  if (!sessionId || pendingDraft?.sessionId !== sessionId) return;
+  pendingDraft = null;
+  if (pendingDraftTimer !== null) {
+    clearTimeout(pendingDraftTimer);
+    pendingDraftTimer = null;
+  }
+}
+
+/**
+ * 判断空占位时读草稿：先看防抖窗口里还没落盘的那一份，再看 localStorage。
+ *
+ * 「输入后 300ms 内切走」正是原先丢草稿的窗口：那时 `readDraft` 还是空串。
+ */
+export function readDraftIncludingPending(
+  storage: DraftStorage | null,
+  sessionId: string | null | undefined,
+): string {
+  if (!sessionId) return '';
+  if (pendingDraft?.sessionId === sessionId) return pendingDraft.text;
+  return readDraft(storage, sessionId);
 }
 
 /**

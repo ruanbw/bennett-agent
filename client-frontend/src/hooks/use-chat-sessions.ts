@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 
 import { db } from '../db';
 import { loadSessionMessages } from '../lib/chat-persistence';
-import { getDraftStorage, readDraft } from '../lib/composer-draft';
+import { getDraftStorage, readDraftIncludingPending } from '../lib/composer-draft';
 import { DEFAULT_REASONING_EFFORT, DEFAULT_SESSION_TITLE, newSessionId } from '../lib/constants';
 import {
   archiveFileName,
@@ -143,8 +143,9 @@ export function useChatSessions({
       db.sessions.get(sessionId),
       db.messages.where('sessionId').equals(sessionId).count(),
       // 草稿只在 localStorage 里、不进消息表：与读库同一拍取，否则只凭条数会把
-      // 「写了一半但没发」的会话判成空占位收走。这是同步读，不等待防抖中的写入。
-      readDraft(getDraftStorage(), sessionId),
+      // 「写了一半但没发」的会话判成空占位收走。必须连防抖窗口里未落盘的那一份
+      // 一起看：输入后 300ms 内切走时，只读 localStorage 还是空的。
+      readDraftIncludingPending(getDraftStorage(), sessionId),
     ]);
     // run 状态在读库**之后**取：刚开始的那一轮回答还在内存里，先读会把它误判成空
     return isBlankDraft(session, messageCount, isRunActive(sessionId), draft.trim().length > 0);

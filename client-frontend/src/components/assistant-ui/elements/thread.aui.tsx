@@ -60,7 +60,6 @@ import { ComposerStats } from "@/components/ComposerStats";
 import { useCopyToClipboard } from "@/hooks/use-copy-to-clipboard";
 import { useStartSuggestions } from "@/hooks/use-start-suggestions";
 import { messageTextForCopy } from "@/lib/message-copy";
-import { DRAFT_WRITE_DEBOUNCE_MS } from "@/lib/constants";
 import { describeCompactionNotice } from "@/lib/run-error";
 import { describeErrorHint, readKnownErrorCode } from "@/lib/run-error";
 import { describeCooldown, remainingCooldownMs } from "@/lib/rate-limit-cooldown";
@@ -74,7 +73,15 @@ import { MessageQueueBar } from "@/components/assistant-ui/elements/message-queu
 import { useApproval } from "@/context/approval-context";
 import { useClarification } from "@/context/clarification-context";
 import { useChatSessionId, useChatSessionMessagesLoaded } from "@/context/chat-session";
-import { getDraftStorage, readDraft, shouldClearDraft, writeDraft } from "@/lib/composer-draft";
+import {
+  cancelPendingDraft,
+  flushPendingDraft,
+  getDraftStorage,
+  readDraft,
+  scheduleDraftWrite,
+  shouldClearDraft,
+  writeDraft,
+} from "@/lib/composer-draft";
 import { ATTACHMENT_MAX_PER_MESSAGE } from "@/lib/attachments";
 import { contextExhausted } from "@/lib/chat-message";
 import { resolveSendGate } from "@/lib/composer-send";
@@ -586,42 +593,19 @@ const Composer: FC<{
   // 草稿落盘：每次按键都整份 JSON 读写一遍草稿表（见 `composer-draft.writeDraft`），
   // 中文输入法下能被感知成字符延迟。改成防抖写 + 关键节点强制写：卸载、pagehide、
   // 发送与清空（后两处必须立刻生效，否则重新进入会话会回填已经发出去的内容）。
-  const draftTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const draftPendingRef = useRef<{ sessionId: string | null; text: string } | null>(null);
-
+  // 防抖中的那一份放在 composer-draft 的共享登记里：切会话时 useChatSessions 判空
+  // 也要能看见它（见 `readDraftIncludingPending`），不能只读 localStorage。
   const flushDraft = useCallback(() => {
-    if (draftTimerRef.current !== null) {
-      clearTimeout(draftTimerRef.current);
-      draftTimerRef.current = null;
-    }
-    const pending = draftPendingRef.current;
-    draftPendingRef.current = null;
-    if (pending?.sessionId) writeDraft(getDraftStorage(), pending.sessionId, pending.text);
+    flushPendingDraft();
   }, []);
 
-  const scheduleDraft = useCallback(
-    (targetSessionId: string | null, text: string) => {
-      if (!targetSessionId) return;
-      draftPendingRef.current = { sessionId: targetSessionId, text };
-      if (draftTimerRef.current !== null) return;
-      draftTimerRef.current = setTimeout(() => {
-        draftTimerRef.current = null;
-        flushDraft();
-      }, DRAFT_WRITE_DEBOUNCE_MS);
-    },
-    [flushDraft]
-  );
+  const scheduleDraft = useCallback((targetSessionId: string | null, text: string) => {
+    scheduleDraftWrite(targetSessionId, text);
+  }, []);
 
   /** 立刻清掉某会话的草稿；顺带丢掉还没落盘的待写，否则它会把已清掉的内容写回去。 */
   const clearDraft = useCallback((targetSessionId: string | null) => {
-    if (!targetSessionId) return;
-    if (draftPendingRef.current?.sessionId === targetSessionId) {
-      draftPendingRef.current = null;
-      if (draftTimerRef.current !== null) {
-        clearTimeout(draftTimerRef.current);
-        draftTimerRef.current = null;
-      }
-    }
+    cancelPendingDraft(targetSessionId);
     writeDraft(getDraftStorage(), targetSessionId, "");
   }, []);
 

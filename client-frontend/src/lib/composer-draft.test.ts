@@ -1,15 +1,21 @@
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import {
   COMPOSER_DRAFT_KEY,
   MAX_DRAFT_CHARS,
+  cancelPendingDraft,
   clearComposerDrafts,
+  flushPendingDraft,
   MAX_DRAFTS,
   readDraft,
+  readDraftIncludingPending,
   readDrafts,
+  scheduleDraftWrite,
   writeDraft,
   shouldClearDraft,
 } from './composer-draft';
+import { DRAFT_WRITE_DEBOUNCE_MS } from './constants';
+import { isBlankDraft } from './session-list';
 
 /** 内存版 localStorage；可注入抛错。 */
 function makeStorage(initial: Record<string, string> = {}, options: { failWrites?: boolean } = {}) {
@@ -154,5 +160,61 @@ describe('shouldClearDraft', () => {
     expect(
       shouldClearDraft({ sessionId: null, empty: false }, { sessionId: null, empty: true }),
     ).toBe(false);
+  });
+});
+
+describe('防抖窗口里的草稿：切会话判空不能把它当空占位', () => {
+  const blankSession = { deleted: false, isPinned: 0 };
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+
+  afterEach(() => {
+    // 清掉模块级待写草稿与定时器，避免串到下一个用例
+    flushPendingDraft(null);
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
+  });
+
+  it('输入后 300ms 内切走：判空能读到待落盘草稿，会话不会被删掉', () => {
+    const storage = makeStorage();
+    vi.stubGlobal('window', { localStorage: storage });
+
+    scheduleDraftWrite('s1', '还没写完的问题');
+
+    // 防抖还没触发：localStorage 里是空的，原实现只读这里就会把会话判成空占位
+    expect(readDraft(storage, 's1')).toBe('');
+    const pending = readDraftIncludingPending(storage, 's1');
+    expect(pending).toBe('还没写完的问题');
+    // isBlankDraft=false 即 discardBlankSession 不会把它墓碑掉
+    expect(isBlankDraft(blankSession, 0, false, pending.trim().length > 0)).toBe(false);
+
+    // 300ms 之后才真正落盘
+    vi.advanceTimersByTime(DRAFT_WRITE_DEBOUNCE_MS - 1);
+    expect(readDraft(storage, 's1')).toBe('');
+    vi.advanceTimersByTime(1);
+    expect(readDraft(storage, 's1')).toBe('还没写完的问题');
+    expect(readDraftIncludingPending(storage, 's1')).toBe('还没写完的问题');
+  });
+
+  it('切到别的会话不会误用待写草稿：那里确实没内容就仍然算空占位', () => {
+    const storage = makeStorage();
+    scheduleDraftWrite('s1', '只在 s1 里');
+
+    expect(readDraftIncludingPending(storage, 's2')).toBe('');
+    expect(isBlankDraft(blankSession, 0, false, false)).toBe(true);
+  });
+
+  it('清空/发送丢弃待写草稿后，迟到的定时器不会把已清掉的内容写回来', () => {
+    const storage = makeStorage();
+    vi.stubGlobal('window', { localStorage: storage });
+
+    scheduleDraftWrite('s1', '要清掉的内容');
+    cancelPendingDraft('s1');
+    vi.advanceTimersByTime(DRAFT_WRITE_DEBOUNCE_MS);
+
+    expect(readDraft(storage, 's1')).toBe('');
+    expect(readDraftIncludingPending(storage, 's1')).toBe('');
   });
 });
