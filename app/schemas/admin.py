@@ -326,6 +326,7 @@ class ModelUpdate(BaseModel):
     #: 超限（上限算成 0），超过 `MAX_CONTEXT_WINDOW` 会让 PG INTEGER 溢出成 500。
     context_window: int | None = Field(default=None, ge=MIN_CONTEXT_WINDOW, le=MAX_CONTEXT_WINDOW)
     max_output_tokens: int | None = Field(default=None, ge=MIN_OUTPUT_TOKENS, le=MAX_OUTPUT_TOKENS)
+    #: 两个开关列都是 NOT NULL：显式 null 表示「不修改」，不是「关掉」——路由层会丢弃。
     enabled: bool | None = None
     is_default: bool | None = None
     #: 角色门槛：不传/显式 `null` = 不修改（列是 NOT NULL，没有「清空」一说）；取值必须在三档内。

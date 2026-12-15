@@ -586,7 +586,8 @@ async def update_provider_model(
 ) -> ProviderModel | None:
     """更新模型字段；切换默认时全局只保留一个默认模型。
 
-    `min_role` 不接受 `None`（列为 NOT NULL，路由层已把显式 null 当「不修改」丢掉）；
+    `min_role`、`enabled`、`is_default` 不接受 `None`（列为 NOT NULL，路由层已把显式 null 当
+    「不修改」丢掉）；
     `supports_vision` 传 `None` 表示清回「未知」，与 `reasoning=None` 清回未声明同义。
     """
     async with async_session_maker() as session:

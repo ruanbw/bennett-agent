@@ -364,6 +364,12 @@ async def update_model(
     # 表示清回未知，故不在这里丢弃）。
     if fields.get("min_role") is None:
         fields.pop("min_role", None)
+    # enabled / is_default 是 NOT NULL 的布尔开关：显式 null 同样表示「不修改」，不能在服务层
+    # 被 `bool(None)` 当成 False（那会把模型停用并连带清掉默认标记）。
+    if fields.get("enabled") is None:
+        fields.pop("enabled", None)
+    if fields.get("is_default") is None:
+        fields.pop("is_default", None)
 
     try:
         model = await model_service.update_provider_model(model_uuid, actor=admin.id, **fields)

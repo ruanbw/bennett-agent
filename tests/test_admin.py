@@ -724,3 +724,61 @@ def test_model_limits_reject_absurd_values(field, value):
         ModelCreate(model_id="openai/x", **{field: value})
     with pytest.raises(ValidationError):
         ModelUpdate(**{field: value})
+
+
+# ---------------------------------------------------------------------
+# PATCH /models：enabled / is_default 的显式 null = 不修改，不能把模型关掉
+# ---------------------------------------------------------------------
+async def test_admin_update_model_treats_null_enabled_and_is_default_as_no_change(monkeypatch):
+    """前端把 `enabled` / `is_default` 原样回传成 null 时，不能流进服务层被 `bool(None)` 当成
+    False——那会把模型停用并连带清掉默认标记。显式 null 与「没传」一样是「不修改」。"""
+    import uuid
+    from types import SimpleNamespace
+
+    from app.api import admin as admin_api
+    from app.schemas.admin import ModelUpdate
+
+    model_uuid = uuid.uuid4()
+    model = SimpleNamespace(
+        id=model_uuid,
+        provider_id=uuid.uuid4(),
+        model_id="m",
+        display_name="M",
+        description=None,
+        reasoning=None,
+        supported_reasoning_levels=[],
+        context_window=None,
+        max_output_tokens=None,
+        enabled=True,
+        is_default=True,
+        raw=None,
+        min_role="user",
+        supports_vision=None,
+    )
+    provider = SimpleNamespace(slug="p")
+    session = _UpdateProviderSession()
+
+    async def fake_get_model(_session, _model_uuid):  # noqa: ANN001, ANN202
+        return model
+
+    async def fake_record_admin_audit(*_args, **_kwargs):  # noqa: ANN002, ANN003, ANN202
+        return None
+
+    async def fake_get_provider(_provider_id):  # noqa: ANN001, ANN202
+        return provider
+
+    monkeypatch.setattr(provider_sync, "async_session_maker", lambda: session)
+    monkeypatch.setattr(provider_sync.provider_repo, "get_model", fake_get_model)
+    monkeypatch.setattr(provider_sync, "record_admin_audit", fake_record_admin_audit)
+    monkeypatch.setattr(admin_api.model_service, "get_provider", fake_get_provider)
+    admin = SimpleNamespace(id=uuid.uuid4())
+
+    result = await admin_api.update_model(model_uuid, ModelUpdate(enabled=None, is_default=None), admin=admin)
+
+    assert result.enabled is True
+    assert result.is_default is True
+    assert session.commits == 1
+
+    result = await admin_api.update_model(model_uuid, ModelUpdate(enabled=False), admin=admin)
+    assert result.enabled is False
+    assert result.is_default is False
