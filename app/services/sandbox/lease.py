@@ -585,9 +585,14 @@ async def mark_destroying(
     *,
     now: datetime | None = None,
     idle_before: datetime | None = None,
-) -> bool:
-    """抢占销毁权。返回是否抢到（`False` = 别人已在销毁，或它不是活动状态）。
+) -> LeaseView | None:
+    """抢占销毁权。返回刚抢到的那一行快照（`None` = 别人已在销毁，或它不是活动状态）。
     检查与改必须在同一条 UPDATE 里；`destroying` 只在超过 `DESTROYING_STALE_SECONDS` 后允许重抢。
+
+    返回值必须来自这条 UPDATE 的 `RETURNING`，不能是调用方读候选时拿到的旧快照：候选读出来时
+    租约可能还在 `provisioning`（`provider_ref` 为 NULL），随后建机方赶在这条 UPDATE 之前把它
+    claim 成 `ready` 并写入 ref。条件 UPDATE 仍会命中（它接受 `ready`），旧快照却看不到 ref，
+    调用方会跳过 `provider.destroy` 直接 `mark_destroyed`，把机器永久泄漏。
 
     `idle_before`（可选）：再叠一条「活动时间必须早于这一刻」。回收循环必须传——它手里的候选是几轮
     SQL 之前的快照，而排在前面的候选可能要拆几分钟（导出产物 + provider 销毁），期间用户完全可能
@@ -616,14 +621,38 @@ async def mark_destroying(
         # 否则空活动的租约永远小于阈值、永远抢不到）。
         conditions.append(func.coalesce(SandboxLease.last_activity, SandboxLease.created_at) < idle_before)
 
-    claimed = await session.scalar(
-        update(SandboxLease)
-        .where(*conditions)
-        .values(state=STATE_DESTROYING, destroying_since=moment)
-        .returning(SandboxLease.id)
-    )
+    row = (
+        await session.execute(
+            update(SandboxLease)
+            .where(*conditions)
+            .values(state=STATE_DESTROYING, destroying_since=moment)
+            .returning(
+                SandboxLease.id,
+                SandboxLease.user_id,
+                SandboxLease.session_id,
+                SandboxLease.provider,
+                SandboxLease.provider_ref,
+                SandboxLease.state,
+                SandboxLease.artifact_uri,
+                SandboxLease.hard_expires_at,
+                SandboxLease.destroy_reason,
+            )
+        )
+    ).first()
     await session.commit()
-    return claimed is not None
+    if row is None:
+        return None
+    return LeaseView(
+        id=row.id,
+        user_id=row.user_id,
+        session_id=row.session_id,
+        provider=row.provider,
+        provider_ref=row.provider_ref,
+        state=row.state,
+        artifact_uri=row.artifact_uri,
+        hard_expires_at=row.hard_expires_at,
+        destroy_reason=row.destroy_reason,
+    )
 
 
 async def mark_destroyed(

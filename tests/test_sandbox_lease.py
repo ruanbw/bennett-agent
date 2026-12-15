@@ -83,6 +83,16 @@ class _Rows:
         return iter(self._rows)
 
 
+class _Result:
+    """`session.execute(...).first()` 的最小替身。"""
+
+    def __init__(self, row: object | None) -> None:
+        self._row = row
+
+    def first(self) -> object | None:
+        return self._row
+
+
 class _RecordingSession:
     """记录语句、按序吐出预设结果。用来验「哪条 SQL 带上了哪些状态」，不连数据库。"""
 
@@ -93,10 +103,13 @@ class _RecordingSession:
         rows: list[SandboxLease] | None = None,
         #: `session.scalar(select(SandboxLease))` 这类「取一行」的调用（`get_active_lease` 等）用它。
         scalar_rows: list[SandboxLease | None] | None = None,
+        #: `session.execute(update(...).returning(...))` 的结果（`mark_destroying` 的 claim 快照）。
+        execute_rows: list[object | None] | None = None,
     ) -> None:
         self._counts = list(counts or [])
         self._rows = list(rows or [])
         self._scalar_rows = list(scalar_rows or [])
+        self._execute_rows = list(execute_rows or [])
         self.statements: list[object] = []
         #: 写路径的提交次数：状态迁移必须立刻对其他 worker / 回收循环可见。
         self.commits = 0
@@ -110,6 +123,10 @@ class _RecordingSession:
     async def scalars(self, statement: object) -> _Rows:
         self.statements.append(statement)
         return _Rows(self._rows)
+
+    async def execute(self, statement: object) -> _Result:
+        self.statements.append(statement)
+        return _Result(self._execute_rows.pop(0) if self._execute_rows else None)
 
     async def commit(self) -> None:
         """只当「事务边界」用：本文件不连数据库，条件 UPDATE 改到了没有由 `counts` 预设。"""
@@ -138,6 +155,22 @@ def _candidate(lease_id: str, *, reason: str, ref: str | None = "fake-1", state:
     return DestroyCandidate(lease=replace(_lease(lease_id, ref=ref), state=state), reason=reason)
 
 
+def _claim_row(lease_id: str, *, provider_ref: str | None = "fake-1", artifact_uri: str | None = None) -> SandboxLease:
+    """`mark_destroying` 的 RETURNING 行列：字段与 SandboxLease 同名，`_view` 直接读。"""
+    return SandboxLease(
+        id=lease_id,
+        user_id=uuid.uuid4(),
+        session_id="sess_claim",
+        provider="fake",
+        provider_ref=provider_ref,
+        template="tpl",
+        template_version="1",
+        state=STATE_DESTROYING,
+        artifact_uri=artifact_uri,
+        hard_expires_at=datetime.now(timezone.utc),
+    )
+
+
 class _SessionMaker:
     """把 `async_session_maker()` 换成一个固定会话：`lease_service` 自己开会话，用例只关心语句。"""
 
@@ -152,6 +185,21 @@ class _SessionMaker:
 
     async def __aexit__(self, *exc_info: object) -> bool:
         return False
+
+
+@pytest.fixture
+async def lease_db(monkeypatch, tmp_path):
+    """文件 sqlite 上的真 `sandbox_lease` 表：状态迁移的 SQL 语义（RETURNING / coalesce）在这里验。"""
+    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path}/sandbox_lease.db")
+    async with engine.begin() as conn:
+        await conn.run_sync(lambda sync_conn: SandboxLease.__table__.create(sync_conn))
+    factory = async_sessionmaker(engine, expire_on_commit=False)
+    monkeypatch.setattr(lease_service, "async_session_maker", factory)
+    monkeypatch.setattr(reaper, "async_session_maker", factory)
+    yield factory
+    await engine.dispose()
 
 
 class FakeProvider:
@@ -225,14 +273,17 @@ class ReapHarness:
     async def heartbeat_alive(self, redis, lease_id: str) -> bool:  # noqa: ANN001, ARG002
         return lease_id in self.heartbeats
 
-    async def mark_destroying(self, session, lease_id: str, *, now=None, idle_before=None) -> bool:  # noqa: ANN001, ANN201, ARG002
+    async def mark_destroying(self, session, lease_id: str, *, now=None, idle_before=None) -> LeaseView | None:  # noqa: ANN001, ANN201, ARG002
         if lease_id in self.mark_destroying_raises:
             raise RuntimeError("database is down")
         self.claim_idle_before[lease_id] = idle_before
         if lease_id in self.claim_lost:
-            return False
+            return None
         self.marked_destroying.append(lease_id)
-        return True
+        for candidate in self.candidates:
+            if candidate.lease.id == lease_id:
+                return replace(candidate.lease, state=STATE_DESTROYING)
+        return None
 
     async def mark_destroyed(self, session, lease_id: str, *, reason: str, artifact_uri=None) -> None:  # noqa: ANN001, ARG002
         self.destroyed.append((lease_id, reason, artifact_uri))
@@ -345,13 +396,13 @@ async def test_hard_ttl_and_destroy_failed_claims_do_not_recheck_activity(reap: 
 async def test_mark_destroying_rechecks_activity_only_when_asked():
     """`idle_before` 是可选的活动时间谓词：传了才复查，不传保持「用户当场要求销毁」的原语义。"""
     moment = datetime(2026, 1, 1, tzinfo=timezone.utc)
-    session = _RecordingSession(counts=[None])
+    session = _RecordingSession(execute_rows=[None])
 
-    won = await lease_repo.mark_destroying(
+    claimed = await lease_repo.mark_destroying(
         cast(Any, session), "sbx_busy", now=moment, idle_before=moment - timedelta(seconds=600)
     )
 
-    assert won is False, "条件 UPDATE 没匹配到行就是没抢到"
+    assert claimed is None, "条件 UPDATE 没匹配到行就是没抢到"
     sql = _sql(session.statements[0])
     assert "last_activity" in sql, "必须复查活动时间（coalesce 到 created_at）"
     assert "created_at" in sql
@@ -361,10 +412,11 @@ async def test_mark_destroying_rechecks_activity_only_when_asked():
 async def test_mark_destroying_keeps_the_old_semantics_without_idle_before():
     """reset 等调用方不传 `idle_before`：那是用户当场要求的销毁，活动时间是新的才正常。"""
     moment = datetime(2026, 1, 1, tzinfo=timezone.utc)
-    session = _RecordingSession(counts=[1])
+    session = _RecordingSession(execute_rows=[_claim_row("sbx_now")])
 
-    assert await lease_repo.mark_destroying(cast(Any, session), "sbx_now", now=moment) is True
+    claimed = await lease_repo.mark_destroying(cast(Any, session), "sbx_now", now=moment)
     assert "last_activity" not in _sql(session.statements[0])
+    assert claimed is not None and claimed.id == "sbx_now"
 
 
 # ---------------------------------------------------------------------
@@ -375,10 +427,136 @@ async def test_mark_destroying_accepts_provisioning():
 
     只认 ready/paused 时，销毁方抢不到便静默跳过，建机方随后 claim 成 ready，机器逃逸到空闲回收。
     """
-    session = _RecordingSession(counts=[1])
+    session = _RecordingSession(execute_rows=[_claim_row("sbx_building")])
 
-    assert await lease_repo.mark_destroying(cast(Any, session), "sbx_building") is True
+    claimed = await lease_repo.mark_destroying(cast(Any, session), "sbx_building")
+    assert claimed is not None
     assert f"'{STATE_PROVISIONING}'" in _sql(session.statements[0])
+
+
+async def test_mark_destroying_returns_the_provider_ref_written_after_the_snapshot(lease_db):
+    """候选快照还是 provisioning（provider_ref=NULL）时建机方先 claim 成 ready，销毁权照样要拿到 ref。
+
+    旧实现 `mark_destroying` 只返回 bool：调用方手里的 LeaseView 仍是读候选时的旧快照，
+    `provider_ref` 为 None -> 跳过 `provider.destroy` -> `mark_destroyed`，机器 R 泄漏。
+    条件 UPDATE 自己命中的那一行才有新 ref（RETURNING），返回的快照必须来自它。
+    """
+    from sqlalchemy import update
+
+    user_id = uuid.uuid4()
+    async with lease_db() as session:
+        session.add(
+            SandboxLease(
+                id="sbx_race",
+                user_id=user_id,
+                session_id="sess_race",
+                provider="fake",
+                provider_ref=None,
+                template="tpl",
+                template_version="1",
+                state=STATE_PROVISIONING,
+                hard_expires_at=datetime.now(timezone.utc),
+            )
+        )
+        await session.commit()
+
+    async with lease_db() as session:
+        snapshot = await lease_repo.get_resettable_lease(session, user_id=user_id)
+        assert snapshot is not None and snapshot.state == STATE_PROVISIONING and snapshot.provider_ref is None
+        # 建机方抢在这条 mark_destroying 之前提交了 provisioning -> ready + provider_ref=r1。
+        await session.execute(
+            update(SandboxLease).where(SandboxLease.id == "sbx_race").values(state=STATE_READY, provider_ref="r1")
+        )
+        await session.commit()
+
+        claimed = await lease_repo.mark_destroying(session, "sbx_race")
+
+    assert claimed is not None
+    assert claimed.provider_ref == "r1", "必须返回条件 UPDATE 刚命中的那一行，而不是上一份快照"
+    assert claimed.state == STATE_DESTROYING
+
+
+async def test_claim_for_reset_returns_the_fresh_claim_snapshot_after_the_provisioning_race(lease_db, monkeypatch):
+    """reset 的整条读候选 -> mark_destroying 链路必须把 RETURNING 的 provider_ref 交给调用方。"""
+    from sqlalchemy import update
+
+    user_id = uuid.uuid4()
+    async with lease_db() as session:
+        session.add(
+            SandboxLease(
+                id="sbx_race_reset",
+                user_id=user_id,
+                session_id="sess_race",
+                provider="fake",
+                provider_ref=None,
+                template="tpl",
+                template_version="1",
+                state=STATE_PROVISIONING,
+                hard_expires_at=datetime.now(timezone.utc),
+            )
+        )
+        await session.commit()
+
+    real_get = lease_repo.get_resettable_lease
+
+    async def snapshot_then_builder_wins(session, *, user_id, now=None):  # noqa: ANN001, ANN202
+        snapshot = await real_get(session, user_id=user_id, now=now)
+        assert snapshot is not None and snapshot.provider_ref is None
+        await session.execute(
+            update(SandboxLease).where(SandboxLease.id == snapshot.id).values(state=STATE_READY, provider_ref="r1")
+        )
+        await session.commit()
+        return snapshot
+
+    monkeypatch.setattr(lease_repo, "get_resettable_lease", snapshot_then_builder_wins)
+
+    lease, won = await lease_service.claim_for_reset(user_id=user_id)
+
+    assert won is True
+    assert lease is not None and lease.provider_ref == "r1"
+
+
+async def test_destroy_many_destroys_the_provider_ref_from_the_fresh_claim(lease_db, monkeypatch):
+    """封禁路径拿 list_active_for_user 的旧快照（provisioning、无 ref）读候选，builder 随后写 ref；
+    抢到销毁权后必须对 RETURNING 快照里的 r1 调 `provider.destroy`，而不是因为旧快照为 None 跳过。"""
+    from sqlalchemy import update
+
+    user_id = uuid.uuid4()
+    async with lease_db() as session:
+        session.add(
+            SandboxLease(
+                id="sbx_race_ban",
+                user_id=user_id,
+                session_id="sess_race",
+                provider="fake",
+                provider_ref=None,
+                template="tpl",
+                template_version="1",
+                state=STATE_PROVISIONING,
+                hard_expires_at=datetime.now(timezone.utc),
+            )
+        )
+        await session.commit()
+    async with lease_db() as session:
+        snapshots = await list_active_for_user(session, user_id=user_id)
+    assert len(snapshots) == 1 and snapshots[0].provider_ref is None
+
+    async with lease_db() as session:
+        await session.execute(
+            update(SandboxLease).where(SandboxLease.id == "sbx_race_ban").values(state=STATE_READY, provider_ref="r1")
+        )
+        await session.commit()
+
+    provider = FakeProvider()
+
+    async def fake_export(backend, lease, *, workdir):  # noqa: ANN001, ANN202, ARG001
+        return None
+
+    monkeypatch.setattr(reaper, "export_workspace", fake_export)
+    destroyed = await reaper._destroy_many(snapshots, reason=DESTROY_USER_BANNED, provider=provider)  # noqa: SLF001
+
+    assert destroyed == 1
+    assert provider.destroyed == ["r1"], "必须真的对刚写进租约的 provider_ref 调 destroy"
 
 
 class _NestedTx:
@@ -592,6 +770,7 @@ async def test_force_destroy_isolates_one_machine_failure(reap: ReapHarness, cap
     一个 500。第一台不落终态（也不落 `destroy_failed`），留 warning 等下一轮按 `destroying` 重抢。
     """
     leases = [_lease("sbx_bad", ref="fake-1"), _lease("sbx_good", ref="fake-2")]
+    reap.candidates = [DestroyCandidate(lease=lease, reason=DESTROY_USER_BANNED) for lease in leases]
     reap.provider.destroy_errors["fake-1"] = RuntimeError("httpx.ReadTimeout")
 
     with caplog.at_level("WARNING", logger="app.services.sandbox.reaper"):
@@ -693,7 +872,10 @@ async def test_reset_can_claim_a_destroy_failed_lease(monkeypatch):
     但机器一定还在跑。只看 LIVE_STATES 会让 reset 回「无需重置」，用户既删不掉也建不出新的。
     """
     user_id = uuid.uuid4()
-    session = _RecordingSession(counts=[1], scalar_rows=[_destroy_failed_row(user_id)])
+    session = _RecordingSession(
+        scalar_rows=[_destroy_failed_row(user_id)],
+        execute_rows=[_claim_row("sbx_stuck")],
+    )
     monkeypatch.setattr(lease_service, "async_session_maker", _SessionMaker(session))
 
     lease, won = await lease_service.claim_for_reset(user_id=user_id)

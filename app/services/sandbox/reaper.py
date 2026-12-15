@@ -131,11 +131,15 @@ async def reap_once(*, now: datetime | None = None, provider: SandboxProvider | 
         claim_idle_before = idle_before if reason == DESTROY_IDLE and not stalled_destroying else None
         try:
             async with async_session_maker() as session:
-                if not await mark_destroying(session, lease.id, idle_before=claim_idle_before):
+                claimed = await mark_destroying(session, lease.id, idle_before=claim_idle_before)
+                if claimed is None:
                     # 抢占失败可能是「别人抢先了」（另一个 worker，或用户主动 reset），也可能是
                     # 「扫描之后它又被用起来了」——后者正是这条复查要挡的情形，不算错误。
                     summary.skipped_stale_snapshot += 1
                     continue
+            # 用 UPDATE 的 RETURNING 快照：候选可能是 provisioning 时读的（provider_ref 为空），
+            # 建机方随后补上了 ref，旧快照会让我们以为没有机器可销毁。
+            lease = claimed
             if stalled_destroying and not lease.provider_ref:
                 # 空 ref 的 destroying 只有两种来路：建机方已经接管（它会销毁自己刚建出的句柄，
                 # 行随即终结/级联删除），或者建机方在拿到 ref 之前崩了——后者没有句柄可恢复，
@@ -260,10 +264,11 @@ async def _destroy_many(leases: list[LeaseView], *, reason: str, provider: Sandb
     for lease in leases:
         try:
             async with async_session_maker() as session:
-                if not await mark_destroying(session, lease.id):
+                claimed = await mark_destroying(session, lease.id)
+                if claimed is None:
                     logger.warning("强制销毁：抢不到销毁权，跳过这一台 (lease=%s state=%s)", lease.id, lease.state)
                     continue
-            if await _destroy_lease(lease, reason=reason, provider=provider):
+            if await _destroy_lease(claimed, reason=reason, provider=provider):
                 destroyed += 1
         except Exception:  # noqa: BLE001 - 一台失败不能放过剩下的机器
             # 封禁/删号的语义是「立刻全部失效」：这里抛出去会让剩下几台机器继续跑，

@@ -96,7 +96,13 @@ async def claim_for_reset(*, user_id: uuid.UUID) -> tuple[LeaseView | None, bool
         if lease is None:
             return None, False
         # 条件 UPDATE 抢占销毁权：回收循环可能同时在场，先读后写会把机器从长任务下面抽走。
-        return lease, await lease_repo.mark_destroying(session, lease.id)
+        # 必须用 UPDATE 的 RETURNING 快照，不能用上面读候选时的旧 LeaseView：读出来时它可能还在
+        # provisioning（provider_ref 为 NULL），建机方随后写入 ref；旧快照会漏掉 provider_ref，
+        # 让调用方跳过 provider.destroy 就把机器标成 destroyed。
+        claimed = await lease_repo.mark_destroying(session, lease.id)
+        if claimed is None:
+            return lease, False
+        return claimed, True
 
 
 async def mark_failed(lease_id: str, exc: BaseException) -> None:
