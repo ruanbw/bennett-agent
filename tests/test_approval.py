@@ -759,9 +759,7 @@ def test_approval_event_offers_step_up_gated_permissions_only_with_a_grant(has_s
     用户点下去客户端把 execute 加回本地权限，续跑 resolve_granted_permissions 又把它剥掉，
     同一个工具每次调用都弹一次审批。有 grant 时照常展示（对照组）。
     """
-    requests = DeferredToolRequests(
-        approvals=[ToolCallPart("sandbox_exec", {"command": "ls"}, tool_call_id="c6")]
-    )
+    requests = DeferredToolRequests(approvals=[ToolCallPart("sandbox_exec", {"command": "ls"}, tool_call_id="c6")])
 
     event = build_approval_event(
         requests,

@@ -936,9 +936,7 @@ async def test_follow_connection_cap(db_factory, monkeypatch):
 def _followers_ttl_window() -> int:
     """续看计数键的总窗：与 `acquire_follower` 的实现同式（时限+保留期+余量）。"""
     return (
-        int(settings.chat_background_run_max_seconds)
-        + int(settings.chat_background_run_event_retention_seconds)
-        + 3600
+        int(settings.chat_background_run_max_seconds) + int(settings.chat_background_run_event_retention_seconds) + 3600
     )
 
 

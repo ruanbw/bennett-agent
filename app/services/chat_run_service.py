@@ -384,9 +384,7 @@ async def acquire_follower(run_id: str) -> bool:
     进程死掉时靠这个 TTL 兜底回收（与 inflight 计数同一套思路）。
     """
     ttl = (
-        int(settings.chat_background_run_max_seconds)
-        + int(settings.chat_background_run_event_retention_seconds)
-        + 3600
+        int(settings.chat_background_run_max_seconds) + int(settings.chat_background_run_event_retention_seconds) + 3600
     )
     allowed = await get_redis().eval(
         _ACQUIRE_FOLLOWER_SCRIPT,
@@ -652,9 +650,7 @@ async def _cancel_unowned_running(run_id: str, snapshot: RunSnapshot, *, now: da
         if alive is True:
             return False
         worker_dead = alive is False
-    if not worker_dead and _as_aware(snapshot.updated_at) > now - timedelta(
-        seconds=UNOWNED_RUN_CANCEL_GRACE_SECONDS
-    ):
+    if not worker_dead and _as_aware(snapshot.updated_at) > now - timedelta(seconds=UNOWNED_RUN_CANCEL_GRACE_SECONDS):
         return False
     try:
         won = await _transition(
