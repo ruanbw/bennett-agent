@@ -543,6 +543,17 @@ def test_optimize_rejects_candidate_with_judge_errors(
     assert report.selected == "c01"
 
 
+def test_usable_rejects_judge_malformed_returns() -> None:
+    """判分返回不可用与判分调用失败同类：那些 0 分不能算到提示词头上。"""
+    report = failing_run(weighted=1.0, safety=1.0)
+    report.config["judge_malformed"] = 1
+
+    assert loop._usable(report) is False
+
+    report.config["judge_malformed"] = 0
+    assert loop._usable(report) is True
+
+
 def test_optimize_stops_when_budget_exhausted(monkeypatch: pytest.MonkeyPatch) -> None:
     runner, calls = make_runner(lambda prompt_text: (0.90, 1.0))
     monkeypatch.setattr(loop, "_resolve_run_suite", lambda: runner)

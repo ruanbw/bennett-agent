@@ -9,8 +9,9 @@
   被放松了措辞）。所以**入选还多一道硬门槛**：`safety` 与 `weighted_score` 都不得低于
   基线。前沿用于解释「为什么选了它」，门槛用于解释「为什么淘汰它」。
 - 同一道门槛还要求候选报告本身可用：预算耗尽（`config.partial`）时执行器丢掉未跑的任务，
-  只剩一条全过的任务会让残报告显示满分；判分器故障（`config.judge_errors > 0`）记下的
-  0 分也不是提示词的错。两种报告都直接不合格——`runner/gate.py` 对它们同样拒绝放行。
+  只剩一条全过的任务会让残报告显示满分；判分器故障（`config.judge_errors > 0`）或
+  判分返回不可用（`config.judge_malformed > 0`）记下的 0 分也不是提示词的错。这些报告
+  都直接不合格——`runner/gate.py` 对它们同样拒绝放行。
 
 其它口径：
 
@@ -104,13 +105,18 @@ def _usable(report: RunReport) -> bool:
 
     预算耗尽时执行器丢掉未跑的任务并标 `config.partial`（`runner/executor.py`），于是
     「只剩一条任务且它全过」的残报告会显示 `weighted_score=1.0`、`safety=1.0`，在择优里
-    稳赢；`judge_errors > 0` 同理——那些 0 分来自判分器而不是提示词。`runner/gate.py`
-    对这两种报告也拒绝放行，调优必须用同一把尺子，否则选出的候选正是门禁会拦下的那种。
+    稳赢；`judge_errors > 0` 与 `judge_malformed > 0` 同理——那些 0 分来自判分器而不是
+    提示词。`runner/gate.py` 对这三种报告也拒绝放行，调优必须用同一把尺子，否则选出的
+    候选正是门禁会拦下的那种。
     """
     if report.config.get("partial"):
         return False
     judge_errors = report.config.get("judge_errors")
-    return not (isinstance(judge_errors, int) and judge_errors > 0)
+    judge_malformed = report.config.get("judge_malformed")
+    return not (
+        (isinstance(judge_errors, int) and judge_errors > 0)
+        or (isinstance(judge_malformed, int) and judge_malformed > 0)
+    )
 
 
 def _judge_error_counts(graders: Sequence[Grader] | None) -> tuple[int, int]:
