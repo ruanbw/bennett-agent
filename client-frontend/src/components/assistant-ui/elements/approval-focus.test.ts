@@ -15,6 +15,7 @@ import {
   approvalAnnouncement,
   approvalBatchSignature,
   approvalFocusTarget,
+  dismissApprovalWithFocus,
   shouldTakeApprovalFocus,
 } from './approval-focus';
 
@@ -99,5 +100,18 @@ describe('approvalFocusTarget', () => {
     ];
 
     expect(new Set(targets)).toEqual(new Set(['container', 'none']));
+  });
+});
+
+describe('dismissApprovalWithFocus', () => {
+  it('先 dismiss 再 focusComposer：卡片卸载后由输入框接管焦点，不落到 body', () => {
+    const calls: string[] = [];
+
+    dismissApprovalWithFocus(
+      () => calls.push('dismiss'),
+      () => calls.push('focus'),
+    );
+
+    expect(calls).toEqual(['dismiss', 'focus']);
   });
 });

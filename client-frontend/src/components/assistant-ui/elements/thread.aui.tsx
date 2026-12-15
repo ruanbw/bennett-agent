@@ -67,6 +67,7 @@ import { ModelSelector } from "@/components/ModelSelector";
 import { PermissionSelector } from "@/components/PermissionSelector";
 import { TurnAnnouncement, TurnStatusRow } from "@/components/assistant-ui/elements/turn-status-row";
 import { ApprovalCard } from "@/components/assistant-ui/elements/approval-card";
+import { dismissApprovalWithFocus } from "@/components/assistant-ui/elements/approval-focus";
 import { TodoToolUI } from "@/components/assistant-ui/elements/tool-todo.aui";
 import { ClarificationInputPopup } from "@/components/assistant-ui/elements/clarification-input-popup";
 import { MessageQueueBar } from "@/components/assistant-ui/elements/message-queue-bar";
@@ -310,6 +311,11 @@ export const Thread: FC<ThreadProps> = ({
     focusComposer();
   }, [dismissPendingClarification, focusComposer]);
 
+  /** 关掉审批卡片后同样把焦点交回输入框：卡片卸载，不接管焦点就会落到 body 上。 */
+  const dismissApproval = useCallback(() => {
+    dismissApprovalWithFocus(approval.dismiss, focusComposer);
+  }, [approval.dismiss, focusComposer]);
+
   /**
    * 生成中按 Esc 停止。
    *
@@ -480,7 +486,7 @@ export const Thread: FC<ThreadProps> = ({
               <ApprovalCard
                 toolCalls={approval.pending.toolCalls}
                 onSubmit={approval.submit}
-                onDismiss={approval.dismiss}
+                onDismiss={dismissApproval}
                 readOnly={!approval.pending.token}
               />
             )}

@@ -72,3 +72,18 @@ export function approvalAnnouncement(count: number): string {
   if (count === 1) return '有 1 条工具调用需要你批准，批准后才会执行。';
   return `有 ${count} 条工具调用需要你批准，逐条表态后才会执行。`;
 }
+
+/**
+ * 关闭审批卡片后的收尾：先让 context 清掉 pending（卡片随即卸载），再把焦点交回
+ * 输入框。
+ *
+ * 与澄清弹层的 `dismissClarification` 同一条规则：点 × 的键盘用户此刻焦点在按钮上，
+ * 卡片卸载后不接管就会落到 `<body>`，得从头 Tab 才能继续打字。
+ */
+export function dismissApprovalWithFocus(
+  dismiss: () => void,
+  focusComposer: () => void,
+): void {
+  dismiss();
+  focusComposer();
+}
