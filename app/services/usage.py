@@ -59,6 +59,25 @@ def extract_turn_usage(messages: list[ModelMessage] | None) -> TurnUsage | None:
     )
 
 
+def merge_turn_usage(earlier: TurnUsage | None, later: TurnUsage | None) -> TurnUsage | None:
+    """把同一轮两次尝试的用量并成一份（任一份可能量不到）。
+
+    计费量（`billed_prompt_tokens`、`output_tokens`）跨尝试相加：重试是额外一次完整
+    prompt 计费。`context_tokens` 与 `cache_read_tokens` 是「最后一次请求」的快照，
+    取较晚有数据的那一次，不能相加。
+    """
+    if earlier is None:
+        return later
+    if later is None:
+        return earlier
+    return TurnUsage(
+        context_tokens=later.context_tokens,
+        billed_prompt_tokens=earlier.billed_prompt_tokens + later.billed_prompt_tokens,
+        output_tokens=earlier.output_tokens + later.output_tokens,
+        cache_read_tokens=later.cache_read_tokens,
+    )
+
+
 @dataclass
 class _StepWindow:
     """一步（一次模型请求）的计时锚点。全部是单调时钟读数。"""

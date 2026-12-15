@@ -27,7 +27,7 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.usage import RequestUsage
 
-from app.services.usage import TurnTimer, extract_turn_usage
+from app.services.usage import TurnTimer, TurnUsage, extract_turn_usage, merge_turn_usage
 
 
 def response(input_tokens=100, output_tokens=5, cache_read_tokens=0):
@@ -106,6 +106,22 @@ def test_negative_or_missing_fields_do_not_crash():
     bare.usage.input_tokens = -1  # type: ignore[misc]
 
     assert extract_turn_usage([bare]) is None
+
+
+def test_merge_turn_usage_adds_billing_and_keeps_the_latest_context_snapshot():
+    """两次尝试的计费量相加；context / cache 是最后一次请求的快照，不能相加。"""
+    earlier = TurnUsage(context_tokens=1_000, billed_prompt_tokens=1_000, output_tokens=20, cache_read_tokens=100)
+    later = TurnUsage(context_tokens=1_400, billed_prompt_tokens=1_400, output_tokens=30, cache_read_tokens=200)
+
+    assert merge_turn_usage(earlier, later) == TurnUsage(
+        context_tokens=1_400,
+        billed_prompt_tokens=2_400,
+        output_tokens=50,
+        cache_read_tokens=200,
+    )
+    assert merge_turn_usage(None, later) == later
+    assert merge_turn_usage(earlier, None) == earlier
+    assert merge_turn_usage(None, None) is None
 
 
 # ---------------------------------------------------------------------

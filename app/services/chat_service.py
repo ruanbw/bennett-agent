@@ -88,7 +88,7 @@ from app.services.upstream_errors import (
     upstream_error_class,
     upstream_error_message,
 )
-from app.services.usage import TurnTimer, TurnUsage, extract_turn_usage
+from app.services.usage import TurnTimer, TurnUsage, extract_turn_usage, merge_turn_usage
 from app.services.usage_ledger import record_turn_usage
 
 logger = logging.getLogger(__name__)
@@ -226,6 +226,26 @@ def _record_token_usage(usage: TurnUsage, answered_by: str) -> None:
     """
     metrics.increment(CHAT_PROMPT_TOKENS_TOTAL, usage.billed_prompt_tokens, model=answered_by)
     metrics.increment(CHAT_COMPLETION_TOKENS_TOTAL, usage.output_tokens, model=answered_by)
+
+
+def _attempt_turn_usage(run_result: Any, stream: Any) -> TurnUsage | None:  # noqa: ANN401 - AgentRunResult / AgentRunEvents
+    """取一次失败尝试已经产生的用量：优先终态结果，退回从流上已完成的响应读。
+
+    `run_result` 只在收到 `AgentRunResultEvent` 后才有；多步工具轮里中途失败时，
+    已完成的 ModelResponse 还在 `stream.new_messages()` 里。记账是 best-effort，
+    任何读取失败都按「量不到」处理——用量读取不能破坏重试。
+    """
+    try:
+        if run_result is not None:
+            messages = run_result.new_messages()
+        elif stream is not None and hasattr(stream, "new_messages"):
+            messages = stream.new_messages()
+        else:
+            return None
+        return extract_turn_usage(messages)
+    except Exception:  # noqa: BLE001 - 用量读取失败不能变成新的失败点
+        logger.debug("读取重试前的用量失败，按量不到处理", exc_info=True)
+        return None
 
 
 def _provider_label(snapshot: ChatModelSnapshot) -> str:
@@ -782,6 +802,9 @@ async def stream_chat_events(
     # 区分 done / error / stopped：「中断」不是失败，用户自己关页面不该拉高错误率。
     # 初值就是 stopped：只有「离开本函数而没走到任何赋值」的那条路径（取消）会留下它。
     outcome = "stopped"
+    # 重试是额外一次完整 prompt 计费：`run_result` 只覆盖最终成功的那次尝试，之前各次
+    # 尝试已产生的用量在重试前攒在这里（见 except 分支），由 build_usage_event 合并记账。
+    retried_usage: TurnUsage | None = None
 
     async def build_usage_event(answered_by: str, run_result: Any) -> Usage | None:  # noqa: ANN401 - AgentRunResult
         """本轮的用量事件（同时把 token 数记账）；量不到时返回 `None`，不补 0。
@@ -800,7 +823,10 @@ async def stream_chat_events(
         usage（前端会把上一轮的用量原样回放），`billed_prompt_tokens` 与 `output_tokens`
         就会把前几轮再算一遍——成本报表按轮数系统性偏高，且越长的会话偏得越多。
         """
-        usage = extract_turn_usage(run_result.new_messages() if run_result is not None else None)
+        usage = merge_turn_usage(
+            retried_usage,
+            extract_turn_usage(run_result.new_messages() if run_result is not None else None),
+        )
         if usage is None:
             return None
         _record_token_usage(usage, answered_by)
@@ -854,6 +880,9 @@ async def stream_chat_events(
 
                     # 运行结果只从末尾的 `AgentRunResultEvent` 取，真实用量在里面。
                     run_result = None
+                    # 失败时（没有终态结果）还能从流句柄读已完成的 ModelResponse 用量；
+                    # 每次尝试都重置，避免上一轮残留的流句柄被拿来重复记账。
+                    attempt_stream = None
                     # 摘要走运行期 instructions 而非 message_history：ChatMessage 只允许
                     # user/assistant，是刻意挡住调用方注入 system。
                     # 本轮被审批拦下的调用；终态才是权威，见 `_pending_from_result`。
@@ -869,6 +898,7 @@ async def stream_chat_events(
                         # 取消句柄（后台 run）：None 即框架默认行为，同步路径不变。
                         cancellation_token=cancellation_token,
                     ) as stream:
+                        attempt_stream = stream
                         async for event in _iterate_with_total_budget(stream, remaining):
                             # 刷新必须在终态事件之前：它被下面 continue 掉，若排在最前面会漏报切换、
                             # 窗口也会取错模型。
@@ -969,6 +999,11 @@ async def stream_chat_events(
                         )
                         # 重试 = 一次额外的全量 prompt 计费，必须能用指标量化
                         metrics.increment(CHAT_STREAM_RETRIES_TOTAL, model=model_name)
+                        # 这次尝试已经产生的用量也要计费：在清掉 run_result / 开始下一次
+                        # 尝试之前取出来，并进本轮账本与 token 计数器。
+                        attempt_usage = _attempt_turn_usage(run_result, attempt_stream)
+                        if attempt_usage is not None:
+                            retried_usage = merge_turn_usage(retried_usage, attempt_usage)
                         # 退避受总预算约束：睡过头后下一轮 remaining<=0，按超时收尾。
                         await asyncio.sleep(_retry_backoff_seconds(attempt))
                         continue

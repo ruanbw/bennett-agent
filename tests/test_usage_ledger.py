@@ -38,7 +38,14 @@ from app.services.usage_ledger import (
     summarize_user_month,
 )
 from tests.test_admin_users import make_user
-from tests.test_chat_service import _FakeAgent, _FakeRunResult, _response, _result_event, _stream_snapshot
+from tests.test_chat_service import (
+    _FakeAgent,
+    _FakeRunResult,
+    _FakeStream,
+    _response,
+    _result_event,
+    _stream_snapshot,
+)
 from tests.test_server import _iter_effective_routes
 
 
@@ -526,6 +533,104 @@ async def test_chat_stream_records_ledger_row_with_user_session_and_answered_mod
     assert captured[0]["model"] == "openai/gpt-4o"
     assert captured[0]["usage"].billed_prompt_tokens == 2_400
     assert captured[0]["usage"].output_tokens == 50
+
+
+async def test_retry_attempts_usage_is_summed_into_the_turn_ledger(monkeypatch):
+    """重试前的尝试也完整计费：账本 prompt_tokens 是两次尝试之和，不是最终一次。"""
+    from pydantic_ai.exceptions import ModelHTTPError
+
+    from app.services.metrics import metrics
+
+    monkeypatch.setattr(chat_service, "_retry_backoff_seconds", lambda attempt: 0.0)
+    captured: list[TurnUsage] = []
+
+    async def fake_record(_user_id, _conversation_id, _model, usage):  # noqa: ANN001, ANN202
+        captured.append(usage)
+
+    monkeypatch.setattr(chat_service, "record_turn_usage", fake_record)
+    agent = _FakeAgent(
+        [
+            [
+                _result_event(_FakeRunResult([_response(input_tokens=1_000, output_tokens=20)])),
+                ModelHTTPError(status_code=503, model_name="openai/gpt-4o"),
+            ],
+            [_result_event(_FakeRunResult([_response(input_tokens=1_400, output_tokens=30)]))],
+        ]
+    )
+    monkeypatch.setattr(chat_service, "build_agent", lambda *_args, **_kwargs: agent)
+    before_prompt = metrics.counter_value(chat_service.CHAT_PROMPT_TOKENS_TOTAL, model="openai/gpt-4o")
+
+    produced = []
+    async for event in chat_service.stream_chat_events(
+        _stream_snapshot(),
+        [ChatMessage(role="user", content="你好")],
+        user_id=uuid.uuid4(),
+        session_id="sess_ledger-retry",
+    ):
+        produced.append(event)
+
+    assert agent.attempts == 2
+    assert len(captured) == 1
+    assert captured[0].billed_prompt_tokens == 2_400
+    assert captured[0].output_tokens == 50
+    assert captured[0].context_tokens == 1_400
+    # 进程内计数器与账本取同一份合并后的 usage。
+    assert metrics.counter_value(chat_service.CHAT_PROMPT_TOKENS_TOTAL, model="openai/gpt-4o") == before_prompt + 2_400
+    usage_event = next(event for event in produced if event.type == "usage")
+    assert usage_event.context_tokens == 1_400
+    assert usage_event.output_tokens == 50
+
+
+async def test_retry_attempt_usage_is_recovered_from_the_stream_without_a_result_event(monkeypatch):
+    """中途失败没有终态结果时，从流上已完成的 ModelResponse 取该次尝试的用量。"""
+    from pydantic_ai.exceptions import ModelHTTPError
+
+    class _StreamWithUsage(_FakeStream):
+        def __init__(self, script, messages):
+            super().__init__(script)
+            self._messages = messages
+
+        def new_messages(self):
+            return self._messages
+
+    class _PartialUsageAgent:
+        def __init__(self):
+            self.attempts = 0
+
+        def run_stream_events(self, *_args, **_kwargs):
+            self.attempts += 1
+            if self.attempts == 1:
+                return _StreamWithUsage(
+                    [ModelHTTPError(status_code=503, model_name="openai/gpt-4o")],
+                    [_response(input_tokens=1_000, output_tokens=20)],
+                )
+            return _FakeStream([_result_event(_FakeRunResult([_response(input_tokens=1_400, output_tokens=30)]))])
+
+    captured: list[TurnUsage] = []
+
+    async def fake_record(_user_id, _conversation_id, _model, usage):  # noqa: ANN001, ANN202
+        captured.append(usage)
+
+    monkeypatch.setattr(chat_service, "record_turn_usage", fake_record)
+    monkeypatch.setattr(chat_service, "_retry_backoff_seconds", lambda attempt: 0.0)
+    agent = _PartialUsageAgent()
+    monkeypatch.setattr(chat_service, "build_agent", lambda *_args, **_kwargs: agent)
+
+    produced = []
+    async for event in chat_service.stream_chat_events(
+        _stream_snapshot(),
+        [ChatMessage(role="user", content="你好")],
+        user_id=uuid.uuid4(),
+        session_id="sess_ledger-retry-stream",
+    ):
+        produced.append(event)
+
+    assert agent.attempts == 2
+    assert len(captured) == 1
+    assert captured[0].billed_prompt_tokens == 2_400
+    assert captured[0].output_tokens == 50
+    assert captured[0].context_tokens == 1_400
+    assert [event.type for event in produced] == ["usage", "done"]
 
 
 async def test_ledger_write_failure_does_not_fail_the_completed_turn(monkeypatch):

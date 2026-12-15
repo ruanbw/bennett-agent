@@ -95,6 +95,8 @@ curl -s http://127.0.0.1:8000/api/metrics | head -20
 
 列口径与 `TurnUsage` 逐项对应：`prompt_tokens` 是**计费口径**（本轮所有请求的 prompt 之和，与计数器取同一个 `billed_prompt_tokens`，不是最后一次的 `context_tokens`）；`completion_tokens` 是输出之和；`cache_read_tokens` 是命中缓存的部分（`context_tokens` 的子集）；`context_tokens` 只作单轮快照留档，**不可累加求月合计**。账本只记 token，不参与任何金额计算——价格在提供商侧，账本存钱数只会让两边口径对不上。
 
+同一轮里的重试尝试同样计入：`billed_prompt_tokens` 与 `output_tokens` 是各次尝试之和（重试前先并入前一次已产生的 `ModelResponse` 用量），`context_tokens` / `cache_read_tokens` 取最终一次请求的快照。
+
 落库是 **best-effort**：写失败（库抖动、约束冲突）只记日志（`用量落账本失败`），绝不让已完成的对话轮次失败 interval，`usage` 事件与 `done` 照常下发。上游没回 usage 的轮次与计数器一样整轮跳过、不补 0 行；没有登录身份的非 HTTP 调用没有用户可归因，直接不落账。
 
 读取：用户查自己用 `GET /api/usage/me?month=YYYY-MM`（不传为当前月 UTC，返回合计与按模型拆分），管理员查全站用 `GET /api/admin/usage/summary`（同口径，另带按用户拆分）。
