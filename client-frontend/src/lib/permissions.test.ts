@@ -25,6 +25,7 @@ import {
   selectionForPreset,
   selectionLabel,
   selectionRequiresStepUp,
+  subscribeSessionPermissions,
   togglePermission,
   toggleRequiresStepUp,
   writeSessionPermissions,
@@ -78,6 +79,58 @@ describe('权限目录兜底', () => {
       catalog,
     );
     expect(presets[0].permissions).toEqual(['read', 'execute']);
+  });
+});
+
+describe('权限写入的订阅（同页权限选择器同步）', () => {
+  it('审批授予 execute 后订阅者重读得到新档位，下一次切换不会按旧 selection 覆盖授权', () => {
+    const storage = memoryStorage();
+    // 选择器的本地 state 初始是「每次询问」
+    let selector = readSessionPermissions(storage, 'sess_a');
+    expect(selector.mode).toBe('ask');
+
+    const heard: string[] = [];
+    const unsubscribe = subscribeSessionPermissions((sessionId) => {
+      if (sessionId !== 'sess_a') return;
+      heard.push(sessionId);
+      selector = readSessionPermissions(storage, 'sess_a');
+    });
+
+    // 审批卡「本次会话允许」在 run 起跑时调用的就是 writeSessionPermissions。
+    writeSessionPermissions(storage, 'sess_a', mergeSessionPermissions(selector, ['execute']));
+
+    expect(heard).toEqual(['sess_a']);
+    // 订阅者重读之后：不再是「每次询问」，而是含 execute 的自定义集合
+    expect(selector.permissions).toEqual(['read', 'execute', 'network']);
+    expect(selectionLabel(selector, FALLBACK_PERMISSION_PRESETS)).toBe('自定义（3）');
+
+    // 用户接着勾「写入文件」：按刷新后的 selection 计算，execute 不会被冲掉
+    writeSessionPermissions(
+      storage,
+      'sess_a',
+      togglePermission(selector, 'write', FALLBACK_PERMISSION_PRESETS),
+    );
+    expect(readSessionPermissions(storage, 'sess_a').permissions).toEqual([
+      'read',
+      'write',
+      'execute',
+      'network',
+    ]);
+
+    unsubscribe();
+  });
+
+  it('只通知被写入的会话；退订后不再收到通知', () => {
+    const storage = memoryStorage();
+    const heard: string[] = [];
+    const unsubscribe = subscribeSessionPermissions((sessionId) => heard.push(sessionId));
+
+    writeSessionPermissions(storage, 'sess_a', defaultSelection());
+    writeSessionPermissions(storage, 'sess_b', defaultSelection());
+    unsubscribe();
+    writeSessionPermissions(storage, 'sess_a', defaultSelection());
+
+    expect(heard).toEqual(['sess_a', 'sess_b']);
   });
 });
 

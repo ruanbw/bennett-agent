@@ -431,6 +431,35 @@ export function writeSessionPermissions(
   } catch {
     /* localStorage 满了/隐私模式：权限仍在本组件内存里生效，静默失败不打扰用户 */
   }
+  // 同标签页的写入不会触发 localStorage 的 storage 事件。审批续跑用完这条路径授予
+  // execute 后，权限选择器必须重读，否则下一次切换会按旧 selection 把授权覆盖掉。
+  for (const listener of [...sessionPermissionsListeners]) {
+    try {
+      listener(sessionId);
+    } catch {
+      /* 一个订阅者出错不能连累写入方（审批续跑 / 选择器） */
+    }
+  }
+}
+
+type SessionPermissionsListener = (sessionId: string) => void;
+
+const sessionPermissionsListeners = new Set<SessionPermissionsListener>();
+
+/**
+ * 订阅会话权限的写入（同标签页）。
+ *
+ * localStorage 的 `storage` 事件只在其它标签页写入时触发：审批卡「本次会话允许」
+ * 就在同一页调用 `writeSessionPermissions` 授予 execute，权限选择器的 state 不会
+ * 自动知道。选择器挂载时订阅，收到通知后重新 `readSessionPermissions`。
+ */
+export function subscribeSessionPermissions(
+  listener: SessionPermissionsListener,
+): () => void {
+  sessionPermissionsListeners.add(listener);
+  return () => {
+    sessionPermissionsListeners.delete(listener);
+  };
 }
 
 /**

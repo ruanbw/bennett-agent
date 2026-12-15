@@ -7,6 +7,7 @@ import {
   FALLBACK_PERMISSION_PRESETS,
   permissionStorageKey,
   readSessionPermissions,
+  subscribeSessionPermissions,
   writeSessionPermissions,
   type PermissionStorage,
 } from './permissions';
@@ -214,5 +215,26 @@ describe('resumeApprovalWithPermissions', () => {
     expect(seen).toEqual([...FALLBACK_DEFAULT_PERMISSIONS]);
     // 没有授予就没有可写的东西
     expect(store.getItem(permissionStorageKey(SESSION_ID))).toBeNull();
+  });
+
+  it('同页写盘时通知权限选择器：订阅在 onStart 那一刻才触发（与落盘同一时机）', async () => {
+    const store = storage();
+    const heard: string[] = [];
+    const unsubscribe = subscribeSessionPermissions((sessionId) => heard.push(sessionId));
+
+    await resumeApprovalWithPermissions({
+      ...options,
+      storage: store,
+      grants: ['execute'],
+      resume: async (_permissions, onStart) => {
+        // 还没拿到锁：不能提前通知选择器去读一份不存在的授权
+        expect(heard).toEqual([]);
+        onStart();
+        expect(heard).toEqual([SESSION_ID]);
+        return true;
+      },
+    });
+
+    unsubscribe();
   });
 });

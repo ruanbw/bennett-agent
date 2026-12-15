@@ -26,6 +26,7 @@ import {
   selectionForPreset,
   selectionLabel,
   selectionRequiresStepUp,
+  subscribeSessionPermissions,
   togglePermission,
   toggleRequiresStepUp,
   writeSessionPermissions,
@@ -131,6 +132,24 @@ export function PermissionSelector({
     setStepUpPassword('');
     setStepUpError(null);
   }
+
+  // 同页的权限写入（审批卡「本次会话允许」）不会触发 localStorage 的 storage 事件。
+  // 不重读就会停在旧档位：下一次切换开关/预设按旧 selection 落盘，会把刚授予的
+  // execute 覆盖掉。订阅 writeSessionPermissions 的通知，重读这个会话的权威值。
+  useEffect(() => {
+    return subscribeSessionPermissions((changedSessionId) => {
+      if (changedSessionId !== sessionId) return;
+      setSelection(
+        readSessionPermissions(
+          sessionPermissionStorage(),
+          sessionId,
+          effectiveCatalog,
+          effectivePresets,
+          effectiveDefaults,
+        ),
+      );
+    });
+  }, [sessionId, effectiveCatalog, effectivePresets, effectiveDefaults]);
 
   // 点击外部与 Escape 关闭：菜单是绝对定位的，必须自己处理这两条，否则会一直挂着。
   // step-up 对话框打开时这两条让给 Dialog 自己处理：对话框是 portal（在 container 外），
