@@ -27,6 +27,7 @@ import pytest
 from fastapi import HTTPException
 from fastapi_users.exceptions import InvalidPasswordException, UserAlreadyExists
 from fastapi_users_db_sqlalchemy.access_token import SQLAlchemyAccessTokenDatabase
+from sqlalchemy.exc import IntegrityError
 
 from app.api.rate_limit import RedisSlidingWindowLimiter
 from app.config import settings
@@ -173,6 +174,21 @@ async def test_create_rejects_duplicate_email_before_hashing(monkeypatch):
         await manager.create(UserCreate(email=user.email, password="a" * MIN_PASSWORD_LENGTH), safe=True)
 
     assert helper.hash_threads == []
+
+
+async def test_create_maps_duplicate_email_integrity_error_to_user_already_exists():
+    """并发注册的输家：get_by_email 查空后 INSERT 撞唯一索引，要变成 UserAlreadyExists。"""
+
+    class _IntegrityErrorOnCreateUserDB(_FakeUserDB):
+        async def create(self, user_dict: dict):  # noqa: ANN201
+            raise IntegrityError(
+                "INSERT INTO user ...", {}, Exception("duplicate key value violates unique constraint ix_user_email")
+            )
+
+    manager = UserManager(_IntegrityErrorOnCreateUserDB(), _FakePasswordHelper())
+
+    with pytest.raises(UserAlreadyExists):
+        await manager.create(UserCreate(email="race@example.com", password="a" * MIN_PASSWORD_LENGTH), safe=True)
 
 
 # ---------------------------------------------------------------------

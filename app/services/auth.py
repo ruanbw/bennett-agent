@@ -20,6 +20,7 @@ from fastapi_users.db import SQLAlchemyUserDatabase
 from fastapi_users.exceptions import InvalidPasswordException, UserAlreadyExists, UserNotExists
 from fastapi_users.router.common import ErrorCode
 from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
 
 from app.api.rate_limit import RedisSlidingWindowLimiter, SlidingWindowLimiter
 from app.config import settings
@@ -236,7 +237,17 @@ class UserManager(UUIDIDMixin, BaseUserManager[User, uuid.UUID]):
         password = user_dict.pop("password")
         user_dict["hashed_password"] = await anyio.to_thread.run_sync(self.password_helper.hash, password)
 
-        created_user = await self.user_db.create(user_dict)
+        try:
+            created_user = await self.user_db.create(user_dict)
+        except IntegrityError as exc:
+            # 并发注册同一邮箱：get_by_email 与 INSERT 之间没有锁，两个请求都可能查不到
+            # 而一起走到这里，唯一索引（ix_user_email）在 commit 时抛 IntegrityError。
+            # 回滚失败的会话状态后按「邮箱已存在」的既有分支返回：公开注册才是统一的
+            # 202 防枚举（管理员建号同样映射到 409），不会泄漏成一个 500。
+            session = getattr(self.user_db, "session", None)
+            if session is not None:
+                await session.rollback()
+            raise UserAlreadyExists() from exc
 
         await self.on_after_register(created_user, request)
 

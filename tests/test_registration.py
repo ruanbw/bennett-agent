@@ -3,6 +3,7 @@
 import pytest
 from fastapi import HTTPException
 from fastapi_users.exceptions import InvalidPasswordException, UserAlreadyExists
+from sqlalchemy.exc import IntegrityError
 
 from app.api.auth import enforce_registration_enabled, register_account
 from app.config import settings
@@ -30,6 +31,10 @@ class _FakeUserManager:
             raise UserAlreadyExists()
         if self.outcome == "invalid":
             raise InvalidPasswordException(reason="密码至少需要 12 个字符")
+        if self.outcome == "integrity":
+            raise IntegrityError(
+                "INSERT INTO user ...", {}, Exception("duplicate key value violates unique constraint")
+            )
         self.created.append(payload)
         return object()
 
@@ -74,6 +79,18 @@ async def test_existing_email_still_runs_a_password_hash():
 
     assert response.status_code == 202
     assert existing.password_helper.hashed == [payload.password]
+
+
+async def test_duplicate_email_race_integrity_error_still_returns_the_same_202():
+    """并发注册撞唯一索引抛 IntegrityError：与「邮箱已存在」同一条 202 分支，不是 500。"""
+    manager = _FakeUserManager("integrity")
+    payload = _payload()
+
+    response = await register_account(payload, None, manager)
+
+    assert response.status_code == 202
+    assert response.body == b""
+    assert manager.password_helper.hashed == [payload.password]  # 同样补一次时间旁路哈希
 
 
 async def test_registration_can_be_disabled(monkeypatch):

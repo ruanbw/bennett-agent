@@ -22,6 +22,7 @@ from fastapi_users.exceptions import (
     UserNotExists,
 )
 from fastapi_users.router.common import ErrorCode
+from sqlalchemy.exc import IntegrityError
 
 from app.api.rate_limit import enforce_auth_rate_limit, make_limiter, too_many
 from app.config import settings
@@ -181,7 +182,7 @@ async def register_account(
 ) -> Response:
     try:
         await user_manager.create(payload, safe=True, request=request)
-    except UserAlreadyExists:
+    except (UserAlreadyExists, IntegrityError):
         # 时间旁路：新邮箱要走一次 Argon2（约 65ms），已存在的邮箱若直接返回，「秒回」本身就
         # 等于「这个邮箱注册过」——202 加统一文案的设计意图被这个延迟差完全抵消。
         # 所以这里补算一次哈希（同样放进线程池），两条分支的耗时才对得上。
