@@ -94,6 +94,12 @@ class HashedAccessTokenDatabase(SQLAlchemyAccessTokenDatabase):
         if revoked:
             return None
         if cached is not None:
+            # 缓存行不是免检通行证：`max_age` 是 `DatabaseStrategy.read_token` 按
+            # SESSION_LIFETIME_SECONDS 算出的最早可接受 created_at（库查询用
+            # created_at >= max_age 过滤），缓存命中也必须做同一个判断，否则把
+            # 会话寿命调短后旧会话还能靠最长 60s 的缓存 TTL 继续用。
+            if max_age is not None and cached.created_at < max_age:
+                return None
             return cached
 
         # 只有摘要一次查询，没有任何原文回退——理由见类 docstring：

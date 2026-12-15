@@ -596,6 +596,29 @@ async def test_a_cache_hit_costs_exactly_one_redis_round_trip(monkeypatch, _memo
     assert _memory_redis.calls == [f"get {_session_key(digest)}"]
 
 
+async def test_a_cache_hit_older_than_max_age_is_rejected(monkeypatch, _memory_redis):
+    """缓存命中也要按 `max_age` 过滤：调短 SESSION_LIFETIME_SECONDS 后不能靠缓存 TTL 续命。"""
+    raw = "5xQ7-token-expired-cache-hit"
+    digest = hash_access_token(raw)
+    await session_cache._session_cache_set(digest, _token_row(digest, age_seconds=3600))
+
+    async def _must_not_be_read(token, max_age=None):  # noqa: ANN001, ANN202
+        raise AssertionError("过期缓存命中不该回源数据库")
+
+    monkeypatch.setattr(SQLAlchemyAccessTokenDatabase, "get_by_token", _must_not_be_read)
+    db = HashedAccessTokenDatabase(None, AccessToken)
+    max_age = datetime.now(timezone.utc) - timedelta(seconds=60)
+
+    assert await db.get_by_token(raw, max_age=max_age) is None
+
+    # 同一个 max_age 对新鲜缓存行仍是命中，确认上面那条 None 来自过期而不是一律拒绝
+    fresh_raw = "5xQ7-token-fresh-cache-hit"
+    fresh_digest = hash_access_token(fresh_raw)
+    await session_cache._session_cache_set(fresh_digest, _token_row(fresh_digest, age_seconds=1))
+
+    assert await db.get_by_token(fresh_raw, max_age=max_age) is not None
+
+
 async def test_backfill_does_not_overwrite_a_valid_entry(monkeypatch, _memory_redis):
     """两个请求同时回填同一会话：先写的那份有效，后到的 NX 失败后看到有效行，仍可继续用。
 

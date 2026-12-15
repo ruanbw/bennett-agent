@@ -58,6 +58,8 @@ description: 威胁模型与信任边界、认证会话、RBAC、SSRF、沙箱�
 
 会话缓存（Redis）是 cache-aside：库是权威，撤销先删库再删缓存。缓存 TTL 默认 60s，
 把「撤销未及时传播」的窗口压到一分钟，代价只是每分钟多一次主键查询。
+缓存命中同样按 `max_age`（`created_at + SESSION_LIFETIME_SECONDS`）过滤：调短会话寿命后，
+旧会话不能借最长 60s 的缓存 TTL 继续有效。
 
 可选的两步验证（TOTP）多加一层与会话正交的凭据，几个刻意的口径：
 
