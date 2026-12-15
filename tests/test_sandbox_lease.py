@@ -1088,14 +1088,20 @@ class _ArtifactProvider:
         self.archive_bytes = archive_bytes
         self.read_error = read_error
         self.get_file_calls = 0
+        self.archive_paths: list[str] = []
+        self.removed_paths: list[str] = []
 
     async def exec(self, ref: str, command: str, *, timeout_s: int = 120, workdir=None, owner_tag=None):  # noqa: ANN001, ANN201, ARG002
         if command.startswith("du -sb"):
             return ExecResult(exit_code=0, stdout=f"{self.workspace_bytes}\n", stderr="", duration_ms=1)
         if command.startswith("find"):
             return ExecResult(exit_code=0, stdout="12\tnotes.txt\n", stderr="", duration_ms=1)
-        if command.startswith("tar czf"):
+        if command.startswith("tar czf "):
+            self.archive_paths.append(command.split("tar czf ", 1)[1].split(" -C ", 1)[0])
             return ExecResult(exit_code=0, stdout=f"{self.archive_bytes}\n", stderr="", duration_ms=1)
+        if command.startswith("rm -f "):
+            self.removed_paths.append(command.split("rm -f ", 1)[1].strip())
+            return ExecResult(exit_code=0, stdout="", stderr="", duration_ms=1)
         raise AssertionError(f"未预期的命令：{command}")
 
     async def get_file(self, ref: str, path: str, *, max_bytes: int, owner_tag=None) -> bytes:  # noqa: ANN001, ARG002
@@ -1175,6 +1181,47 @@ async def test_workspace_over_the_limit_exports_only_the_manifest(monkeypatch):
     assert _names(store.keys) == ["manifest.txt"]
     assert key is not None and key.endswith("manifest.txt")
     assert "超过导出上限" in store.payloads[store.keys[0]].decode()
+
+
+class _OverlappingArtifactProvider(_ArtifactProvider):
+    """两个导出都到 tar 这一步之后才放行：确保两次导出的归档生命周期真的重叠。"""
+
+    def __init__(self) -> None:
+        super().__init__(workspace_bytes=500, archive_bytes=100)
+        self._arrived = 0
+        self._both_at_tar = asyncio.Event()
+
+    async def exec(self, ref: str, command: str, *, timeout_s: int = 120, workdir=None, owner_tag=None):  # noqa: ANN001, ANN201, ARG002
+        if command.startswith("tar czf "):
+            self._arrived += 1
+            if self._arrived == 2:
+                self._both_at_tar.set()
+            await asyncio.wait_for(self._both_at_tar.wait(), timeout=5)
+        return await super().exec(ref, command, timeout_s=timeout_s, workdir=workdir, owner_tag=owner_tag)
+
+
+async def test_concurrent_exports_use_distinct_archive_paths(monkeypatch):
+    """同一个租约上的两次并发导出必须各用各的归档路径，并在读回后把临时文件删掉。
+
+    导出是幂等的、没有锁：`export-now` 连点两次，或它与回收导出重叠时会真的并发。
+    共用一个固定 `/tmp/bennett-workspace.tar.gz` 会让两个 tar 流交错，后写的覆盖先写的，
+    随后 get_file 读回坏档仍上传成功（200）。路径必须带每次调用的 uuid。
+    """
+    store = _RecordingArtifactStore()
+    provider = _OverlappingArtifactProvider()
+    lease = _lease("sbx_export")
+    monkeypatch.setattr(artifacts, "get_object_store", lambda: store)
+    monkeypatch.setattr(settings, "sandbox_artifact_max_bytes", 1000)
+
+    first, second = await asyncio.gather(
+        artifacts.export_workspace(provider, lease, workdir="/w"),
+        artifacts.export_workspace(provider, lease, workdir="/w"),
+    )
+
+    assert first is not None and second is not None
+    assert len(provider.archive_paths) == 2
+    assert provider.archive_paths[0] != provider.archive_paths[1], "并发导出共用归档路径会互相写坏"
+    assert set(provider.removed_paths) == set(provider.archive_paths), "每次导出的临时归档都要在读回后清理"
 
 
 # ---------------------------------------------------------------------

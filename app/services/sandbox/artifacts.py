@@ -10,6 +10,7 @@ import logging
 import os
 import shutil
 import tempfile
+import uuid
 
 from app.config import settings
 from app.services.sandbox.base import SandboxError, SandboxProvider
@@ -19,11 +20,17 @@ from app.services.storage.base import _validate_key
 
 logger = logging.getLogger(__name__)
 
-#: 打包文件在沙箱内的固定路径：`get_file` 失败时运维还能连上去看那个半成品。
-ARCHIVE_PATH = "/tmp/bennett-workspace.tar.gz"
+#: 每次导出在沙箱内的归档路径前缀。必须带本次调用的随机后缀：同一个租约并发 export-now
+#: （或与回收导出重叠）共用一个固定路径会互相写坏同一个 gzip，最后还可能把损坏的归档当成功上传。
+ARCHIVE_PATH_PREFIX = "/tmp/bennett-workspace-"
 
 #: 清单最多列多少条。它只是给用户的线索，不是完整索引。
 MAX_MANIFEST_ENTRIES = 200
+
+
+def _new_archive_path() -> str:
+    """本次导出专用的归档路径：并发调用各写各的，不会截断/交错彼此的 tar 流。"""
+    return f"{ARCHIVE_PATH_PREFIX}{uuid.uuid4().hex}.tar.gz"
 
 
 async def export_workspace(provider: SandboxProvider, lease: LeaseView, *, workdir: str) -> str | None:
@@ -37,9 +44,10 @@ async def export_workspace(provider: SandboxProvider, lease: LeaseView, *, workd
 
     owner = owner_tag(lease.user_id)
     limit = max(1, settings.sandbox_artifact_max_bytes)
+    archive_path = _new_archive_path()
 
     try:
-        size = await _workspace_size(provider, lease.provider_ref, workdir, owner)
+        size = await _workspace_size(provider, lease.provider_ref, workdir, owner, archive_path)
     except SandboxError as exc:
         logger.warning("沙箱产物：读取体积失败 (lease=%s)：%s", lease.id, exc)
         return None
@@ -55,13 +63,17 @@ async def export_workspace(provider: SandboxProvider, lease: LeaseView, *, workd
         logger.warning("沙箱产物：写清单失败，继续尝试归档 (lease=%s)：%s", lease.id, exc)
         manifest = None
 
-    return await _export_archive(provider, lease, workdir, owner, size=size, fallback=manifest)
+    return await _export_archive(
+        provider, lease, workdir, owner, size=size, fallback=manifest, archive_path=archive_path
+    )
 
 
-async def _workspace_size(provider: SandboxProvider, ref: str, workdir: str, owner: str) -> int | None:
+async def _workspace_size(
+    provider: SandboxProvider, ref: str, workdir: str, owner: str, archive_path: str
+) -> int | None:
     result = await provider.exec(
         ref,
-        f"du -sb --exclude={ARCHIVE_PATH} {workdir} 2>/dev/null | cut -f1",
+        f"du -sb --exclude={archive_path} {workdir} 2>/dev/null | cut -f1",
         timeout_s=30,
         workdir=workdir,
         owner_tag=owner,
@@ -115,35 +127,47 @@ async def _export_archive(
     *,
     size: int,
     fallback: str | None,
+    archive_path: str,
 ) -> str | None:
     ref = lease.provider_ref or ""
-    packed = await provider.exec(
-        ref,
-        # `-C workdir .`：归档里是相对路径，解包不会把宿主绝对路径带进去。
-        f"tar czf {ARCHIVE_PATH} -C {workdir} . 2>/dev/null && stat -c%s {ARCHIVE_PATH}",
-        timeout_s=120,
-        workdir=workdir,
-        owner_tag=owner,
-    )
-    if packed.exit_code not in (0, None) or packed.timed_out:
-        logger.warning("沙箱产物：打包失败 (lease=%s) exit=%s", lease.id, packed.exit_code)
-        return fallback
-
-    # 压缩后通常更小；给 1.5 倍余量，但最终仍由配置上限兜住。
-    budget = min(settings.sandbox_artifact_max_bytes, int(size * 1.5) + 1024 * 1024)
-    archive_size = _parse_size(packed.stdout)
-    if archive_size is not None and archive_size > budget:
-        # 归档超出读回预算：清单已经落盘，它就是这次导出的产物。
-        logger.info("沙箱产物：归档 %d 字节超过预算 %d，只保留清单 (lease=%s)", archive_size, budget, lease.id)
-        return fallback
     try:
-        blob = await provider.get_file(ref, ARCHIVE_PATH, max_bytes=budget, owner_tag=owner)
-    except SandboxError as exc:
-        logger.warning("沙箱产物：取回归档失败 (lease=%s)：%s", lease.id, exc)
-        return fallback
+        packed = await provider.exec(
+            ref,
+            # `-C workdir .`：归档里是相对路径，解包不会把宿主绝对路径带进去。
+            f"tar czf {archive_path} -C {workdir} . 2>/dev/null && stat -c%s {archive_path}",
+            timeout_s=120,
+            workdir=workdir,
+            owner_tag=owner,
+        )
+        if packed.exit_code not in (0, None) or packed.timed_out:
+            logger.warning("沙箱产物：打包失败 (lease=%s) exit=%s", lease.id, packed.exit_code)
+            return fallback
 
-    uploaded = await _upload(_artifact_key(lease, "workspace.tar.gz"), blob, "application/gzip")
-    return uploaded or fallback
+        # 压缩后通常更小；给 1.5 倍余量，但最终仍由配置上限兜住。
+        budget = min(settings.sandbox_artifact_max_bytes, int(size * 1.5) + 1024 * 1024)
+        archive_size = _parse_size(packed.stdout)
+        if archive_size is not None and archive_size > budget:
+            # 归档超出读回预算：清单已经落盘，它就是这次导出的产物。
+            logger.info("沙箱产物：归档 %d 字节超过预算 %d，只保留清单 (lease=%s)", archive_size, budget, lease.id)
+            return fallback
+        try:
+            blob = await provider.get_file(ref, archive_path, max_bytes=budget, owner_tag=owner)
+        except SandboxError as exc:
+            logger.warning("沙箱产物：取回归档失败 (lease=%s)：%s", lease.id, exc)
+            return fallback
+
+        uploaded = await _upload(_artifact_key(lease, "workspace.tar.gz"), blob, "application/gzip")
+        return uploaded or fallback
+    finally:
+        await _remove_archive(provider, ref, archive_path, owner, workdir)
+
+
+async def _remove_archive(provider: SandboxProvider, ref: str, archive_path: str, owner: str, workdir: str) -> None:
+    """删掉本次导出在沙箱里留下的归档。清理失败只告警：导出／销毁结果不能被它改写。"""
+    try:
+        await provider.exec(ref, f"rm -f {archive_path}", timeout_s=30, workdir=workdir, owner_tag=owner)
+    except Exception:  # noqa: BLE001 - 清理是尽力而为，见 docstring
+        logger.warning("沙箱产物：清理归档失败 (path=%s)", archive_path, exc_info=True)
 
 
 def _parse_size(stdout: str | None) -> int | None:
