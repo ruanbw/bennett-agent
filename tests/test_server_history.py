@@ -279,6 +279,30 @@ def test_normal_tail_rules_append_or_accept_only_the_current_prompt():
     assert server_history.adapt_sync_rows(rows_diverged, request_messages=reply, approvals=None) is None
 
 
+def test_unsynced_tail_requires_the_request_prefix_to_match_the_rebuilt_history():
+    """saveFinal 的 push 有防抖：上一轮 U2/A2 可能已落本地却未同步，副本只有 [U1,A1]。
+
+    5 条请求 [U1,A1,U2,A2,U3] 与副本只差「末条」的假设不成立，只补 U3 会静默丢掉 U2/A2，
+    必须整批回落回放。
+    """
+    rows = [
+        row("user", {"content": "第一问"}, seq=1),
+        row("assistant", {"content": "第一答"}, seq=2),
+    ]
+    request = [
+        ChatMessage(role="user", content="第一问"),
+        ChatMessage(role="assistant", content="第一答"),
+        ChatMessage(role="user", content="第二问"),
+        ChatMessage(role="assistant", content="第二答"),
+        ChatMessage(role="user", content="第三问"),
+    ]
+    assert server_history.adapt_sync_rows(rows, request_messages=request, approvals=None) is None
+
+    # 对称分支（副本已以同一条 user 结尾）也不能只比末条：请求整段与副本不一致同样回落。
+    synced_rows = [*rows, row("user", {"content": "第三问"}, seq=3)]
+    assert server_history.adapt_sync_rows(synced_rows, request_messages=request, approvals=None) is None
+
+
 def test_malformed_payload_shapes_fall_back_instead_of_guessing():
     reply = [ChatMessage(role="user", content="问")]
     # content 不是字符串：前端记录里 content 恒为字符串，出现别类型是损坏，整批回落。
@@ -361,8 +385,9 @@ async def _load(
 
 async def test_path_selection_matrix(monkeypatch):
     request = [
-        ChatMessage(role="user", content="回放第一问"),
-        ChatMessage(role="assistant", content="回放第一答"),
+        # 普通请求的请求体前缀必须与副本重建的形状一致（见 adapt_sync_rows 的尾部规则）。
+        ChatMessage(role="user", content="服务端第一问"),
+        ChatMessage(role="assistant", content="服务端第一答"),
         ChatMessage(role="user", content="本轮提示词"),
     ]
 
@@ -443,7 +468,7 @@ async def _drive(
     return events, agent, session
 
 
-async def test_stream_uses_the_server_copy_and_ignores_the_replayed_prefix(monkeypatch):
+async def test_stream_uses_the_server_copy_with_a_consistent_request_prefix(monkeypatch):
     attachment_id = uuid.uuid4()
     seen_attachment_ids = []
 
@@ -470,8 +495,8 @@ async def test_stream_uses_the_server_copy_and_ignores_the_replayed_prefix(monke
         row("assistant", {"content": "服务端答"}, seq=2),
     ]
     request = [
-        ChatMessage(role="user", content="回放前缀不应出现"),
-        ChatMessage(role="assistant", content="回放前缀答不应出现"),
+        ChatMessage(role="user", content="服务端带图问", attachments=[AttachmentRef(id=attachment_id)]),
+        ChatMessage(role="assistant", content="服务端答"),
         ChatMessage(role="user", content="本轮提示词"),
     ]
     events, agent, _session = await _drive(monkeypatch, request, sync_head=7, enabled=True, rows=rows)
@@ -481,7 +506,6 @@ async def test_stream_uses_the_server_copy_and_ignores_the_replayed_prefix(monke
     assert prompt == "本轮提示词"  # 未同步尾部：当前提示词借请求体末条，符合设计
     history_text = str(kwargs["message_history"])
     assert "服务端带图问" in history_text and "服务端答" in history_text
-    assert "回放前缀不应出现" not in history_text and "回放前缀答不应出现" not in history_text
     # 附件按 id 走既有 resolve 入口解析的是副本引用的附件，不是请求体里的。
     assert seen_attachment_ids == [attachment_id]
 
@@ -525,7 +549,7 @@ async def test_over_limit_history_is_rejected_on_the_final_history_whichever_sou
         event
         async for event in chat_service.stream_chat_events(
             _stream_snapshot(),
-            [ChatMessage(role="user", content="尾问题")],
+            request,
             user_id=uuid.uuid4(),
             session_id="sess_abc",
             sync_head=7,

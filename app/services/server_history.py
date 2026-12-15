@@ -26,10 +26,13 @@
 未同步尾部怎么处理（local-first 的关键一环）：本轮的新提示词在发送瞬间只存在于客户端
 （`createPendingExchange` 本地落库、sync push 是事后触发），服务端副本里还没有它。所以
 普通（非续跑）请求若服务端副本以 assistant 结尾，重建只用请求体**末一条** user 消息补上
-当前提示词，历史前缀一律以服务端副本为准；若副本已以相同的 user 消息结尾（提示词已同步过、
-例如发送失败后重试），直接用副本、不重复追加；两者都对不上（副本尾部是另一条 user）说明
-两边已经分叉，整批回落。审批续跑则要求副本末行正是那条待审批的 assistant 行，用它
-`payload.approval.toolCalls` 合成与客户端回放逐字同形的末条消息（原正文按回放口径丢弃）。
+当前提示词，但请求体除末条外的前缀必须与重建后的形状逐字一致（长度与全字段相等）：
+`saveFinal` 的 push 有防抖，上一轮（如 U2/A2）可能已落本地却未同步，只补末条会把它们
+静默丢掉，前缀对不上就整批回落。若副本已以相同的 user 消息结尾（提示词已同步过、例如
+发送失败后重试），同样要求请求体整段与副本一致才直接用副本、不重复追加；两者都对不上
+（副本尾部是另一条 user）说明两边已经分叉，整批回落。审批续跑则要求副本末行正是那条
+待审批的 assistant 行，用它 `payload.approval.toolCalls` 合成与客户端回放逐字同形的末条
+消息（原正文按回放口径丢弃）。
 
 一期范围（诚实收窄，不是最终形态）：
 
@@ -288,8 +291,9 @@ def adapt_sync_rows(
 
     纯函数（不碰库）：DB 取行在 `load_server_history`，这里只做 payload ↔ ChatMessage 的
     形状适配与末条收尾，所以等价性可以逐项单测锁定。`request_messages` 只在普通模式下
-    用到末一条（未同步尾部的当前提示词）；续跑模式下完全不用它定历史，末条调用以副本
-    `approval.toolCalls` 为准、并要求与 `approvals` 的键集合完全一致。
+    用到（未同步尾部的当前提示词，其前缀还须与副本重建的形状逐字一致）；续跑模式下完全
+    不用它定历史，末条调用以副本 `approval.toolCalls` 为准、并要求与 `approvals` 的键集合
+    完全一致。
     """
     resuming = bool(approvals)
     base_rows: Sequence[Any] = rows
@@ -340,10 +344,17 @@ def adapt_sync_rows(
         tail = request_messages[-1]
         if shaped and shaped[-1].role == "assistant":
             # 常见路径：当前提示词尚未同步（本地尾部），只借请求体末条补它，
-            # 历史前缀（占请求体绝大部分的那段）以服务端副本为准。
+            # 历史前缀（占请求体绝大部分的那段）以服务端副本为准。前缀必须与
+            # 重建形状逐字一致，才证明两边只差这一条：saveFinal 的 push 有防抖，
+            # 上一轮（如 U2/A2）可能已落本地却未同步，只补末条会静默丢掉整轮。
+            if list(request_messages[:-1]) != shaped:
+                return None
             shaped = [*shaped, tail.model_copy(deep=True)]
         elif shaped and _same_user_tail(shaped[-1], tail):
-            pass  # 提示词已在副本里（同步后重试等），副本即完整
+            # 提示词已在副本里（同步后重试等），副本即完整——同样要求请求体整段
+            # 与副本一致，不只比末条。
+            if list(request_messages) != shaped:
+                return None
         else:
             # 副本为空、或副本尾部 user 与请求末条不是同一条：两边已分叉，回落。
             return None
