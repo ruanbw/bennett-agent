@@ -307,6 +307,7 @@ export async function verifyMfa(
 export async function logout(): Promise<AuthResult> {
   const attempt = async (): Promise<void> => {
     const response = await apiFetch('/api/auth/logout', {
+      method: 'POST',
       timeoutMs: AUTH_TIMEOUT_MS,
     })
     // 非 2xx 也算失败：服务端 500（会话没删）被当成登出成功，用户会以为已经退出。

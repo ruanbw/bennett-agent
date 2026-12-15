@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { login, verifyMfa, type AuthUser } from './auth'
+import { login, logout, verifyMfa, type AuthUser } from './auth'
 
 interface StubResponse {
   status?: number
@@ -157,5 +157,18 @@ describe('verifyMfa', () => {
       ok: false,
       message: '登录未生效，请检查浏览器是否接受 cookie',
     })
+  })
+})
+
+describe('logout', () => {
+  it('用 POST 调用 /api/auth/logout，204 视为登出成功', async () => {
+    const { calls } = stubFetch({ status: 204 })
+
+    await expect(logout()).resolves.toEqual({ ok: true })
+
+    expect(calls).toHaveLength(1)
+    expect(calls[0].url).toBe('/api/auth/logout')
+    // 服务端的 /logout 只注册了 POST：不带 method 的 apiFetch 默认 GET，会吃 405
+    expect(calls[0].init?.method).toBe('POST')
   })
 })
