@@ -90,6 +90,19 @@ export interface UseAuthResult {
    */
   expireSession: (message: string) => void;
   clearError: () => void;
+  /**
+   * 设置页里两步验证启用/关闭成功后，把服务端已确认的新状态写回 `user.totp_enabled`。
+   *
+   * `/me` 只在登录/启动时探一次；不回填的话关掉设置页再打开仍会用旧的
+   * `totp_enabled` 初始化（启用后显示「未启用」，再点启用会 409）。
+   */
+  setTotpEnabled: (enabled: boolean) => void;
+}
+
+/** MFA 状态变化后的 `user`：没有登录用户时保持 null，不凭空造一个。 */
+export function applyTotpEnabled(user: AuthUser | null, enabled: boolean): AuthUser | null {
+  if (!user) return null;
+  return { ...user, totp_enabled: enabled };
 }
 
 export function useAuth(): UseAuthResult {
@@ -348,6 +361,10 @@ export function useAuth(): UseAuthResult {
 
   const clearError = useCallback(() => setError(null), []);
 
+  const setTotpEnabled = useCallback((enabled: boolean) => {
+    setUser((previous) => applyTotpEnabled(previous, enabled));
+  }, []);
+
   return {
     status,
     user,
@@ -363,5 +380,6 @@ export function useAuth(): UseAuthResult {
     logout,
     expireSession,
     clearError,
+    setTotpEnabled,
   };
 }

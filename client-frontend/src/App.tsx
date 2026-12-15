@@ -177,6 +177,8 @@ export interface AuthenticatedShellProps {
   userRole: string | null;
   /** 当前账号是否已启用两步验证（`/api/auth/me` 的 `totp_enabled`），设置页 MFA 块展示用。 */
   userTotpEnabled: boolean | null;
+  /** MFA 启用/关闭成功：把新状态回填 useAuth 的 user，设置页关闭重开仍显示最新状态。 */
+  onTotpEnabledChange: (enabled: boolean) => void;
   /** 服务端已使本会话失效（改密）：切回未登录并说明原因。 */
   onSessionExpired: (message: string) => void;
   onLogout: () => void | Promise<unknown>;
@@ -268,6 +270,7 @@ function AuthenticatedShell({
   userEmail,
   userRole,
   userTotpEnabled,
+  onTotpEnabledChange,
   onSessionExpired,
   onLogout,
 }: AuthenticatedShellProps) {
@@ -512,6 +515,7 @@ function AuthenticatedShell({
             userEmail={userEmail}
             userRole={userRole}
             userTotpEnabled={userTotpEnabled}
+            onTotpEnabledChange={onTotpEnabledChange}
             onPasswordChanged={() => onSessionExpired('密码已修改，请用新密码重新登录')}
           />
         </Suspense>
@@ -545,6 +549,7 @@ export function App() {
     logout,
     expireSession,
     clearError,
+    setTotpEnabled,
   } = useAuth();
   const userId = user?.id ?? null;
 
@@ -612,6 +617,7 @@ export function App() {
           userEmail={user?.email ?? null}
           userRole={user?.role ?? null}
           userTotpEnabled={user?.totp_enabled ?? false}
+          onTotpEnabledChange={setTotpEnabled}
           onSessionExpired={expireSession}
           onLogout={logout}
         />

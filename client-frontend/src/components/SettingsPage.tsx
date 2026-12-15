@@ -379,6 +379,8 @@ export interface AccountSectionProps {
   userRole?: string | null;
   /** 当前账号是否已启用两步验证（来自 `/api/auth/me` 的 `totp_enabled`）。缺省按未启用渲染。 */
   userTotpEnabled?: boolean | null;
+  /** MFA 启用/关闭成功：把服务端已确认的新状态回填到 useAuth 的 user。 */
+  onTotpEnabledChange?: (enabled: boolean) => void;
   /** 密码修改成功后调用：服务端已失效所有会话，App 负责退回登录页。 */
   onPasswordChanged?: () => void;
 }
@@ -474,7 +476,13 @@ function MonthlyUsageBlock() {
  * 见 docs/features/accounts.md 的 MFA 一节。secret 明文只活在本组件 state 里，
  * 确认成功或取消后立即清掉，不写任何持久化。
  */
-function MfaBlock({ initialEnabled }: { initialEnabled: boolean }) {
+function MfaBlock({
+  initialEnabled,
+  onTotpEnabledChange,
+}: {
+  initialEnabled: boolean;
+  onTotpEnabledChange?: (enabled: boolean) => void;
+}) {
   const [enabled, setEnabled] = useState(initialEnabled);
   const [stage, setStage] = useState<'idle' | 'setup' | 'disable'>('idle');
   const [setupData, setSetupData] = useState<MfaSetupData | null>(null);
@@ -524,6 +532,7 @@ function MfaBlock({ initialEnabled }: { initialEnabled: boolean }) {
       return;
     }
     setEnabled(true);
+    onTotpEnabledChange?.(true);
     setStage('idle');
     setSetupData(null);
     setConfirmCode('');
@@ -543,6 +552,7 @@ function MfaBlock({ initialEnabled }: { initialEnabled: boolean }) {
       return;
     }
     setEnabled(false);
+    onTotpEnabledChange?.(false);
     setStage('idle');
     setDisableCode('');
     setNotice('两步验证已关闭，下次登录只需密码。');
@@ -734,6 +744,7 @@ export function AccountSection({
   userEmail,
   userRole = null,
   userTotpEnabled = null,
+  onTotpEnabledChange,
   onPasswordChanged,
 }: AccountSectionProps) {
   // 从邮箱派生昵称与头像首字母
@@ -774,7 +785,10 @@ export function AccountSection({
       <MonthlyUsageBlock />
 
       {/* 两步验证：状态由 /me 的 totp_enabled 驱动，操作在本块内完成 */}
-      <MfaBlock initialEnabled={userTotpEnabled === true} />
+      <MfaBlock
+        initialEnabled={userTotpEnabled === true}
+        onTotpEnabledChange={onTotpEnabledChange}
+      />
 
       {/* 修改密码：成功会让所有设备下线，由 App 统一退回登录页 */}
       <SettingBlock Icon={KeyRound} title="修改密码" description="修改成功后会自动退出当前登录，需要重新登录。">
@@ -928,6 +942,8 @@ export interface SettingsPageProps {
   userRole?: string | null;
   /** 当前账号是否已启用两步验证（透传给账号区的 MFA 管理块）。 */
   userTotpEnabled?: boolean | null;
+  /** MFA 启用/关闭成功：把新状态回填到 useAuth 的 user，关掉再开设置页仍显示最新值。 */
+  onTotpEnabledChange?: (enabled: boolean) => void;
   /** 返回主界面（关闭设置）。 */
   onClose: () => void;
   onPasswordChanged?: () => void;
@@ -945,6 +961,7 @@ export function SettingsPage({
   userEmail,
   userRole = null,
   userTotpEnabled = null,
+  onTotpEnabledChange,
   onClose,
   onPasswordChanged,
   defaultSection = DEFAULT_SETTINGS_SECTION,
@@ -1109,6 +1126,7 @@ export function SettingsPage({
                       userEmail={userEmail}
                       userRole={userRole}
                       userTotpEnabled={userTotpEnabled}
+                      onTotpEnabledChange={onTotpEnabledChange}
                       onPasswordChanged={onPasswordChanged}
                     />
                   )}
