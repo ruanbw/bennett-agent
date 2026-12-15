@@ -927,6 +927,7 @@ async def stream_chat_events(
                         yield build_approval_event(
                             pending,
                             granted_permissions=run_deps.permissions,
+                            has_step_up_grant=step_up_granted,
                             # 回执按用户签，换个人拿同一组 id 也验不过
                             user_id=user_id,
                             # 回执同时绑定本轮会话：另一个会话里回放同一份回执会算不出签名

@@ -748,6 +748,53 @@ def test_approval_event_keeps_permissions_within_the_ceiling(monkeypatch):
     reset_ceiling_cache()
 
 
+@pytest.mark.parametrize(
+    ("has_step_up_grant", "expected"),
+    [(False, []), (True, ["execute"])],
+)
+def test_approval_event_offers_step_up_gated_permissions_only_with_a_grant(has_step_up_grant, expected):
+    """上限包含 execute 也不够：无 step-up grant 时它仍会被求交剥掉，不能出现在卡片上。
+
+    本文件的自动 fixture 把上限放开（含 execute）。无 grant 时若仍展示「本次会话允许」，
+    用户点下去客户端把 execute 加回本地权限，续跑 resolve_granted_permissions 又把它剥掉，
+    同一个工具每次调用都弹一次审批。有 grant 时照常展示（对照组）。
+    """
+    requests = DeferredToolRequests(
+        approvals=[ToolCallPart("sandbox_exec", {"command": "ls"}, tool_call_id="c6")]
+    )
+
+    event = build_approval_event(
+        requests,
+        granted_permissions=frozenset(),
+        has_step_up_grant=has_step_up_grant,
+    )
+
+    call = event.tool_calls[0]
+    assert call.permissions == expected
+    assert call.permission_labels == (["执行命令"] if expected else [])
+
+
+def test_approval_event_still_shows_non_step_up_permissions_without_a_grant():
+    """step-up 过滤只挡三个高权限键：普通权限（write）无 grant 时照常展示。"""
+    requests = DeferredToolRequests(
+        approvals=[
+            ToolCallPart(
+                "sandbox_write_file",
+                {"path": "/home/sandbox/workspace/a.txt", "content": "x"},
+                tool_call_id="c7",
+            )
+        ]
+    )
+
+    event = build_approval_event(
+        requests,
+        granted_permissions=frozenset(),
+        has_step_up_grant=False,
+    )
+
+    assert event.tool_calls[0].permissions == ["write"]
+
+
 # ---------------------------------------------------------------------
 # 请求契约
 # ---------------------------------------------------------------------

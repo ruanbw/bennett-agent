@@ -1311,6 +1311,59 @@ async def test_stream_chat_events_uses_default_permissions_when_omitted(monkeypa
     assert deps.permissions == DEFAULT_PERMISSIONS
 
 
+@pytest.mark.parametrize(
+    ("has_step_up_grant", "expected_permissions"),
+    [(False, []), (True, ["execute"])],
+)
+async def test_approval_event_permissions_follow_the_step_up_state(
+    monkeypatch, has_step_up_grant, expected_permissions
+):
+    """审批卡展示的权限必须和本轮 step-up 求交用的是同一个布尔值。
+
+    上限放开 execute 不代表本轮能授予它：无 grant 时 resolve_granted_permissions 会剥掉
+    execute，若卡片仍列出来，用户点「本次会话允许」加回本地权限、续跑又被剥掉，同一个
+    工具每次调用都弹一次。有 grant 时照常展示（对照组）。
+    """
+    import uuid
+
+    from pydantic_ai import DeferredToolRequests
+    from pydantic_ai.messages import ToolCallPart
+
+    from app.runtime.permissions import reset_ceiling_cache
+    from app.services.step_up import grant_step_up
+
+    monkeypatch.setattr(settings, "permission_ceiling", "read,write,execute,network,external,manage,dangerous")
+    reset_ceiling_cache()
+
+    user_id = uuid.uuid4()
+    if has_step_up_grant:
+        await grant_step_up(user_id)
+
+    async def _noop_record_turn_usage(*_args, **_kwargs):
+        return None
+
+    monkeypatch.setattr(chat_service, "record_turn_usage", _noop_record_turn_usage)
+
+    pending = DeferredToolRequests(
+        approvals=[ToolCallPart(tool_name="sandbox_exec", args={"command": "ls"}, tool_call_id="c1")]
+    )
+    scripts = [[_result_event(_FakeRunResult([_response()], output=pending))]]
+    monkeypatch.setattr(chat_service, "build_agent", lambda *_args, **_kwargs: _FakeAgent(scripts))
+
+    produced = [
+        event
+        async for event in chat_service.stream_chat_events(
+            _stream_snapshot(),
+            [ChatMessage(role="user", content="执行 ls")],
+            user_id=user_id,
+            permissions=["read"],
+        )
+    ]
+
+    approval = next(event for event in produced if event.type == "approval_required")
+    assert approval.tool_calls[0].permissions == expected_permissions
+
+
 # ---------------------------------------------------------------------
 # 在途名额的生命周期：必须挂在**响应对象**上，而不是只挂在生成器上
 # ---------------------------------------------------------------------

@@ -21,7 +21,12 @@ from pydantic_ai.messages import ModelMessage, ModelResponse, ToolCallPart
 
 from app.runtime.approval import DENIED_RESULT, all_deferred_ids
 from app.runtime.catalog import ToolCatalog, get_catalog
-from app.runtime.permissions import configured_ceiling, missing_permissions, permission_label
+from app.runtime.permissions import (
+    STEP_UP_PERMISSION_KEYS,
+    configured_ceiling,
+    missing_permissions,
+    permission_label,
+)
 from app.schemas.chat import MAX_APPROVAL_REASON_CHARS
 from app.schemas.events import ApprovalRequiredEvent, ApprovalToolCall
 from app.services.approval_token import CallClaim, sign_approvals
@@ -61,6 +66,7 @@ def build_approval_event(
     *,
     catalog: ToolCatalog | None = None,
     granted_permissions: Sequence[str] | frozenset[str] | None = None,
+    has_step_up_grant: bool | None = None,
     user_id: uuid.UUID | None = None,
     session_id: str | None = None,
 ) -> ApprovalRequiredEvent:
@@ -71,6 +77,12 @@ def build_approval_event(
 
     `granted_permissions` 用来过滤掉已授予的权限：审批卡上的「本次会话允许」只该展示
     真正能解决这次拦截的权限。`None` 表示不做过滤（老调用点/测试按全部所需权限展示）。
+
+    `has_step_up_grant` 是本轮开始时的 step-up grant 状态（与 `resolve_granted_permissions`
+    的入参同源）。`False` 时，上限里包含的 `STEP_UP_PERMISSION_KEYS` 也会被
+    `resolve_granted_permissions` 剥掉，不能出现在卡片上：用户点「本次会话允许」加回它，
+    续跑又会剥掉，同一个工具每次调用都弹一次审批。`None` 是老调用点/测试：不知道
+    grant 状态，不做这一层过滤（与 `granted_permissions=None` 同属旧行为）。
 
     `session_id` 进回执的 MAC：回执只在这一轮会话里有效。它**不是**授权凭据（客户端可以
     谎报，见 `app/api/chat.py`），只用来把同一用户的两个会话隔开——旧会话里泄漏出去的回执
@@ -96,6 +108,10 @@ def build_approval_event(
         # 裁空时前端本来就不显示那个按钮（见 `docs/design/permissions.md`），用户要的是管理员。
         ceiling = configured_ceiling()
         permission_keys = [key for key in permission_keys if key in ceiling]
+        if has_step_up_grant is False:
+            # 上限包含也没用：无 step-up grant 时这三个键会在 resolve_granted_permissions
+            # 被剥掉。展示「本次会话允许」只会让用户点了又被剥，审批循环。
+            permission_keys = [key for key in permission_keys if key not in STEP_UP_PERMISSION_KEYS]
         calls.append(
             ApprovalToolCall(
                 tool_call_id=tool_call_id,
