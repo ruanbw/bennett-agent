@@ -41,7 +41,13 @@ chmod 700 "$SECRETS_DIR"
 
 # 文件清单**从叠加文件里读**，不在这里再抄一份：抄一份就一定会在新增密钥后漂移，
 # 而漂移的症状是「某一项没生成 → compose 起不来」，却看不出是脚本过期了。
-mapfile -t SECRET_FILES < <(sed -n 's|^[[:space:]]*file:[[:space:]]*\./secrets/\([^[:space:]]*\).*|\1|p' "$COMPOSE_FILE")
+# 不用 mapfile：stock macOS 的 /bin/bash 还是 3.2，没有这个内建（会 command not found）。
+# 用 while-read 读进程替换——写成管道的话 while 在子 shell 里，数组赋完就丢了。
+SECRET_FILES=()
+while IFS= read -r name; do
+  [ -n "$name" ] || continue
+  SECRET_FILES+=("$name")
+done < <(sed -n 's|^[[:space:]]*file:[[:space:]]*\./secrets/\([^[:space:]]*\).*|\1|p' "$COMPOSE_FILE")
 if [ "${#SECRET_FILES[@]}" -eq 0 ]; then
   echo "错误：没能从 $COMPOSE_FILE 解析出任何 secret 文件路径。" >&2
   exit 1
