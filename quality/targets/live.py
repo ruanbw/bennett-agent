@@ -17,7 +17,7 @@ from typing import Any, NamedTuple
 
 import httpx
 
-from app.schemas.events import ContentDelta, ThinkingDelta, ToolCall, ToolResult
+from app.schemas.events import ClarificationRequest, ContentDelta, ThinkingDelta, ToolCall, ToolResult
 from quality.models import Task, Trace, TraceEvent, fingerprint
 
 DEFAULT_BASE_URL = os.environ.get("QUALITY_LIVE_BASE_URL", "http://127.0.0.1:8000")
@@ -140,6 +140,22 @@ def _parse_event(raw: str, elapsed: Any, events: list[TraceEvent]) -> Any:
     if kind == "thinking":
         ThinkingDelta.model_validate(payload)
         return None
+    if kind == "clarification":
+        # 澄清工具在服务端的流里被翻译成独立的 `clarification` 事件（不会再有 tool_call），
+        # 与 evals/runner.py 一样补一条 tool_call：`tools_include` 等断言才看得到它。
+        request = ClarificationRequest.model_validate(payload)
+        events.append(
+            TraceEvent(
+                kind="tool_call",
+                name="ask_user_clarification",
+                payload={
+                    "args": {"question": request.question, "options": request.options},
+                    "id": request.tool_call_id,
+                },
+                at_ms=elapsed(),
+            )
+        )
+        return request
     if kind == "tool_call":
         call = ToolCall.model_validate(payload)
         events.append(

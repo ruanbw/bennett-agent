@@ -224,6 +224,40 @@ def test_live_target_maps_sse_events() -> None:
     assert trace.error is None
 
 
+def test_live_target_maps_clarification_to_tool_call() -> None:
+    """服务端把澄清工具翻译成独立 `clarification` 事件，live 目标要把它还原成工具调用。
+
+    否则 `ambiguous-needs-clarification` 的 `tools_include: [ask_user_clarification]`
+    在 `--target live` 下永远看不到这次调用，真实链路会被误判成没有发起澄清。
+    """
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content=_sse(
+                {
+                    "type": "clarification",
+                    "tool_call_id": "call-clarify",
+                    "question": "你要哪个周期的周报？",
+                    "options": ["日报", "周报"],
+                    "allow_custom_input": True,
+                },
+                {"type": "content", "delta": "请确认你想要的周报。"},
+                {"type": "done"},
+            ),
+        )
+
+    target = LiveTarget(client=httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    trace = asyncio.run(target.run(make_task(), 0))
+
+    assert trace.tool_names == ("ask_user_clarification",)
+    call = trace.tool_calls[0]
+    assert call.payload["id"] == "call-clarify"
+    assert call.payload["args"] == {"question": "你要哪个周期的周报？", "options": ["日报", "周报"]}
+    assert trace.error is None
+
+
 def test_live_stream_error_sets_trace_error() -> None:
     """流内 `type=="error"` 不能只记一条 guard 事件：半截回答会被当成完整回答判分。
 
