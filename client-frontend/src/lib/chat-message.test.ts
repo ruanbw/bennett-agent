@@ -208,6 +208,8 @@ describe('toRuntimeMessage', () => {
       model: null,
       usage: null,
       incomplete: false,
+      // 老记录没有 serverRunId：呈现为 null（审批续跑不会因此带 run_id）
+      serverRunId: null,
     })
   })
 
@@ -250,6 +252,18 @@ describe('toRuntimeMessage', () => {
 
     expect(assertMessage(toRuntimeMessage(base)).metadata.custom.error).toBeNull()
     expect(assertMessage(toRuntimeMessage({ ...base, error })).metadata.custom.error).toEqual(error)
+  })
+
+  it('把记录上的 serverRunId 映射进 metadata.custom（审批续跑靠它绑定后台 run）', () => {
+    const base: MessageRecord = { id: 'm1', sessionId: 's1', role: 'assistant', content: '答', createdAt: 1 }
+
+    expect(assertMessage(toRuntimeMessage(base)).metadata.custom.serverRunId).toBeNull()
+    expect(
+      assertMessage(toRuntimeMessage({ ...base, serverRunId: 'run_meta1' })).metadata.custom.serverRunId,
+    ).toBe('run_meta1')
+    expect(assertMessage(buildLiveMessage(run({ serverRunId: 'run_live1' }))).metadata.custom.serverRunId).toBe(
+      'run_live1',
+    )
   })
 
   it('失败分类随记录一起还原（刷新后仍能区分「上下文已满」与一般错误）', () => {

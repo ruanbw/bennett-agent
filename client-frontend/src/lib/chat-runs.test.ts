@@ -500,7 +500,9 @@ describe('请求参数', () => {
 })
 
 describe('审批续跑的写入顺序', () => {
-  const resume = async (extra: { onStart?: () => void } = {}) => {
+  const resume = async (
+    extra: { onStart?: () => void; serverRunId?: string | null } = {},
+  ) => {
     const { resumeApprovalRun } = await import('./chat-runs')
     return resumeApprovalRun({
       sessionId: 'a',
@@ -586,6 +588,17 @@ describe('审批续跑的写入顺序', () => {
 
     expect(onStart).toHaveBeenCalledTimes(1)
     expect(mocks.update).toHaveBeenCalled()
+  })
+
+  it('续跑把待审批记录的 serverRunId 作为 runId 交给传输层（服务端据此绑定同一后台 run）', async () => {
+    finishingStream({ type: 'done' })
+
+    await expect(resume({ serverRunId: 'run_approval1' })).resolves.toBe(true)
+    await vi.waitFor(() => expect(getRun('a')?.finished).toBe(true))
+
+    expect(mocks.streamChat.mock.calls[0][0]).toEqual(
+      expect.objectContaining({ approvals: { t1: true }, runId: 'run_approval1' }),
+    )
   })
 
   it('跨标签锁被抢时不调用 onStart（本次授权不落盘），也不写库', async () => {

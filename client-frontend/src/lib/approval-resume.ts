@@ -33,6 +33,8 @@ export interface ApprovalResumeParams {
   permissions: string[];
   /** 服务端签发的回执；老状态里没有就是 null（服务端会失败关闭）。 */
   approvalToken: string | null;
+  /** 这条待审批记录所属的后台 run 标识（灰度路径）；老状态没有就是 null。 */
+  serverRunId: string | null;
 }
 
 /**
@@ -65,7 +67,7 @@ export function buildApprovalReasons(
  * 快照取，不在这里重新推导。
  */
 export function buildApprovalResumeParams(
-  approval: Pick<PendingApproval, 'toolCalls' | 'token'>,
+  approval: Pick<PendingApproval, 'toolCalls' | 'token' | 'serverRunId'>,
   decisions: Record<string, boolean>,
   permissions: readonly string[],
   reasons?: Record<string, string> | null,
@@ -80,6 +82,7 @@ export function buildApprovalResumeParams(
     })),
     permissions: [...permissions],
     approvalToken: approval.token ?? null,
+    serverRunId: approval.serverRunId ?? null,
   };
 }
 

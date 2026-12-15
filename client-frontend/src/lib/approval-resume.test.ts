@@ -27,6 +27,7 @@ const SESSION_ID = 'sess_frontendtest0001';
 
 const approval: PendingApproval = {
   messageId: 'm1',
+  serverRunId: 'run_approval_resume1',
   token: 'approval-receipt-1',
   toolCalls: [
     {
@@ -73,6 +74,8 @@ describe('buildApprovalResumeParams', () => {
     expect(plan.permissions).toEqual(['read', 'write']);
     // 没有回执服务端会失败关闭：续跑必须原样带上它
     expect(plan.approvalToken).toBe('approval-receipt-1');
+    // 待审批记录对应的后台 run：续跑要靠它把决定绑到本会话那一条 run 上
+    expect(plan.serverRunId).toBe('run_approval_resume1');
   });
 
   it('老状态没有 token 时是 null，而不是编一个空串', () => {
@@ -80,6 +83,12 @@ describe('buildApprovalResumeParams', () => {
 
     expect(plan.approvalToken).toBeNull();
     expect(plan.decisions).toEqual({ t1: false });
+  });
+
+  it('老状态没有 serverRunId 时是 null（不编一个 id 去绑别的 run）', () => {
+    const plan = buildApprovalResumeParams({ ...approval, serverRunId: undefined }, { t1: true }, []);
+
+    expect(plan.serverRunId).toBeNull();
   });
 
   it('拒绝理由只带被拒条目：批准的理由与 trim 后为空的一律不发', () => {

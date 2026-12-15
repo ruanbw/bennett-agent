@@ -114,6 +114,21 @@ describe('pendingApproval', () => {
     expect(pendingApproval([userMessage, assistantWith({ toolCalls: [] })], false)).toBeNull();
   });
 
+  it('把记录上的 serverRunId 带进待审批状态（续跑据此上行 run_id）', () => {
+    const base = assistantWith(approval);
+    const withRun: RuntimeMessage = {
+      ...base,
+      metadata: {
+        ...base.metadata,
+        custom: { ...base.metadata?.custom, serverRunId: 'run_approval1' },
+      },
+    };
+
+    expect(pendingApproval([userMessage, withRun], false)?.serverRunId).toBe('run_approval1');
+    // 老记录没有 serverRunId：给 null，不能编一个 id 去绑别的 run
+    expect(pendingApproval([userMessage, assistantWith(approval)], false)?.serverRunId).toBeNull();
+  });
+
   it('消息列表为空时不炸', () => {
     expect(pendingApproval(undefined, false)).toBeNull();
     expect(pendingApproval([], false)).toBeNull();

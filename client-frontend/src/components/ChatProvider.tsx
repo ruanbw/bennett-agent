@@ -424,6 +424,8 @@ export function ChatProvider({
             approvalToken: plan.approvalToken,
             // 拒绝理由：组装时已过滤为「被拒且非空」；不进回执签名，只进回灌文案
             approvalReasons: plan.approvalReasons,
+            // 待审批记录对应的后台 run：服务端据此绑定本会话这一条等待中的 run
+            serverRunId: plan.serverRunId,
             // 「本次会话允许」的写盘推迟到这里：拿到跨标签锁、请求即将发出时才调用
             onStart,
           });

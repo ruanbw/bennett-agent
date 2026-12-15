@@ -787,6 +787,11 @@ export interface MessageCustomMetadata {
    */
   model?: string | null;
   /**
+   * 本轮对应的服务端后台 run 标识（落库形状 `MessageRecord.serverRunId` 的运行时镜像）。
+   * 审批续跑靠它上行 `run_id`，绑定本会话这一条等待审批的 run，而不是让服务端去猜。
+   */
+  serverRunId?: string | null;
+  /**
    * 本轮渲染不完整（丢过帧、或流没有干净收尾）。落库形状 `MessageRecord.incomplete`
    * 的运行时镜像：写入由 chat-message.ts 负责，展示由 thread.aui.tsx 负责。
    */

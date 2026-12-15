@@ -205,6 +205,8 @@ export function toRuntimeMessage(record: MessageRecord): RuntimeMessage {
         error: record.error ?? null,
         // 本轮用的模型：刷新后「上下文已满」的锁仍然只对那个模型成立
         model: record.model ?? null,
+        // 后台 run 标识：审批续跑要靠它上行 run_id，绑定同一条等待审批的 run
+        serverRunId: record.serverRunId ?? null,
         // F6 结算出的「半截回复」语义：thread 据此渲染「不完整」标记。
         // 老记录没有这个字段 → false，与修复前的呈现一致。
         incomplete: Boolean(record.incomplete),
@@ -253,6 +255,8 @@ export function buildLiveMessage(run: Run): RuntimeMessage {
         error: run.error ?? null,
         // 与落库记录同一条契约：锁在哪个模型上，覆盖层与刷新后必须给出同一个答案
         model: run.model,
+        // 与落库记录同一条契约：审批续跑的 run_id 绑定在生成中与刷新后都必须一致
+        serverRunId: run.serverRunId ?? null,
         // 生成中不呈现提问：等本轮完全结束再拉起浮层，
         // 否则用户还没看清选项就可能被下一段增量挤走
         clarification: run.finished ? (run.clarification ?? null) : null,
@@ -267,8 +271,13 @@ export function buildLiveMessage(run: Run): RuntimeMessage {
 /** 待答提问 + 它挂在哪条消息上（忽略时需要这个 id）。 */
 export type PendingClarification = ClarificationState & { messageId: string };
 
-/** 待审批调用 + 它挂在哪条消息上（续跑时需要这个 id 与那个 msgId）。 */
-export type PendingApproval = ApprovalState & { messageId: string };
+/**
+ * 待审批调用 + 它挂在哪条消息上（续跑时需要这个 id 与那个 msgId）。
+ *
+ * `serverRunId` 是那条记录对应的后台 run（灰度路径）：续跑请求要带上它，服务端才能
+ * 绑定到**本会话**这一条等待审批的 run，而不是在用户的在途行里任挑一条。
+ */
+export type PendingApproval = ApprovalState & { messageId: string; serverRunId?: string | null };
 
 /**
  * 从消息列表推导当前待答提问（R-6）。
@@ -332,7 +341,12 @@ export function pendingApproval(
     // 已处理（approval 为 null）或形状不完整的记录继续往前找
     if (!pending?.toolCalls?.length) continue;
 
-    return { messageId: message.id ?? '', ...pending };
+    const serverRunId = message.metadata?.custom?.serverRunId;
+    return {
+      messageId: message.id ?? '',
+      ...pending,
+      serverRunId: typeof serverRunId === 'string' ? serverRunId : null,
+    };
   }
   return null;
 }
