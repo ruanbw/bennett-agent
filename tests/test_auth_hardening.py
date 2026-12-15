@@ -191,6 +191,24 @@ async def test_create_maps_duplicate_email_integrity_error_to_user_already_exist
         await manager.create(UserCreate(email="race@example.com", password="a" * MIN_PASSWORD_LENGTH), safe=True)
 
 
+async def test_create_normalises_email_and_rejects_case_variant_duplicate():
+    """大小写变体要落到同一个键：否则 lower() 查重与原文唯一索引各说各话，能建出两份。"""
+    manager, helper = _manager()
+    password = "a" * MIN_PASSWORD_LENGTH
+
+    created = await manager.create(UserCreate(email="MixedCase@Example.COM", password=password), safe=True)
+
+    assert manager.user_db.created[0]["email"] == "mixedcase@example.com"
+    assert created.email == "mixedcase@example.com"
+
+    # 把落库行按小写键放进假库（真实 get_by_email 也是 lower 比对）
+    manager.user_db.users[created.email] = created
+    hashes_before = len(helper.hash_threads)
+    with pytest.raises(UserAlreadyExists):
+        await manager.create(UserCreate(email="MIXEDCASE@EXAMPLE.COM", password=password), safe=True)
+    assert len(helper.hash_threads) == hashes_before  # 查重先拒，不白跑哈希
+
+
 # ---------------------------------------------------------------------
 # 3. 账号维度的失败上限（ASVS 2.2.1）
 # ---------------------------------------------------------------------

@@ -26,6 +26,8 @@ description: fastapi-users 的 HttpOnly Cookie 会话、三档 RBAC 边界、限
 
 邮箱唯一性由 `ix_user_email` 唯一索引兜底：`UserManager.create` 的查重与 INSERT 不是原子步骤，并发注册同一邮箱时输家触发 `IntegrityError`，按 `UserAlreadyExists` 的既有分支处理（公开注册仍是同一个 202，管理员建号是 409），不会变成 500。
 
+邮箱按小写归一后落库（`UserManager.create`）：`get_by_email` 用 `lower()` 比对，而 `ix_user_email` 是原文唯一索引；不归一的话 `Foo@example.com` 与 `foo@example.com` 就是两个不同键，并发注册能建出两份，之后登录按 lower 查会撞 `MultipleResultsFound`。管理员建号与注册走同一个方法，因此同样归一。
+
 没有按邮箱自助申请的忘记密码与邮箱验证路由：项目未配 SMTP，挂上却不发信比没有更糟。管理员可以在后台为普通用户签发一次性重置令牌（见下方「重置链接签发」），再把拼好的重置链接线下转交用户，用户在用户端重置页凭令牌消费（见下方「重置密码消费」）。超管密码丢失的恢复通道是 `scripts/seed_admin.py --force-reset`。
 
 ## 会话与 Cookie

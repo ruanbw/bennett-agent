@@ -229,11 +229,18 @@ class UserManager(UUIDIDMixin, BaseUserManager[User, uuid.UUID]):
         """
         await self.validate_password(user_create.password, user_create)
 
-        existing_user = await self.user_db.get_by_email(user_create.email)
+        # 邮箱统一小写后再查重/落库：`get_by_email` 用 lower() 比对（大小写不敏感），
+        # 但唯一索引 ix_user_email 是原文比较。不归一的话 MixedCase@example.com 与
+        # mixedcase@example.com 并发注册都能过查重与原文索引，之后 lower() 查询命中
+        # 两行，MultipleResultsFound 让两个账号登录都 500。归一后大小写变体是同一个
+        # 键，唯一索引（以及上面的 IntegrityError → UserAlreadyExists 映射）才能兜底。
+        email = user_create.email.strip().lower()
+        existing_user = await self.user_db.get_by_email(email)
         if existing_user is not None:
             raise UserAlreadyExists()
 
         user_dict = user_create.create_update_dict() if safe else user_create.create_update_dict_superuser()
+        user_dict["email"] = email
         password = user_dict.pop("password")
         user_dict["hashed_password"] = await anyio.to_thread.run_sync(self.password_helper.hash, password)
 
