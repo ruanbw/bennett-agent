@@ -1415,14 +1415,17 @@ async def test_cancel_running_without_live_task_after_grace_lands_cancelled(db_f
     assert payload["retryable"] is False
 
 
-async def test_cancel_running_without_live_task_within_grace_only_records_intent(db_factory):
-    """无活任务但仍在宽限内：保持现状，只写取消意图，不抢在可能的 executor 收尾之前落终态。"""
+async def test_cancel_running_without_live_task_live_worker_only_records_intent(db_factory):
+    """无本地活任务但 worker 存活键还在（别的实例仍在跑）：只写取消意图，不替它落终态。"""
     user_id = uuid.uuid4()
     await _seed_user(db_factory, user_id)
+    live_worker = "livehost:3333"
+    await get_redis().set(runs.worker_key(live_worker), "1", ex=runs.WORKER_KEY_TTL_SECONDS)
     run_id = await _seed_run_row(
         db_factory,
         user_id,
         "running",
+        worker_id=live_worker,
         updated_at=runs._now() - runs.timedelta(seconds=runs.UNOWNED_RUN_CANCEL_GRACE_SECONDS - 5),
     )
 
@@ -1431,6 +1434,21 @@ async def test_cancel_running_without_live_task_within_grace_only_records_intent
     assert accepted.cancel_requested is True
     assert accepted.error_code is None
     assert await runs.events_length(run_id) == 0
+
+
+async def test_cancel_running_without_live_task_dead_worker_finalizes_within_grace(db_factory):
+    """同 host 重启后的第一次取消：行刚更新还在宽限内，但 worker 存活键已不在 → 当场 cancelled。"""
+    user_id = uuid.uuid4()
+    await _seed_user(db_factory, user_id)
+    run_id = await _seed_run_row(db_factory, user_id, "running", worker_id="deadhost:4242")
+    assert await get_redis().exists(runs.worker_key("deadhost:4242")) == 0
+
+    cancelled = await runs.request_cancel(run_id, user_id)
+    assert cancelled.state == "cancelled"
+    assert cancelled.error_code == "cancelled_by_user"
+    assert cancelled.cancel_requested is True
+    assert cancelled.finished_at is not None
+    assert await runs.events_length(run_id) == 1
 
 
 async def test_cancel_running_with_live_task_keeps_intent_even_when_stale(db_factory, monkeypatch):

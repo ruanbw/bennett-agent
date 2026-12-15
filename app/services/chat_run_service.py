@@ -86,10 +86,11 @@ WORKER_KEY_TTL_SECONDS = int(WORKER_HEARTBEAT_INTERVAL_SECONDS * 3)
 #: 有 `worker_id` 的行不看这个宽限——存活键缺失就是死的，长工具执行期间 `updated_at` 不动也不误判。
 ORPHAN_RUN_GRACE_SECONDS = WORKER_KEY_TTL_SECONDS * 2
 
-#: `request_cancel` 对 running 行的「取消自救」宽限（秒）：本进程没有该 run 的活任务、且行
-#: `updated_at` 早于这个宽限，说明没有 executor 会来消费取消意图（进程死、停机恰好卡在收尾
-#: 迁移上、或终态迁移重试耗尽），直接把行 CAS 到 cancelled。取 30s 与 worker 键 TTL 同量级：
-#: 期内留给「别的实例刚接管、正常 executor 即将收尾」的窗口，超过仍无人消费才动手。
+#: `request_cancel` 对 running 行的「取消自救」宽限（秒）：本进程没有该 run 的活任务，且拿不到
+#: 可判死的 worker 存活键（无 worker_id 或 Redis 读失败）时，行 `updated_at` 早于这个宽限才
+#: 把行 CAS 到 cancelled。worker 存活键明确不在（worker 已死）时不走宽限、当场收尾——崩溃前
+#: 刚更新过行，第一次取消往往就落在宽限内。取 30s 与 worker 键 TTL 同量级，作无法判死时的
+#: 保守兜底窗口。
 UNOWNED_RUN_CANCEL_GRACE_SECONDS = 30.0
 
 #: 终态迁移（running→completed/failed/cancelled）遇到异常时的短退避重试：首次 + 2 次重试，
@@ -170,6 +171,7 @@ class RunSnapshot:
     created_at: datetime
     updated_at: datetime
     finished_at: datetime | None
+    worker_id: str | None = None
 
     @property
     def cancel_requested(self) -> bool:
@@ -194,6 +196,7 @@ def snapshot_of(row: ChatRun) -> RunSnapshot:
         created_at=_as_aware(row.created_at),
         updated_at=_as_aware(row.updated_at),
         finished_at=_as_aware(row.finished_at) if row.finished_at else None,
+        worker_id=row.worker_id,
     )
 
 
@@ -628,17 +631,30 @@ async def _write_cancel_hint(run_id: str, deadline_at: datetime, *, now: datetim
 
 
 async def _cancel_unowned_running(run_id: str, snapshot: RunSnapshot, *, now: datetime) -> bool:
-    """取消自救：本进程没有该 run 的活任务且行已超过宽限时，直接把 running 落 cancelled。
+    """取消自救：本进程没有该 run 的活任务时，按 worker 存活判定把 running 直接落 cancelled。
 
     `running` 的正常收尾由 executor 在分片检查点消费取消意图；executor 已不在（进程死、
     优雅停机恰好取消在收尾迁移上、或终态迁移重试耗尽）时没人消费意图，行会永远 running，
     该用户被每用户唯一索引永久挡住。这里只在确认「本进程没有活任务」后动手，有活任务时
     行为完全不变（等 executor 自己收尾）。迁移仍是 CAS，输给别的迁移就停手。
+
+    无本地活任务时先看 worker 存活键：键明确不在（worker 已死）就当场收尾，不受
+    `updated_at` 宽限限制——重启后第一次取消常落在崩溃前刚更新的行上，旧宽限会把它挡掉
+    并让意图永远没人消费。存活键还在=别的实例还活着，等它自己消费；读失败/无 worker_id
+    不能证明死亡，才退回原 `updated_at` 宽限。
     """
     task = _segment_tasks.get(run_id)
     if task is not None and not task.done():
         return False
-    if _as_aware(snapshot.updated_at) > now - timedelta(seconds=UNOWNED_RUN_CANCEL_GRACE_SECONDS):
+    worker_dead = False
+    if snapshot.worker_id and snapshot.worker_id != current_worker_id():
+        alive = await _worker_is_alive(snapshot.worker_id)
+        if alive is True:
+            return False
+        worker_dead = alive is False
+    if not worker_dead and _as_aware(snapshot.updated_at) > now - timedelta(
+        seconds=UNOWNED_RUN_CANCEL_GRACE_SECONDS
+    ):
         return False
     try:
         won = await _transition(
@@ -658,7 +674,11 @@ async def _cancel_unowned_running(run_id: str, snapshot: RunSnapshot, *, now: da
         retryable=False,
         label="取消自救",
     )
-    logger.info("run %s 无活任务且超过取消宽限 %.0fs，直接判 cancelled", run_id, UNOWNED_RUN_CANCEL_GRACE_SECONDS)
+    logger.info(
+        "run %s 无活任务且%s，直接判 cancelled",
+        run_id,
+        " worker 已死" if worker_dead else f"超过取消宽限 {UNOWNED_RUN_CANCEL_GRACE_SECONDS:.0f}s",
+    )
     return True
 
 
@@ -672,7 +692,8 @@ async def request_cancel(run_id: str, user_id: uuid.UUID) -> RunSnapshot:
       executor 在下一个分片检查点（与 deadline 检查同一处，不另起轮询）中止当前 segment 并把行
       落 `cancelled` 终态。分片之间正在跑的单条工具调用不会被立即掐断——取消调的只是
       `CancellationToken` 与生成器收尾，沙箱命令进程按既有语义在容器里跑完，不在本批改动；
-      若本进程没有该 run 的活任务且行 `updated_at` 已早于取消宽限（`UNOWNED_RUN_CANCEL_GRACE_SECONDS`），
+      若本进程没有该 run 的活任务：worker 存活键不在（worker 已死），或行 `updated_at` 已早于
+      取消宽限（`UNOWNED_RUN_CANCEL_GRACE_SECONDS`，无 worker_id/读不到存活键时的保守兜底），
       说明 executor 已不在、意图没人消费，同一次调用直接 CAS 到 `cancelled` 并补终态事件；
     - `queued`/`waiting_approval`/`paused`：无 segment 在跑，直接条件迁移落 `cancelled` 终态
       （`error_code=cancelled_by_user`，只存类别不存原文）。`queued` 的 CAS 输给起任务方时
