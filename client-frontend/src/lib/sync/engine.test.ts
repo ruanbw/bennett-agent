@@ -33,14 +33,15 @@ vi.mock('./api', () => ({
       this.code = code;
     }
     get isCursorReset(): boolean {
-      return false;
+      return this.status === 410 || this.code === 'invalid_cursor';
     }
     // 与真实实现同口径：413 是「砍半就能过」，不是「请求本身写错了」
     get isTooLarge(): boolean {
-      return this.status === 413;
+      return this.status === 413 || this.code === 'too_many_rows';
     }
     get isFatal(): boolean {
-      return this.status >= 400 && this.status < 500;
+      if (this.isTooLarge) return false;
+      return this.status >= 400 && this.status < 500 && this.status !== 429 && !this.isCursorReset;
     }
   },
 }));
@@ -351,5 +352,57 @@ describe('待推队列读取上限', () => {
 
     const first = mocks.pushRows.mock.calls[0][0] as { messages: unknown[] };
     expect(first.messages).toHaveLength(150);
+  });
+});
+
+describe('游标失效循环守卫', () => {
+  const seedCursor = async (userId: string): Promise<void> => {
+    await db.syncMeta.put({ key: 'cursor', userId, value: 'v1:1', updatedAt: 1 });
+    // 回填标记：用例只验游标恢复，不要顺带把整库标脏、多推一轮
+    await db.syncMeta.put({ key: 'backfill', userId, value: '1', updatedAt: 1 });
+  };
+
+  it('恢复拉取成功不清零连续失效计数：一直 410 的服务器最终被判定放弃', async () => {
+    let fakeTimers = false;
+    try {
+      vi.stubGlobal('navigator', { onLine: true });
+      await seedCursor('u_cursor_loop1');
+      // 种游标要走真实（fake-indexeddb 的）调度，种完再换上假时钟推进 410 的 1s 等待
+      vi.useFakeTimers();
+      fakeTimers = true;
+      let nextCursor = 2;
+      mocks.pullRows.mockImplementation(async (requestedCursor: string | null) => {
+        // 每次从游标拉都判失效，从 null 全量重拉则成功：正是重置恢复的循环形状
+        if (requestedCursor !== null) throw new SyncHttpError('游标已失效', 410, 'invalid_cursor');
+        return {
+          cursor: `v1:${nextCursor++}`,
+          has_more: false,
+          conversations: [],
+          messages: [],
+        };
+      });
+
+      startSync('u_cursor_loop1');
+      // 410 后重置游标会等 1s 再全量重拉：用假时钟推进这段等待，直到守卫给出结论
+      for (let i = 0; i < 100 && getStatus().lastError === null; i += 1) {
+        await vi.advanceTimersByTimeAsync(100);
+      }
+
+      expect(getStatus().lastError).toContain('已停止自动重试');
+      // 只有一次恢复拉取（null）和它前后的游标拉取；如果成功拉取把计数清零，
+      // 计数永远回到 1，循环不会停，lastError 也不会出现
+      expect(mocks.pullRows.mock.calls.map((call) => call[0])).toEqual([
+        'v1:1',
+        null,
+        'v1:2',
+        null,
+        'v1:3',
+        null,
+        'v1:4',
+      ]);
+    } finally {
+      stopSync();
+      if (fakeTimers) vi.useRealTimers();
+    }
   });
 });

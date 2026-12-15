@@ -636,6 +636,10 @@ async function pullOnce(gen: number, timeoutSeconds: number): Promise<boolean> {
   let page: PullResponse;
   //: 本次请求实际使用的游标（可能被 410 重置或全量重同步改过，见下面的写入判定）。
   let requestedCursor: string | null = cursor;
+  // 本次 pullOnce 是否走过游标重置恢复（410 → 清游标 → 从头重拉）。恢复后的那次
+  // 成功拉取不能清零连续失效计数：否则下一次 410 又从第 1 次开始，守卫永远到不了
+  // giveup，服务端一直判游标无效时就会无限「410 → 全量重拉」。
+  let recoveredFromReset = false;
   // 游标失效一次就重拉；连续失效累计到阈值后停下（见 cursor-reset.ts）。
   // 循环放在这里而不是让 pump 反复重入：pump 的 4xx 分类把 410 当「可恢复」，
   // 重入只会把「拉→410→全量拉」的节奏摊到多轮里，仍然是一次次白打请求。
@@ -670,13 +674,16 @@ async function pullOnce(gen: number, timeoutSeconds: number): Promise<boolean> {
       // 即使只失效一次也别立刻把下一轮请求打出去：给服务端与网络一点空隙
       await new Promise((resolve) => setTimeout(resolve, CURSOR_RESET_DELAY_MS));
       if (!isCurrent(gen)) return false;
+      recoveredFromReset = true;
       // 下一轮循环无条件从头拉（cursor 已被置空）
       timeoutSeconds = 0;
     }
   }
-  // 成功拿到一页：偶发超时与游标失效计数都清零
+  // 成功拿到一页：偶发超时计数清零。游标失效计数只在**普通**拉取成功后清零；
+  // 410 恢复流程里的那次成功（recoveredFromReset）仍是同一段连续失效的一部分，
+  // 在这里清零会让计数器永远停在 1，守卫形同虚设。
   pullTimeouts.reset();
-  cursorResets.reset();
+  if (!recoveredFromReset) cursorResets.reset();
   if (!isCurrent(gen)) return false;
 
   const affected = await applyPage(page);
