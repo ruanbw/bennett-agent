@@ -200,8 +200,12 @@ async def load_and_apply(session: AsyncSession) -> None:
 
     # 赋值与换缓存之间没有 await：事件循环是单线程，这一小段对外是原子的，
     # 不会出现「缓存里是 A、settings 里是 B」的中间态被别的协程看见。
+    previous_description_field = settings.model_description_field
     for field, value in desired.items():
         setattr(settings, field, value)
+    if settings.model_description_field != previous_description_field:
+        # 别的实例改了（或启动时首次加载）描述字段，本进程 300 秒的网关列表缓存也要丢。
+        _reset_gateway_models_cache()
     _OVERRIDES.clear()
     _OVERRIDES.update(overrides)
     _VALUES.clear()
@@ -282,6 +286,18 @@ def _schedule_mcp_rediscovery() -> None:
         schedule_mcp_rediscovery()
     except Exception:  # noqa: BLE001 - 调度失败不能让已落库的配置写入变 500
         logger.warning("安排 MCP 后台重发现失败（配置已生效，工具集请手动重发现或重启）", exc_info=True)
+
+
+def _reset_gateway_models_cache() -> None:
+    """`MODEL_DESCRIPTION_FIELD` 变了就丢掉兜底网关的模型列表缓存。
+
+    网关成功缓存的有效期是 300 秒，缓存里存的是**按旧字段名解析出来的描述**；只在 config 服务里
+    `setattr(settings, ...)` 不够，下一次 `/api/models` 仍会从缓存读出旧描述，直到 TTL 到期。
+    其它配置不经过这条路径（它们不参与网关列表的解析）。
+    """
+    from app.services.model_service import gateway
+
+    gateway.reset_models_cache()
 
 
 def _require_spec(key: str) -> SettingSpec:
@@ -379,6 +395,8 @@ async def set_value(session: AsyncSession, key: str, raw_text: str, actor_email:
     _UPDATED_BY[spec.key] = actor_email
     _LOADED_AT = time.monotonic()
     setattr(settings, spec.field, value)
+    if spec.key == "MODEL_DESCRIPTION_FIELD":
+        _reset_gateway_models_cache()
 
     logger.info(
         "系统配置更新: key=%s by=%s restart_required=%s",
@@ -417,6 +435,8 @@ async def clear_value(session: AsyncSession, key: str) -> None:
     # 代价是别的实例晚一个 TTL 才收敛，远小于「界面说默认、实际跑旧值」。
     _LOADED_AT = time.monotonic()
     setattr(settings, spec.field, baseline[spec.field])
+    if spec.key == "MODEL_DESCRIPTION_FIELD":
+        _reset_gateway_models_cache()
 
     logger.info("系统配置恢复默认: key=%s", spec.key)
     # 恢复默认同样是 MCP_SERVERS 在本进程的变更（删覆盖值），与 set_value 同路径补触发。

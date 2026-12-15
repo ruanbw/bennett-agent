@@ -35,6 +35,9 @@ class _FakeSession:
     async def commit(self) -> None:
         self.committed = True
 
+    async def get(self, _model, _key):  # noqa: ANN001, ANN202
+        return None
+
 
 @pytest.fixture(autouse=True)
 def _reset_service_state(monkeypatch):
@@ -83,3 +86,77 @@ async def test_set_value_applies_a_non_secret_value_immediately(monkeypatch):
     assert settings.chat_rate_limit_per_minute == 12
     assert service._VALUES[spec.key] == 12
     assert record["value"] == 12
+
+
+async def test_model_description_field_change_and_clear_reset_gateway_models_cache(monkeypatch):
+    """改/清 `MODEL_DESCRIPTION_FIELD` 后，网关 300 秒的模型列表缓存不能还留着按旧字段解析的结果。"""
+    import time
+
+    from app.services.model_service import gateway
+
+    spec = SPEC_BY_KEY["MODEL_DESCRIPTION_FIELD"]
+    monkeypatch.setattr(settings, spec.field, "magpie_label")
+    monkeypatch.setattr(service, "_BASELINE", {spec.field: "magpie_label"})
+    session = _FakeSession()
+
+    monkeypatch.setattr(gateway, "_success_cache", (time.monotonic(), object()))
+    monkeypatch.setattr(gateway, "_fallback_cache", (time.monotonic(), object()))
+    await service.set_value(session, spec.key, "label", "admin@example.com")
+
+    assert settings.model_description_field == "label"
+    assert gateway._success_cache is None
+    assert gateway._fallback_cache is None
+
+    monkeypatch.setattr(gateway, "_success_cache", (time.monotonic(), object()))
+    monkeypatch.setattr(gateway, "_fallback_cache", (time.monotonic(), object()))
+    await service.clear_value(session, spec.key)
+
+    assert settings.model_description_field == "magpie_label"
+    assert gateway._success_cache is None
+    assert gateway._fallback_cache is None
+
+
+async def test_unrelated_setting_does_not_reset_gateway_models_cache(monkeypatch):
+    import time
+
+    from app.services.model_service import gateway
+
+    spec = SPEC_BY_KEY["CHAT_RATE_LIMIT_PER_MINUTE"]
+    monkeypatch.setattr(settings, spec.field, settings.chat_rate_limit_per_minute)
+    sentinel = (time.monotonic(), object())
+    monkeypatch.setattr(gateway, "_success_cache", sentinel)
+
+    await service.set_value(_FakeSession(), spec.key, "12", "admin@example.com")
+
+    assert gateway._success_cache is sentinel
+
+
+async def test_load_and_apply_resets_gateway_cache_when_description_field_changes(monkeypatch):
+    """别的实例改了配置（本进程经刷新读到）同样要丢掉按旧描述字段解析的网关缓存。"""
+    import time
+    from types import SimpleNamespace
+
+    from app.services.model_service import gateway
+
+    spec = SPEC_BY_KEY["MODEL_DESCRIPTION_FIELD"]
+    monkeypatch.setattr(settings, spec.field, "magpie_label")
+    monkeypatch.setattr(service, "_BASELINE", {spec.field: "magpie_label"})
+    monkeypatch.setattr(gateway, "_success_cache", (time.monotonic(), object()))
+
+    class _ScalarsResult:
+        def __init__(self, rows):
+            self._rows = rows
+
+        def all(self):
+            return list(self._rows)
+
+    class _LoadSession:
+        async def scalars(self, _statement):  # noqa: ANN001, ANN202
+            return _ScalarsResult(
+                [SimpleNamespace(key=spec.db_key, value="label", updated_at=datetime.now(timezone.utc))]
+            )
+
+    await service.load_and_apply(_LoadSession())
+
+    assert settings.model_description_field == "label"
+    assert gateway._success_cache is None
