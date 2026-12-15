@@ -1673,10 +1673,12 @@ async def test_startup_sweep_grace_window_for_rows_without_worker_id(db_factory)
     assert await runs.events_length(stale_id) == 1
 
 
-async def test_startup_sweep_never_touches_own_worker_rows(db_factory):
-    """本 worker 的行即使存活键还没写上也不清扫：锁住「清扫不杀本进程」的不变量。
+async def test_startup_sweep_does_not_exempt_current_worker_id_without_liveness_key(db_factory):
+    """worker id 不再有「等于本进程」的豁免：存活键才是唯一判据。
 
-    启动清扫在接客前跑、正常不会遇到这种行；显式排除是为了未来加常驻清扫时不用重写判定。
+    旧实现用 `worker_id == current_worker_id()` 跳过本 worker 的行——Docker compose 同 host
+    同 PID 的重启里新旧 id 相同，这一跳就把上一进程留下的 running 行放生。现在 id 带每进程
+    nonce，同 id 但存活键不在的行照常判 failed（启动清扫时本进程还没有 segment 任务）。
     """
     own_worker = runs.current_worker_id()
     assert await get_redis().exists(runs.worker_key(own_worker)) == 0
@@ -1684,8 +1686,42 @@ async def test_startup_sweep_never_touches_own_worker_rows(db_factory):
     await _seed_user(db_factory, user_id)
     run_id = await _seed_run_row(db_factory, user_id, "running", worker_id=own_worker)
 
+    assert await runs.sweep_orphaned_runs_on_startup() == 1
+    snapshot = await runs.get_owned_run(run_id, user_id)
+    assert snapshot.state == "failed"
+    assert snapshot.error_code == "worker_restarted"
+
+
+async def test_same_host_same_pid_restart_orphan_is_swept_after_worker_key_ttl(db_factory, monkeypatch):
+    """同 host 同 PID 重启（Docker compose）：新 worker id 带 nonce 不与旧 id 相撞；
+    旧心跳键还在时首次启动清扫扫不到，TTL 过后的延迟补扫要把它判 failed。"""
+    monkeypatch.setattr(runs.socket, "gethostname", lambda: "samehost")
+    monkeypatch.setattr(runs.os, "getpid", lambda: 1)
+    monkeypatch.setattr(runs, "_WORKER_ID", None)
+    old_worker = runs.current_worker_id()
+
+    user_id = uuid.uuid4()
+    await _seed_user(db_factory, user_id)
+    run_id = await _seed_run_row(db_factory, user_id, "running", worker_id=old_worker)
+    # 模拟「刚崩」：旧进程的心跳键还没到期
+    await get_redis().set(runs.worker_key(old_worker), "1", ex=runs.WORKER_KEY_TTL_SECONDS)
+
+    # 重启后的新进程：同 host 同 PID，但 nonce 让它拿到不同的 worker id
+    monkeypatch.setattr(runs, "_WORKER_ID", None)
+    new_worker = runs.current_worker_id()
+    assert new_worker != old_worker
+
+    # 启动那一刻旧键还在：首次启动清扫看不到它
     assert await runs.sweep_orphaned_runs_on_startup() == 0
     assert (await runs.get_owned_run(run_id, user_id)).state == "running"
+
+    # TTL 过后键过期，延迟补扫再来看：这条 same-host/same-pid 重启孤儿行终于判 failed
+    await get_redis().delete(runs.worker_key(old_worker))
+    await runs.run_delayed_orphan_sweep(asyncio.Event(), delay_seconds=0)
+    snapshot = await runs.get_owned_run(run_id, user_id)
+    assert snapshot.state == "failed"
+    assert snapshot.error_code == "worker_restarted"
+    assert await runs.events_length(run_id) == 1
 
 
 async def test_worker_heartbeat_writes_liveness_key_and_stops(db_factory):

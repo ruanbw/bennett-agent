@@ -41,7 +41,7 @@ from app.middleware import MaxBodySizeMiddleware, OriginGuardMiddleware, Securit
 from app.observability import HttpMetricsMiddleware, RequestContextMiddleware
 from app.prompts import prompt_manager
 from app.services.agent_factory import aclose_agent_clients
-from app.services.chat_run_service import run_worker_heartbeat, write_worker_heartbeat
+from app.services.chat_run_service import run_delayed_orphan_sweep, run_worker_heartbeat, write_worker_heartbeat
 from app.services.http_client import close_http_client
 from app.services.model_service import seed_default_provider
 from app.services.redis_client import close_redis
@@ -207,6 +207,13 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     chat_run_heartbeat_task = asyncio.create_task(
         run_worker_heartbeat(stop_chat_run_heartbeat), name="chat-run-worker-heartbeat"
     )
+    # 启动清扫只扫一次会漏：旧进程的心跳键在重启后最长还能活一个 TTL，那一次按存活键
+    # 会把它当活 worker 跳过、之后再没人看。等 TTL 过后再扫一次（延迟补扫），旧键过期后
+    # 同 host 同 PID 重启留下的 running 行才会被判死（worker id 带 nonce，不会撞旧 id）。
+    stop_chat_run_orphan_sweep = asyncio.Event()
+    chat_run_orphan_sweep_task = asyncio.create_task(
+        run_delayed_orphan_sweep(stop_chat_run_orphan_sweep), name="chat-run-delayed-orphan-sweep"
+    )
 
     # 回收循环必须挂在 lifespan 里，而不是只挂在 `main.py`：以 `uvicorn app.server:app`
     # 直启时（文档里存在这条路径）没有任何进程回收，租约停在 ready 且 provider_ref 指向
@@ -260,6 +267,11 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
             await asyncio.wait_for(chat_run_heartbeat_task, timeout=5)
         except (asyncio.TimeoutError, asyncio.CancelledError):
             chat_run_heartbeat_task.cancel()
+        stop_chat_run_orphan_sweep.set()
+        try:
+            await asyncio.wait_for(chat_run_orphan_sweep_task, timeout=5)
+        except (asyncio.TimeoutError, asyncio.CancelledError):
+            chat_run_orphan_sweep_task.cancel()
         try:
             await asyncio.wait_for(config_task, timeout=5)
         except (asyncio.TimeoutError, asyncio.CancelledError):

@@ -6,9 +6,9 @@
 迁移走条件 UPDATE），事件面在 Redis List，任一进程的续看端点都能按 seq 读到同一份日志。
 
 二期已落地：取消全链路（DB `cancel_requested_at` 权威 + Redis 提示键 + executor 分片检查点生效）、
-worker 存活键 + 按存活判定的启动清扫（见 `run_worker_heartbeat` /
-`sweep_orphaned_runs_on_startup`）。仍未做（见各 TODO）：常驻清扫循环、续看 pub/sub 唤醒
-（跟随轮询维持）。
+worker 存活键 + 按存活判定的启动清扫与一次 TTL 延迟补扫（见 `run_worker_heartbeat` /
+`sweep_orphaned_runs_on_startup` / `run_delayed_orphan_sweep`）。仍未做（见各 TODO）：
+常驻清扫循环、续看 pub/sub 唤醒（跟随轮询维持）。
 """
 
 from __future__ import annotations
@@ -204,7 +204,16 @@ def _as_aware(value: datetime) -> datetime:
 
 
 def _worker_id() -> str:
-    return f"{socket.gethostname()}:{os.getpid()}"[:64]
+    """本进程这一 incarnation 的 worker id：`host:pid:nonce`（上限 64 字符）。
+
+    只带 host+pid 不够：Docker compose 里容器重启后 hostname 不变、PID 常是 1，新进程会
+    拿到与已死旧进程完全相同的 id——启动清扫的 own-worker 豁免与旧存活键都会让残留
+    `running` 行没人收。随机 nonce 让每次进程启动都是新身份（旧行的 worker_id 自然不与
+    新 id 相等，按存活键判定）。
+    """
+    nonce = uuid.uuid4().hex[:8]
+    stem = f"{socket.gethostname()}:{os.getpid()}"
+    return f"{stem[: 64 - len(nonce) - 1]}:{nonce}"
 
 
 #: 本进程的稳定标识：首次使用时生成并缓存。不能放模块导入期——`uvicorn --workers N` 的
@@ -750,14 +759,14 @@ async def sweep_orphaned_runs_on_startup(*, now: datetime | None = None) -> int:
 
     非 `paused` 行的判定（先取 `state IN (queued, running, waiting_approval, paused)`，再逐行）：
 
-    - `worker_id == 本进程`：跳过。启动清扫在接客前跑，此刻本进程还没有任何 segment 任务，
-      正常不会有这种行；显式排除是为了锁住「清扫永远不杀本 worker」这条不变量，未来若加
-      常驻清扫也不用重写判定；
     - `worker_id` 为空（老版本/刚建好、还没起 segment）：没有心跳可查，只按 `updated_at`
       宽限判——早于 `ORPHAN_RUN_GRACE_SECONDS`（2×键 TTL）才视为残留，宽限内可能是别的实例
       刚建好 `queued` 行、马上要写 worker_id；
     - `worker_id` 非空：查 Redis 存活键。键在=worker 活着（长工具执行期间 `updated_at` 不动
       也不误判），跳过；键不在=worker 已死，判 `failed`；Redis 读失败=不能证明死亡，跳过并告警。
+      `worker_id` 不设「等于本进程」的豁免：id 带每进程随机 nonce，同 host 同 PID 的重启也
+      是新 id；启动清扫在接客前跑，此刻本进程还没有任何 segment 任务，不可能有本 id 的
+      合法行留下。
 
     `paused` 不走存活键：它按既有机会式口径处置（与 `_fail_stale_paused` 同一回执窗、同一
     `error_code=approval_expired`，不另发明第二套）——只有又过了一个回执窗的才判 `failed`，
@@ -766,16 +775,16 @@ async def sweep_orphaned_runs_on_startup(*, now: datetime | None = None) -> int:
     （`WHERE id=? AND state=<读到的值>`），与原 executor 真活着时的收尾之间只有一个赢家，
     手慢的一方按 rowcount 停手。
 
-    **取舍：只做启动清扫，不做常驻清扫循环。** 常驻循环需要额外的状态协调（多实例下谁负责扫、
-    扫的间隔与宽限如何避免与滚动发布叠加误杀），本轮不扩大范围；因此 worker 死后其残留 run
-    最多要等到下一次任意实例启动、且存活键 TTL 已过，才会判 `failed`。这也是本函数只在
-    lifespan 接客前调用的原因：启动时本进程还没有 segment 任务，排除自己的 id 后不存在误杀
-    自己的窗口。
+    **取舍：只做启动清扫（加一次 TTL 后延迟补扫），不做常驻清扫循环。** 常驻循环需要额外的
+    状态协调（多实例下谁负责扫、扫的间隔与宽限如何避免与滚动发布叠加误杀），本轮不扩大
+    范围；因此 worker 死后其残留 run 最多要等到下一次任意实例启动、且存活键 TTL 已过，才会
+    判 `failed`。启动那一次看不到「刚崩、旧心跳键还在 TTL 内」的行，由
+    `run_delayed_orphan_sweep` 在 `WORKER_KEY_TTL_SECONDS` 之后再扫一遍兜底。本函数只在
+    lifespan 接客前调用：启动时本进程还没有 segment 任务，不存在误杀自己的窗口。
 
     返回本次清扫的行数。
     """
     moment = now or _now()
-    own_worker_id = current_worker_id()
     paused_stale_before = moment - timedelta(seconds=int(settings.approval_token_ttl_seconds))
     orphan_stale_before = moment - timedelta(seconds=ORPHAN_RUN_GRACE_SECONDS)
     worker_liveness: dict[str, bool | None] = {}
@@ -794,8 +803,6 @@ async def sweep_orphaned_runs_on_startup(*, now: datetime | None = None) -> int:
             if row.state == "paused":
                 if _as_aware(row.updated_at) <= paused_stale_before:
                     candidates.append((row.id, row.state))
-                continue
-            if row.worker_id == own_worker_id:
                 continue
             if not row.worker_id:
                 # 老行/未写 worker_id：没有心跳可查，只能按宽限兜底（宽限内不碰）。
@@ -836,6 +843,38 @@ async def sweep_orphaned_runs_on_startup(*, now: datetime | None = None) -> int:
     if swept_ids:
         logger.info("启动清扫残留后台 run: %d 个判 failed", len(swept_ids))
     return len(swept_ids)
+
+
+async def run_delayed_orphan_sweep(
+    stop: asyncio.Event,
+    *,
+    delay_seconds: float | None = None,
+) -> None:
+    """启动清扫的一次延迟补扫：等 worker 存活键 TTL 过后再扫一遍。
+
+    重启发生在旧进程心跳键的 TTL 内时，`sweep_orphaned_runs_on_startup` 看到键还在，会把
+    旧 worker 当成活的跳过；如果只扫这一次，那条 `running` 行就永远留着（每用户唯一索引
+    会一直挡住新 run）。延迟到 TTL 之后旧键必然已过期，同一行就能被判 `failed`。
+
+    `stop` 在 lifespan 停机时置位：等待会立刻返回，不把停机拖满一个 TTL（lifespan 负责
+    等这个任务退出）。
+    """
+    delay = WORKER_KEY_TTL_SECONDS if delay_seconds is None else delay_seconds
+    if delay > 0:
+        try:
+            await asyncio.wait_for(stop.wait(), timeout=delay)
+            return
+        except asyncio.TimeoutError:
+            pass
+    if stop.is_set():
+        return
+    try:
+        swept = await sweep_orphaned_runs_on_startup()
+    except Exception:  # noqa: BLE001 - 维护动作的任何故障都不该影响服务
+        logger.warning("延迟清扫残留后台 run 失败（不影响服务）", exc_info=True)
+        return
+    if swept:
+        logger.info("延迟清扫残留后台 run: %d 个判 failed", swept)
 
 
 async def list_active_runs(
@@ -1563,6 +1602,7 @@ __all__ = [
     "request_cancel",
     "resume_approval_segment",
     "run_worker_heartbeat",
+    "run_delayed_orphan_sweep",
     "segment_task_for",
     "sweep_orphaned_runs_on_startup",
     "snapshot_of",
