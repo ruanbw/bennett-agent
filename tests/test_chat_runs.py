@@ -349,6 +349,38 @@ async def test_deadline_abort_marks_timeout(db_factory, monkeypatch):
     assert [json.loads(p)["type"] for _, p in stored] == ["content", "error"]
 
 
+async def test_deadline_aborts_stream_when_events_keep_arriving(db_factory, monkeypatch):
+    """事件密集期（相邻事件 < check_interval）也要记得看 deadline：旧实现只在等超时分支查，
+    连续输出可以一直越过 deadline 直到 Done 落 completed。"""
+    user_id = uuid.uuid4()
+    await _seed_user(db_factory, user_id)
+    monkeypatch.setattr(runs, "EVENT_GUARD_CHECK_INTERVAL_SECONDS", 0.05)
+
+    async def gen() -> AsyncIterator:  # noqa: ANN202
+        for i in range(300):
+            await asyncio.sleep(0.01)  # 10ms < 2s 的 check_interval：走事件分支
+            yield ContentDelta(delta=str(i))
+
+    row = await runs.create_run_row(
+        user_id=user_id, conversation_id="sess_run_test", model_key="test/model", client_message_id=None
+    )
+    assert await runs._transition(row.run_id, from_state="queued", to_state="running", values={})
+    result = await asyncio.wait_for(
+        runs.execute_segment(
+            row.run_id,
+            user_id=user_id,
+            event_source=gen(),
+            deadline_at=runs._now() - runs.timedelta(seconds=1),
+            initial_seq=0,
+            check_interval=2.0,
+        ),
+        timeout=5,
+    )
+    assert result == "failed"
+    snapshot = await runs.get_owned_run(row.run_id, user_id)
+    assert snapshot.state == "failed" and snapshot.error_code == "timeout"
+
+
 async def test_event_store_failure_fails_closed(db_factory, monkeypatch):
     """Redis 写不进事件：整段中止、run 判 failed + `event_store_unavailable`（设计 §6.4）。
 
@@ -1464,6 +1496,54 @@ async def test_cancel_running_accepted_then_executor_lands_cancelled(db_factory,
 
     stored = await runs.read_events_after(created.run_id, 0)
     assert [json.loads(p)["type"] for _, p in stored] == ["content", "error"]
+    assert json.loads(stored[-1][1])["message"] == "生成已取消"
+
+
+async def test_cancel_in_db_aborts_stream_while_events_keep_arriving(db_factory, monkeypatch):
+    """事件密集期也要按节流查 DB 的 cancel_requested_at 权威列。
+
+    `_write_cancel_hint` 失败（提示键不存在）时，旧实现只在 `asyncio.wait` 超时分支查 DB；
+    事件每 10ms 来一条、永远走事件分支，已受理的取消最后被 Done 覆盖成 completed。现在事件
+    路径节流查 DB，须落 cancelled 并补取消终态事件。
+    """
+    user_id = uuid.uuid4()
+    await _seed_user(db_factory, user_id)
+    monkeypatch.setattr(runs, "EVENT_GUARD_CHECK_INTERVAL_SECONDS", 0.05)
+
+    async def gen() -> AsyncIterator:  # noqa: ANN202
+        for i in range(300):
+            await asyncio.sleep(0.01)  # 10ms < 2s 的 check_interval：走事件分支
+            yield ContentDelta(delta=str(i))
+        yield Done()  # pragma: no cover - 取消先到
+
+    async def lost_cancel_hint(run_id, deadline_at, *, now):  # noqa: ANN001, ANN202
+        return None
+
+    monkeypatch.setattr(runs, "_write_cancel_hint", lost_cancel_hint)
+    row = await runs.create_run_row(
+        user_id=user_id, conversation_id="sess_run_test", model_key="test/model", client_message_id=None
+    )
+    assert await runs._transition(row.run_id, from_state="queued", to_state="running", values={})
+    task = asyncio.create_task(
+        runs.execute_segment(
+            row.run_id,
+            user_id=user_id,
+            event_source=gen(),
+            deadline_at=runs._now() + runs.timedelta(hours=1),
+            initial_seq=0,
+            check_interval=2.0,
+        )
+    )
+    await _wait_for_events(row.run_id, 1)
+    accepted = await runs.request_cancel(row.run_id, user_id)
+    assert accepted.state == "running" and accepted.cancel_requested is True
+    assert await get_redis().exists(runs.cancel_key(row.run_id)) == 0  # 提示键写失败
+
+    assert await asyncio.wait_for(task, timeout=5) == "cancelled"
+    snapshot = await runs.get_owned_run(row.run_id, user_id)
+    assert snapshot.state == "cancelled"
+    assert snapshot.error_code == "cancelled_by_user"
+    stored = await runs.read_events_after(row.run_id, 0)
     assert json.loads(stored[-1][1])["message"] == "生成已取消"
 
 

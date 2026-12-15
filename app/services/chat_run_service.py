@@ -55,6 +55,10 @@ FOLLOW_POLL_INTERVAL_SECONDS = 0.25
 #: 长工具执行（300s 无事件）期间也不至于全程睡死过点才发现（设计 §4.3 对分片等待的要求，
 #: 一期先用来守 deadline，取消标志的双查是二期 §4.3 的事）。
 DEADLINE_CHECK_INTERVAL_SECONDS = 2.0
+#: 事件密集路径的守卫节流（秒）：相邻事件 < check_interval 时 `asyncio.wait` 每次都被
+#: 事件叫醒，永远走不到「等超时」的取消/deadline 分支。正常流式事件可达上百条/秒，
+#: 不能逐事件查 DB；每秒最多查一次 DB 的 `cancel_requested_at` 权威列与 deadline。
+EVENT_GUARD_CHECK_INTERVAL_SECONDS = 1.0
 
 #: 沙箱硬顶复核的节流（秒）：复核要读租约行，别每次分片醒来都查。一期在 segment 启动、每次
 #: last_seq 落库批、以及分片超时且距上次复核超过本值时复核（设计 §5.2「每消费一条事件后」
@@ -1289,6 +1293,7 @@ async def execute_segment(
     last_flushed_seq = initial_seq
     last_flush_monotonic = loop.time()
     last_cap_check = 0.0
+    last_guard_check = loop.time()
     pending: asyncio.Task | None = None
 
     final_state: str | None = None
@@ -1390,6 +1395,7 @@ async def execute_segment(
             done, _ = await asyncio.wait({pending}, timeout=check_interval)
             if not done:
                 # 分片唤醒：这一片没等到事件，就在同一检查点核对取消意图（DB 权威）、deadline 与沙箱硬顶节流复核。
+                last_guard_check = loop.time()
                 if await cancel_requested_in_db():
                     # 用户意图优先于 deadline：两刀同时到时记 cancelled 而不是 timeout。
                     cancel_seen = True
@@ -1421,6 +1427,27 @@ async def execute_segment(
             pending = None
             event_first = first_event
             first_event = False
+            # 事件密集期（相邻事件 < check_interval）永远走不到上面的 not-done 分支：DB 的
+            # cancel_requested_at 权威列与 deadline 也要在每条事件路径上查，否则只靠
+            # best-effort 的 Redis 提示键（写失败/被淘汰就没有）时，已受理的取消会被
+            # 接着到来的 Done 覆盖成 completed。节流到约每秒一次，不逐事件打 DB。
+            now_mono = loop.time()
+            if now_mono - last_guard_check >= EVENT_GUARD_CHECK_INTERVAL_SECONDS:
+                last_guard_check = now_mono
+                if await cancel_requested_in_db():
+                    cancel_seen = True
+                    signal_cancel()
+                    await append_event(StreamError(message=_CANCELLED_EVENT_MESSAGE, retryable=False))
+                    final_state, final_error_code = "cancelled", _ERROR_CODE_CANCELLED
+                    break
+                if now_mono - last_cap_check >= SANDBOX_CAP_RECHECK_INTERVAL_SECONDS:
+                    effective_deadline = await _narrow_deadline_by_sandbox_cap(run_id, user_id, effective_deadline)
+                    last_cap_check = now_mono
+                if _now() >= effective_deadline:
+                    logger.warning("run %s 已到 deadline，segment 按超时中止", run_id)
+                    await append_event(StreamError(message=STREAM_TIMEOUT_MESSAGE, retryable=True))
+                    final_state, final_error_code = "failed", _ERROR_CODE_TIMEOUT
+                    break
             # 每条事件落日志前探提示键（设计 §4.3「每轮先查」）：事件密集期分片点（2s 无事件才唤醒）
             # 可能迟迟不触发，提示键让取消在下一条事件前生效。这条刚到的事件随之丢弃——它到达时
             # 取消已受理，继续落日志再判完成/审批会与取消终态抢同一行（CAS 定序下多半是白落）。
