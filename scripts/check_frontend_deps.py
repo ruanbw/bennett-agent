@@ -105,6 +105,12 @@ def main() -> int:
 
     range_mismatches = [(name, client[name], admin[name]) for name in shared if client[name] != admin[name]]
 
+    missing_lock = [package for package in PACKAGES if not (REPO_ROOT / package / "package-lock.json").exists()]
+    if missing_lock:
+        _uncheckable(
+            f"缺少 package-lock.json:{', '.join(missing_lock)}\n\n锁定版本无法比对;每个前端包都必须提交自己的 lock。"
+        )
+
     locked_client = load_locked(PACKAGES[0])
     locked_admin = load_locked(PACKAGES[1])
     locked_mismatches = [
@@ -113,15 +119,9 @@ def main() -> int:
         if name in locked_client and name in locked_admin and locked_client[name] != locked_admin[name]
     ]
 
-    missing_lock = [package for package in PACKAGES if not (REPO_ROOT / package / "package-lock.json").exists()]
-
-    if not range_mismatches and not locked_mismatches and not missing_lock:
+    if not range_mismatches and not locked_mismatches:
         print(f"{len(shared)} 个共享依赖的声明范围与锁定版本一致")
         return 0
-
-    if missing_lock:
-        print("缺少 package-lock.json:{}\n".format(", ".join(missing_lock)))
-        print("锁定版本无法比对;每个前端包都必须提交自己的 lock。")
 
     if range_mismatches:
         print(f"发现 {len(range_mismatches)} 个共享依赖的声明范围不一致:\n")
