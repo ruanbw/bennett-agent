@@ -421,17 +421,43 @@ async def resolve_context_budget(
         prefix_estimate = await _estimate_messages_tokens_off_loop(messages[: anchor.message_index + 1])
         floor = int(prefix_estimate * ANCHOR_TRUST_FLOOR_RATIO) + MESSAGE_OVERHEAD_TOKENS * (anchor.message_index + 1)
         if anchor.context_tokens < floor:
-            _warn_anchor_once(
-                "understated",
-                "上下文锚点低于宽限下界，已钳到下限 (index=%d, context_tokens=%d, 前缀估算=%d, 下限=%d)",
-                anchor.message_index,
-                anchor.context_tokens,
-                prefix_estimate,
-                floor,
+            # 前缀估算本身已经超过预算上限时，50% 宽限不能把它救回来。典型是压缩轮之后：
+            # 客户端回放的是未压缩的完整历史（估算 20 万），锚点却只有压缩后的 prompt 数
+            # （1.7 万）；钳到 50% 下限（约 10 万）恰好落进 10.78 万上限，旧逻辑于是判「没超」。
+            # 折半宽限只服务「估算偏高、锚点真实」的场景，不能把已超限的历史洗成合身：
+            # 这时丢弃锚点，让下面的全量估算照实判超限（随后交给压缩或拒绝）。
+            blind_prefix = build_budget(
+                model=model_name,
+                context_window=context_window,
+                max_output_tokens=max_output_tokens,
+                used_tokens=prefix_estimate,
+                overhead_tokens=overhead_tokens,
+                basis="estimate",
+                used_tokens_include_overhead=False,
             )
-            # 用 `model_copy` 而不是原地赋值：`anchor` 是请求对象上的那一份，改它会把这个
-            # 内部修正泄漏给调用方（同一请求后续再读到的就不再是客户端报的值）。
-            anchor = anchor.model_copy(update={"context_tokens": floor})
+            if blind_prefix.over_limit:
+                _warn_anchor_once(
+                    "over_limit_prefix",
+                    "上下文锚点前缀估算已超过预算上限，已丢弃锚点退回全量估算 "
+                    "(index=%d, context_tokens=%d, 前缀估算=%d, 上限=%d)",
+                    anchor.message_index,
+                    anchor.context_tokens,
+                    prefix_estimate,
+                    blind_prefix.limit_tokens,
+                )
+                anchor = None
+            else:
+                _warn_anchor_once(
+                    "understated",
+                    "上下文锚点低于宽限下界，已钳到下限 (index=%d, context_tokens=%d, 前缀估算=%d, 下限=%d)",
+                    anchor.message_index,
+                    anchor.context_tokens,
+                    prefix_estimate,
+                    floor,
+                )
+                # 用 `model_copy` 而不是原地赋值：`anchor` 是请求对象上的那一份，改它会把这个
+                # 内部修正泄漏给调用方（同一请求后续再读到的就不再是客户端报的值）。
+                anchor = anchor.model_copy(update={"context_tokens": floor})
 
     if anchor is not None:
         # 从锚点那条（assistant）起算：锚点值是产生它的那次请求的 prompt，不含它自己。

@@ -458,6 +458,64 @@ describe('真实用量锚点（给服务端的上下文预算用）', () => {
     expect(messages[1]).toEqual({ role: 'assistant', content: '答' })
   })
 
+  it('压缩轮的 usage 是压缩后的 prompt，不能当下一轮回放的锚点', async () => {
+    // 下一轮客户端回放的仍是完整未压缩历史（压缩只在当轮服务端生效），
+    // 若拿压缩后的 17k 当锚点，服务端会把 200k 的历史判成不到上限。
+    dbMock.records = [
+      record({ id: 'u1', role: 'user', content: '问', createdAt: 1 }),
+      record({
+        id: 'a1',
+        role: 'assistant',
+        content: '答',
+        usage: { ...usage, contextTokens: 17_000 },
+        compaction: {
+          strategy: 'summarize',
+          digestKind: 'model',
+          droppedMessages: 4,
+          truncatedMessages: 0,
+          usedTokensBefore: 200_000,
+          usedTokensAfter: 17_000,
+          limitTokens: 107_827,
+        },
+        createdAt: 2,
+      }),
+      record({ id: 'u2', role: 'user', content: '再问', createdAt: 3 }),
+    ]
+
+    const { anchor } = await loadContextMessages('s1', { excludeId: 'current', limit: 30 })
+
+    expect(anchor).toBeNull()
+  })
+
+  it('只跳过压缩过的那条，更早一条未压缩的锚点仍然可用', async () => {
+    dbMock.records = [
+      record({ id: 'u1', role: 'user', content: '问', createdAt: 1 }),
+      record({ id: 'a1', role: 'assistant', content: '答', usage, createdAt: 2 }),
+      record({ id: 'u2', role: 'user', content: '再问', createdAt: 3 }),
+      record({
+        id: 'a2',
+        role: 'assistant',
+        content: '再答',
+        usage: { ...usage, contextTokens: 17_000 },
+        compaction: {
+          strategy: 'summarize',
+          digestKind: 'model',
+          droppedMessages: 4,
+          truncatedMessages: 0,
+          usedTokensBefore: 200_000,
+          usedTokensAfter: 17_000,
+          limitTokens: 107_827,
+        },
+        createdAt: 4,
+      }),
+      record({ id: 'u3', role: 'user', content: '还问', createdAt: 5 }),
+    ]
+
+    const { anchor } = await loadContextMessages('s1', { excludeId: 'current', limit: 30 })
+
+    expect(anchor).toEqual({ messageIndex: 1, contextTokens: 1065 })
+  })
+
   it('相邻的空白助手消息被合成占位文本后，下标跟着前移', async () => {
     // 空正文的助手消息不再被丢掉（丢掉会造出相邻 user/user，后端 422），而是合成占位
     // 文本；它和前一条助手消息同角色，于是被合并成一条。锚点下标必须按「合并、裁过

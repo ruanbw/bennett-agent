@@ -1058,6 +1058,38 @@ async def test_a_minimal_anchor_cannot_skip_the_precheck(monkeypatch):
     assert budget.used_tokens > tiny
 
 
+async def test_an_anchor_after_compaction_cannot_rescue_an_over_limit_prefix(monkeypatch):
+    """压缩轮之后客户端回放的仍是完整历史，锚点却只有压缩后的 prompt 数（100 条消息场景）。
+
+    前缀估算约 19.8 万，客户端拿压缩后的 1.7 万当锚点；钳到 50% 下限（约 9.96 万）后
+    恰好落在 10.78 万上限内，旧逻辑于是判「没超」，把一份近 20 万的 prompt 发给 12.8 万
+    窗口的模型。前缀估算本身已经超限时不能再被 50% 宽限救回来：本轮必须判超限。
+    """
+    patch_limits(monkeypatch, context_window=128_000, max_output_tokens=8_192)
+    messages = []
+    for _ in range(49):
+        messages.append(msg("user", "问" * 2_000))
+        messages.append(msg("assistant", "答" * 2_000))
+    messages.append(msg("assistant", "答" * 2_000))
+    messages.append(msg("user", "再问"))
+    assert len(messages) == 100
+
+    anchor_index = len(messages) - 2
+    prefix_estimate = estimate_messages_tokens(messages[: anchor_index + 1])
+    anchor_limit = int((128_000 - 8_192) * 0.9)
+    floor_used = int(prefix_estimate * ANCHOR_TRUST_FLOOR_RATIO) + MESSAGE_OVERHEAD_TOKENS * (anchor_index + 1)
+    # 前提：前缀单独就超限，而被钳到下限的路径（旧行为）能落回上限以内。
+    assert prefix_estimate > anchor_limit
+    assert floor_used < anchor_limit
+
+    budget = await resolve_context_budget("m", messages, anchor(anchor_index, 17_000))
+
+    assert budget is not None
+    assert budget.over_limit
+    assert budget.basis == "estimate"
+    assert budget.used_tokens == estimate_messages_tokens(messages)
+
+
 async def test_credible_anchor_is_still_used(monkeypatch):
     patch_limits(monkeypatch, context_window=100_000, max_output_tokens=8_000)
     messages = [msg("user", "问"), msg("assistant", "答"), msg("user", "新问题")]

@@ -462,9 +462,12 @@ function toReplayable(message: MessageRecord): ReplayableMessage {
   // `body` 与 `message.content` 的差异只在尾部提示：正文为空但提示非空时，上面的
   // 分支已经把它换成占位文本，不会再原样发出提示
 
-  // 只有助手消息能带用量：它是那一轮回答产生的那次请求的 prompt token 数
+  // 只有助手消息能带用量：它是那一轮回答产生的那次请求的 prompt token 数。
+  // 本轮做过压缩时这个数只是压缩后的 prompt，而下一轮回放的仍是完整未压缩历史
+  // （压缩只在当轮服务端生效）——拿它当锚点会把预算重新算成压缩前的大小。
+  // 所以压缩过的轮次不产出锚点（docs/features/context.md：压缩会让客户端锚点失效）。
   const anchorTokens =
-    message.role === 'assistant' && typeof message.usage?.contextTokens === 'number'
+    message.role === 'assistant' && message.compaction == null && typeof message.usage?.contextTokens === 'number'
       ? message.usage.contextTokens
       : undefined;
 
@@ -598,7 +601,8 @@ export async function loadContextMessages(
 
   // 锚点在**裁剪之后**算：下标要对应真正发出去的那个数组。
   // 从这里往回找最后一条带真实用量的助手消息——它的 `contextTokens` 覆盖了它之前的
-  // 全部内容（含系统提示词），所以预检只需再估算它之后的那几条。
+  // 全部内容（含系统提示词），所以预检只需再估算它之后的那几条。压缩轮不产出
+  // `anchorTokens`（见 toReplayable），会自然落到更早一条未压缩的锚点上。
   let anchor: ContextAnchor | null = null;
   for (let index = finalMessages.length - 1; index >= 0; index -= 1) {
     const tokens = finalMessages[index].anchorTokens;
