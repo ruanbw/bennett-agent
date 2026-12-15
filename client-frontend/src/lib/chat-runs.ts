@@ -421,6 +421,7 @@ export async function resumePersistedServerRun(
   };
 
   let stopped = false;
+  let streamFailed = false;
   try {
     for await (const event of streamRunEvents(runId, run.lastSeq ?? 0, {
       signal: run.controller.signal,
@@ -434,6 +435,7 @@ export async function resumePersistedServerRun(
     if (err instanceof Error && err.name === 'AbortError') {
       stopped = true;
     } else {
+      streamFailed = true;
       // 410（日志过期）等：已播种的内容留在内存与库里照常显示，错误只进日志——
       // 恢复失败不该比「半截显示」更糟（设计 §7.2 的过期口径）。
       console.warn('后台 run 续看失败，保持已落库内容:', err);
@@ -441,6 +443,10 @@ export async function resumePersistedServerRun(
   } finally {
     run.stopped = stopped;
     settleRunningToolCalls(run);
+    // 快照已告诉我们这轮是 completed，但续看流一条事件都没有（游标正好在 last_seq：如
+    // pagehide 补写发生在 done 之后、finishRun 之前的窗口）。此时记录上的 done 标记
+    // 没落下来，不能因此把它重新判成 incomplete——快照已终态就按完整收尾。
+    if (!streamFailed && snapshot.state === 'completed') run.sawDone = true;
     try {
       await saveFinal(run.assistantMsgId, run);
       await touchSession(sessionId);

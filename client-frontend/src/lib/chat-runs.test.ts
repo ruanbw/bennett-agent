@@ -778,6 +778,32 @@ describe('resumePersistedServerRun（刷新恢复）', () => {
 
     expect(mocks.fetchChatRunSnapshot).toHaveBeenCalledTimes(1)
   })
+
+  it('快照已 completed 且续看没有新事件：已完成的记录不再被重新标成 incomplete', async () => {
+    // pagehide 在 done 之后、finishRun 之前补写：记录是 incomplete，但游标已经到 last_seq。
+    // 刷新后快照为 completed，streamRunEvents 从 last_seq 续看一条事件也没有。
+    mocks.fetchChatRunSnapshot.mockResolvedValue({
+      run_id: 'run_done1',
+      state: 'completed',
+      segment_no: 1,
+      last_seq: 3,
+    })
+    mocks.streamRunEvents.mockImplementation(async function* () {
+      // 没有新事件
+    })
+
+    await resumePersistedServerRun('a', [
+      halfRecord({ serverRunId: 'run_done1', lastSeq: 3, content: '完整回答' }),
+    ])
+    await vi.waitFor(() => expect(getRun('a')?.finished).toBe(true))
+
+    const run = getRun('a')!
+    expect(run.incomplete).toBe(false)
+    expect(mocks.update).toHaveBeenLastCalledWith(
+      'm_a',
+      expect.objectContaining({ content: '完整回答', incomplete: false }),
+    )
+  })
 })
 
 describe('stopChatRun（停止键：灰度路径先请求取消再断跟随）', () => {
