@@ -123,22 +123,13 @@ export function describeConfigRange(
     maximum_exclusive: maxExclusive,
   } = item
 
-  if (
-    minimum !== null &&
-    maximum !== null &&
-    !minExclusive &&
-    !maxExclusive
-  ) {
+  if (minimum !== null && maximum !== null && !minExclusive && !maxExclusive) {
     return `${unit}，${minimum} – ${maximum}`
   }
   const lower =
-    minimum === null
-      ? null
-      : `${minExclusive ? '大于' : '不小于'} ${minimum}`
+    minimum === null ? null : `${minExclusive ? '大于' : '不小于'} ${minimum}`
   const upper =
-    maximum === null
-      ? null
-      : `${maxExclusive ? '小于' : '不大于'} ${maximum}`
+    maximum === null ? null : `${maxExclusive ? '小于' : '不大于'} ${maximum}`
   if (lower && upper) return `${unit}，${lower}且${upper}`
   if (lower) return `${unit}，${lower}`
   if (upper) return `${unit}，${upper}`

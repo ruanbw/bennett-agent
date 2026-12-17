@@ -205,7 +205,12 @@ describe('describeConfigRange', () => {
     ).toBe('小数，大于 0且不大于 1')
     expect(
       describeConfigRange(
-        item({ kind: 'float', minimum: null, maximum: 1, maximum_exclusive: true })
+        item({
+          kind: 'float',
+          minimum: null,
+          maximum: 1,
+          maximum_exclusive: true,
+        })
       )
     ).toBe('小数，小于 1')
   })
