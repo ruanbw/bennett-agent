@@ -107,6 +107,35 @@ def _configured_fallback_name(primary_name: str) -> str | None:
     return configured_fallback_name(primary_name)
 
 
+def _fallback_name_for(target: ModelTarget) -> str | None:
+    """数据库模式下这个目标的备用模型名；与主模型同名（路由键或上游 id）都视为不启用。
+
+    `FALLBACK_MODEL_NAME` 的配置口径是 LiteLLM 路由格式（`{provider.slug}/{model_id}`），
+    而 `target.upstream_model` 只是裸 `model_id`：只拿裸 id 判同名会漏掉「配了主模型自己的
+    路由键」，那样下面会选到主模型自身并把同一模型包进 FallbackModel。
+    """
+    configured = _configured_fallback_name(target.upstream_model)
+    if configured is None or configured == target.key:
+        return None
+    return configured
+
+
+def _matches_fallback_model(
+    candidate_model: ProviderModel | ProviderModelSnapshot,
+    candidate_provider: ModelProvider | ModelProviderSnapshot,
+    fallback_name: str,
+) -> bool:
+    """候选行是否就是 `FALLBACK_MODEL_NAME` 指向的模型。
+
+    以路由键 `slug/model_id` 为准（模型清单与文档展示的都是它），同时接受裸 `model_id`：
+    历史部署/测试里有只写 `model_id` 的配置，同一提供商内两者指向同一个模型，没有歧义。
+    """
+    return fallback_name in (
+        candidate_model.model_id,
+        make_model_key(candidate_provider.slug, candidate_model.model_id),
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class ChatModelSnapshot:
     """一轮对话的模型解析结果：路由键、调用目标、窗口/输出上限、白名单。
@@ -203,13 +232,15 @@ async def resolve_chat_model(
     fallback_key: str | None = None
     fallback_context_window: int | None = None
 
-    fallback_name = _configured_fallback_name(target.upstream_model)
+    fallback_name = _fallback_name_for(target)
     if fallback_name is not None:
         matched = False
         # 备用也只在当前角色可见的行里找：主模型可见不代表兜底模型对这个人开放，
         # 静默切到一个无权模型等于绕过刚查过的角色门槛。
         for candidate_model, candidate_provider in visible_rows:
-            if candidate_provider.id == provider.id and candidate_model.model_id == fallback_name:
+            if candidate_provider.id == provider.id and _matches_fallback_model(
+                candidate_model, candidate_provider, fallback_name
+            ):
                 fallback = await _build_target(candidate_model, candidate_provider)
                 target = replace(target, fallback=fallback)
                 fallback_key = fallback.key
@@ -479,12 +510,12 @@ async def resolve_model_target(
         return None
 
     target = await _build_target(*match)
-    fallback_name = _configured_fallback_name(target.upstream_model)
+    fallback_name = _fallback_name_for(target)
     if fallback_name is None:
         return target
 
     for model, provider in rows:
-        if provider.id == match[1].id and model.model_id == fallback_name:
+        if provider.id == match[1].id and _matches_fallback_model(model, provider, fallback_name):
             return replace(target, fallback=await _build_target(model, provider))
 
     warn_fallback_unavailable(

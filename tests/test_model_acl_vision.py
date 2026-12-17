@@ -188,6 +188,70 @@ async def test_resolve_chat_model_default_skips_invisible_default(monkeypatch):
     assert snapshot.target is not None
 
 
+def _patch_registry_rows_with_shared_provider(monkeypatch, rows):
+    """与 `_patch_registry_rows` 同套路，但不屏蔽 `FALLBACK_MODEL_NAME` 解析。"""
+    from app.config import settings as app_settings
+
+    async def fake_enabled_rows(_session):
+        return rows
+
+    async def fake_configured(_session):
+        return True
+
+    async def fake_build_target(model, provider):
+        return ModelTarget(
+            key=registry.make_model_key(provider.slug, model.model_id),
+            upstream_model=model.model_id,
+            provider_name=provider.name,
+            base_url="https://api.example.com/v1",
+            context_window=model.context_window,
+            max_output_tokens=model.max_output_tokens,
+        )
+
+    monkeypatch.setattr(registry, "async_session_maker", lambda: _SessionCtx())
+    monkeypatch.setattr(registry, "enabled_model_rows", fake_enabled_rows)
+    monkeypatch.setattr(registry, "registry_configured", fake_configured)
+    monkeypatch.setattr(registry, "_build_target", fake_build_target)
+    monkeypatch.setattr(app_settings, "fallback_model_name", None)
+
+
+async def test_db_mode_fallback_resolves_by_route_key_and_bare_model_id(monkeypatch):
+    """数据库模式下的 `FALLBACK_MODEL_NAME` 要按路由键（`slug/model_id`）匹配。
+
+    文档与后台说明都把备用模型写成 LiteLLM 路由格式，模型列表展示的也是路由键；
+    旧实现拿裸 `model_id` 比较，`openai/gpt-4o-mini` 这种配置永远匹配不到却只打一条告警，
+    主模型失败时直接硬失败。裸 `model_id` 的旧写法仍兼容；配成主模型自己的路由键视为不启用。
+    """
+    from app.config import settings as app_settings
+
+    provider = SimpleNamespace(id=uuid.uuid4(), slug="prov", name="Prov")
+    primary_model, fallback_model = _row("gpt-4o", is_default=True)[0], _row("gpt-4o-mini")[0]
+    rows = [(primary_model, provider), (fallback_model, provider)]
+    _patch_registry_rows_with_shared_provider(monkeypatch, rows)
+
+    monkeypatch.setattr(app_settings, "fallback_model_name", "prov/gpt-4o-mini")
+    snapshot = await registry.resolve_chat_model("prov/gpt-4o")
+    assert snapshot.target is not None
+    assert snapshot.fallback_key == "prov/gpt-4o-mini"
+    assert snapshot.target.fallback is not None
+    assert snapshot.target.fallback.key == "prov/gpt-4o-mini"
+    assert snapshot.fallback_context_window == fallback_model.context_window
+
+    target = await registry.resolve_model_target("prov/gpt-4o")
+    assert target is not None and target.fallback is not None
+    assert target.fallback.key == "prov/gpt-4o-mini"
+
+    monkeypatch.setattr(app_settings, "fallback_model_name", "gpt-4o-mini")
+    bare_snapshot = await registry.resolve_chat_model("prov/gpt-4o")
+    assert bare_snapshot.fallback_key == "prov/gpt-4o-mini"
+
+    # 配成主模型自己的路由键：不能把主模型自己包进 FallbackModel（会重复计费且无兜底意义）。
+    monkeypatch.setattr(app_settings, "fallback_model_name", "prov/gpt-4o")
+    same_snapshot = await registry.resolve_chat_model("prov/gpt-4o")
+    assert same_snapshot.fallback_key is None
+    assert same_snapshot.target is not None and same_snapshot.target.fallback is None
+
+
 async def test_resolve_request_model_passes_forbidden_through(monkeypatch):
     """chat 路由层对 forbidden 快照不抛「不在可用列表」的 400，放行给对话流写明确文案。"""
     from fastapi import HTTPException
