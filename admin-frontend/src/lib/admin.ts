@@ -277,6 +277,9 @@ export interface AdminSystemConfigItem {
   value_hint: string | null
   minimum: number | null
   maximum: number | null
+  /** `minimum` / `maximum` 是否为开区间（后端字段约束是 `gt=` / `lt=`）。 */
+  minimum_exclusive: boolean
+  maximum_exclusive: boolean
   risk: SystemConfigRisk
   /** 仅 superadmin 可修改（后端 `requires_superadmin` 的投影）：界面据此提前禁用。 */
   superadmin_only: boolean

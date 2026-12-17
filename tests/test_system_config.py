@@ -141,10 +141,18 @@ def test_monthly_token_budget_is_registered_as_a_hot_tunable_limit():
 
 
 def test_numeric_bounds_are_read_from_the_field_definition():
-    """边界只能有一个来源：字段上的 `Field(ge=/gt=/le=/lt=)`。"""
+    """边界只能有一个来源：字段上的 `Field(ge=/gt=/le=/lt=)`，且要带出开闭区间。"""
     assert SANDBOX_CPU.minimum == 0  # 字段上是 gt=0
+    assert SANDBOX_CPU.minimum_exclusive is True
+    assert SANDBOX_CPU.maximum_exclusive is False
     ratio = SPEC_BY_KEY["CONTEXT_SAFETY_RATIO"]
     assert (ratio.minimum, ratio.maximum) == (0, 1)
+    # gt=0、le=1：下界开、上界闭。后台据此提示「大于 0 且不大于 1」并拒绝填 0。
+    assert ratio.minimum_exclusive is True
+    assert ratio.maximum_exclusive is False
+    turns = SPEC_BY_KEY["CONTEXT_COMPACT_KEEP_RECENT_TURNS"]
+    assert turns.minimum == 1
+    assert turns.minimum_exclusive is False
 
 
 def test_bool_default_text_is_spelled_the_way_coerce_accepts_it():

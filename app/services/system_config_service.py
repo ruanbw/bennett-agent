@@ -74,6 +74,8 @@ class SettingRecord(TypedDict):
     value_hint: str | None
     minimum: float | None
     maximum: float | None
+    minimum_exclusive: bool
+    maximum_exclusive: bool
     risk: str
     superadmin_only: bool
     restart_required: bool
@@ -347,6 +349,8 @@ def snapshot(spec: SettingSpec) -> SettingRecord:
         value_hint=_SECRET_HINTS.get(spec.key) if spec.is_secret else None,
         minimum=spec.minimum,
         maximum=spec.maximum,
+        minimum_exclusive=spec.minimum_exclusive,
+        maximum_exclusive=spec.maximum_exclusive,
         risk=spec.risk,
         superadmin_only=requires_superadmin(spec),
         restart_required=spec.restart_required,

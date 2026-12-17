@@ -575,6 +575,9 @@ class SystemConfigItem(BaseModel):
     value_hint: str | None = None
     minimum: float | None = None
     maximum: float | None = None
+    #: `minimum` / `maximum` 是否为开区间（字段约束是 `gt=` / `lt=`）。
+    minimum_exclusive: bool = False
+    maximum_exclusive: bool = False
     risk: str = "normal"
     #: 仅 superadmin 可修改（安全与权限组、以及关掉即等于拆掉登录防护的认证限流项）。
     #: 后台据此提前禁用输入，而不是等管理员填完点保存才收到 403。

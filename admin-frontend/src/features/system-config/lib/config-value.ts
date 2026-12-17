@@ -80,16 +80,32 @@ export function parseConfigDraft(
   }
 }
 
-/** 区间校验：`minimum` / `maximum` 由后端按字段的约束给出，可能只有一侧。 */
+/**
+ * 区间校验：`minimum` / `maximum` 由后端按字段的约束给出，可能只有一侧。
+ *
+ * `minimum_exclusive` / `maximum_exclusive` 区分 `gt=0` 与 `ge=0`：只比数值会让
+ * 前者（例如 `CONTEXT_SAFETY_RATIO`）在本地放行 0，提交后才被后端 422 拒绝。
+ */
 function checkBounds(
   item: AdminSystemConfigItem,
   parsed: number
 ): ConfigParseResult {
-  const { minimum, maximum } = item
-  if (minimum !== null && parsed < minimum)
-    return { ok: false, message: `不能小于 ${minimum}` }
-  if (maximum !== null && parsed > maximum)
-    return { ok: false, message: `不能大于 ${maximum}` }
+  const {
+    minimum,
+    maximum,
+    minimum_exclusive: minExclusive,
+    maximum_exclusive: maxExclusive,
+  } = item
+  if (minimum !== null && (minExclusive ? parsed <= minimum : parsed < minimum))
+    return {
+      ok: false,
+      message: minExclusive ? `必须大于 ${minimum}` : `不能小于 ${minimum}`,
+    }
+  if (maximum !== null && (maxExclusive ? parsed >= maximum : parsed > maximum))
+    return {
+      ok: false,
+      message: maxExclusive ? `必须小于 ${maximum}` : `不能大于 ${maximum}`,
+    }
   return { ok: true, value: parsed }
 }
 
@@ -100,13 +116,32 @@ export function describeConfigRange(
   if (!isNumericKind(item.kind)) return null
 
   const unit = item.kind === 'int' ? '整数' : '小数'
-  const { minimum, maximum } = item
+  const {
+    minimum,
+    maximum,
+    minimum_exclusive: minExclusive,
+    maximum_exclusive: maxExclusive,
+  } = item
 
-  if (minimum !== null && maximum !== null) {
+  if (
+    minimum !== null &&
+    maximum !== null &&
+    !minExclusive &&
+    !maxExclusive
+  ) {
     return `${unit}，${minimum} – ${maximum}`
   }
-  if (minimum !== null) return `${unit}，不小于 ${minimum}`
-  if (maximum !== null) return `${unit}，不大于 ${maximum}`
+  const lower =
+    minimum === null
+      ? null
+      : `${minExclusive ? '大于' : '不小于'} ${minimum}`
+  const upper =
+    maximum === null
+      ? null
+      : `${maxExclusive ? '小于' : '不大于'} ${maximum}`
+  if (lower && upper) return `${unit}，${lower}且${upper}`
+  if (lower) return `${unit}，${lower}`
+  if (upper) return `${unit}，${upper}`
   return unit
 }
 

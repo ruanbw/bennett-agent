@@ -75,6 +75,10 @@ class SettingSpec:
     #: 数值边界只用于后台的输入提示；真正的校验回读 pydantic 的 `Field` 元数据（见 `coerce`）。
     minimum: float | None = None
     maximum: float | None = None
+    #: 边界是开区间（`gt=` / `lt=`）还是闭区间（`ge=` / `le=`）。只看 `minimum == 0` 分不出
+    #: 「可以填 0」与「必须大于 0」，后台的输入提示与前端口径必须跟着这一位走。
+    minimum_exclusive: bool = False
+    maximum_exclusive: bool = False
     risk: Risk = "normal"
     #: 是否只在进程启动时读一次（改了要重启）。判定见 `_Entry.restart_required`。
     restart_required: bool = False
@@ -308,20 +312,29 @@ def _resolve_kind(key: str, field: str, declared: SettingKind | None) -> tuple[S
     return _KIND_BY_TYPE[annotation], ()
 
 
-def _numeric_bounds(field: str) -> tuple[float | None, float | None]:
-    """从 `Field(ge=/gt=/le=/lt=)` 取边界的**展示值**（后台的输入提示）。"""
+def _numeric_bounds(field: str) -> tuple[float | None, float | None, bool, bool]:
+    """从 `Field(ge=/gt=/le=/lt=)` 取边界的**展示值**（后台的输入提示）与开闭区间。
+
+    返回 `(minimum, maximum, minimum_exclusive, maximum_exclusive)`：开区间与闭区间在
+    数值上都是「不小于 0」和「不小于 1」的差别，必须带出去，否则后台会提示可填 0、
+    真正校验却按 `gt=0` 拒绝。
+    """
     minimum: float | None = None
     maximum: float | None = None
+    minimum_exclusive = False
+    maximum_exclusive = False
     for constraint in Settings.model_fields[field].metadata:
         if (ge := getattr(constraint, "ge", None)) is not None:
             minimum = ge
         elif (gt := getattr(constraint, "gt", None)) is not None:
             minimum = gt
+            minimum_exclusive = True
         if (le := getattr(constraint, "le", None)) is not None:
             maximum = le
         elif (lt := getattr(constraint, "lt", None)) is not None:
             maximum = lt
-    return minimum, maximum
+            maximum_exclusive = True
+    return minimum, maximum, minimum_exclusive, maximum_exclusive
 
 
 def _build_specs() -> dict[str, tuple[SettingSpec, ...]]:
@@ -342,7 +355,7 @@ def _build_specs() -> dict[str, tuple[SettingSpec, ...]]:
             seen[entry.key] = group
             field = _resolve_field(entry.key)
             kind, choices = _resolve_kind(entry.key, field, entry.kind)
-            minimum, maximum = _numeric_bounds(field)
+            minimum, maximum, minimum_exclusive, maximum_exclusive = _numeric_bounds(field)
             built[group].append(
                 SettingSpec(
                     key=entry.key,
@@ -353,6 +366,8 @@ def _build_specs() -> dict[str, tuple[SettingSpec, ...]]:
                     choices=choices,
                     minimum=minimum,
                     maximum=maximum,
+                    minimum_exclusive=minimum_exclusive,
+                    maximum_exclusive=maximum_exclusive,
                     risk=entry.risk,
                     restart_required=entry.restart_required,
                 )

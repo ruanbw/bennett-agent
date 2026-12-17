@@ -35,6 +35,8 @@ function item(
     value_hint: null,
     minimum: 0,
     maximum: 65536,
+    minimum_exclusive: false,
+    maximum_exclusive: false,
     risk: 'normal',
     superadmin_only: false,
     restart_required: false,
@@ -103,6 +105,26 @@ describe('parseConfigDraft', () => {
     })
   })
 
+  it('开区间边界：gt=0 不放行 0，并提示「必须大于」', () => {
+    const ratio = item({
+      kind: 'float',
+      value: 0.9,
+      minimum: 0,
+      maximum: 1,
+      minimum_exclusive: true,
+      maximum_exclusive: false,
+    })
+    expect(parseConfigDraft(ratio, '0')).toEqual({
+      ok: false,
+      message: '必须大于 0',
+    })
+    expect(parseConfigDraft(ratio, '1')).toEqual({ ok: true, value: 1 })
+    expect(parseConfigDraft(ratio, '1.1')).toEqual({
+      ok: false,
+      message: '不能大于 1',
+    })
+  })
+
   it('小数：接受一位以上小数，拒绝科学计数法等写法', () => {
     expect(
       parseConfigDraft(item({ kind: 'float', value: 0.9 }), '0.85')
@@ -168,6 +190,24 @@ describe('describeConfigRange', () => {
     expect(
       describeConfigRange(item({ kind: 'float', minimum: null, maximum: 1 }))
     ).toBe('小数，不大于 1')
+  })
+
+  it('开区间边界按「大于 / 小于」描述，不写成闭区间口径', () => {
+    expect(
+      describeConfigRange(
+        item({
+          kind: 'float',
+          minimum: 0,
+          maximum: 1,
+          minimum_exclusive: true,
+        })
+      )
+    ).toBe('小数，大于 0且不大于 1')
+    expect(
+      describeConfigRange(
+        item({ kind: 'float', minimum: null, maximum: 1, maximum_exclusive: true })
+      )
+    ).toBe('小数，小于 1')
   })
 
   it('非数值项没有范围提示', () => {
