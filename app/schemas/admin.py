@@ -576,6 +576,9 @@ class SystemConfigItem(BaseModel):
     minimum: float | None = None
     maximum: float | None = None
     risk: str = "normal"
+    #: 仅 superadmin 可修改（安全与权限组、以及关掉即等于拆掉登录防护的认证限流项）。
+    #: 后台据此提前禁用输入，而不是等管理员填完点保存才收到 403。
+    superadmin_only: bool = False
     #: 改了要不要重启才生效（装配期读取的项为 true）。
     restart_required: bool = False
     updated_at: datetime | None = None

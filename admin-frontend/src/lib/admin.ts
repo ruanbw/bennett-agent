@@ -278,6 +278,8 @@ export interface AdminSystemConfigItem {
   minimum: number | null
   maximum: number | null
   risk: SystemConfigRisk
+  /** 仅 superadmin 可修改（后端 `requires_superadmin` 的投影）：界面据此提前禁用。 */
+  superadmin_only: boolean
   /** 改动要重启进程才生效（例如只在启动时读一次的日志与开关）。 */
   restart_required: boolean
   /** 从未改过时为 null。 */

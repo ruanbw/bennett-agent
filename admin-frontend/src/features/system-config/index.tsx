@@ -30,6 +30,7 @@ import { ThemeSwitch } from '@/components/theme-switch'
 import { ConfigItemCard } from './components/config-item-card'
 import {
   canEditSystemConfigGroup,
+  canEditSystemConfigItem,
   findSystemConfigGroup,
   replaceSystemConfigItem,
 } from './lib/catalog'
@@ -223,7 +224,9 @@ export function SystemConfig() {
                     }:${String(item.value)}`}
                     item={item}
                     busy={busyKey !== null}
-                    readOnly={readOnly}
+                    readOnly={
+                      readOnly || !canEditSystemConfigItem(item, user.role)
+                    }
                     onSave={saveConfig}
                     onReset={resetConfig}
                   />

@@ -36,6 +36,7 @@ function item(
     minimum: 0,
     maximum: 65536,
     risk: 'normal',
+    superadmin_only: false,
     restart_required: false,
     updated_at: null,
     updated_by: null,

@@ -40,6 +40,7 @@ from app.config.system_config import (
     UnknownSettingKey,
     coerce,
     mask_secret,
+    requires_superadmin,
 )
 from app.db import AppSetting, async_session_maker
 
@@ -74,6 +75,7 @@ class SettingRecord(TypedDict):
     minimum: float | None
     maximum: float | None
     risk: str
+    superadmin_only: bool
     restart_required: bool
     updated_at: datetime | None
     updated_by: str | None
@@ -346,6 +348,7 @@ def snapshot(spec: SettingSpec) -> SettingRecord:
         minimum=spec.minimum,
         maximum=spec.maximum,
         risk=spec.risk,
+        superadmin_only=requires_superadmin(spec),
         restart_required=spec.restart_required,
         updated_at=_UPDATED_AT.get(spec.key),
         updated_by=_UPDATED_BY.get(spec.key),

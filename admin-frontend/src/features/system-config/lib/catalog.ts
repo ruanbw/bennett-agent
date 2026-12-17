@@ -32,6 +32,21 @@ export function canEditSystemConfigGroup(
   return groupKey !== 'security' || role === 'superadmin'
 }
 
+/**
+ * 单个配置项是否可以由当前角色编辑。
+ *
+ * 后端按 `requires_superadmin` 给出 `superadmin_only`：除了整个 security 组，还有两项
+ * 注册在 limits 组、但 `=0` 就等于关掉登录防护的认证限流（`AUTH_RATE_LIMIT_PER_MINUTE`、
+ * `ACCOUNT_LOGIN_FAILURE_LIMIT_PER_HOUR`）。只看分组会让普通 admin 在 limits 组看到它们可编辑，
+ * 填完点保存才收到 403。
+ */
+export function canEditSystemConfigItem(
+  item: Pick<AdminSystemConfigItem, 'superadmin_only'>,
+  role: string | null | undefined
+): boolean {
+  return !item.superadmin_only || role === 'superadmin'
+}
+
 /** 按 key 找分组；地址里的分组名不存在时返回 undefined。 */
 export function findSystemConfigGroup(
   catalog: AdminSystemConfigCatalog,

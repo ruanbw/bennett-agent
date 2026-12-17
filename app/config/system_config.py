@@ -41,6 +41,12 @@ DB_KEY_PREFIX = "config:"
 #: 掩码至少要能藏住一半以上：少于这个长度就只给 `*`（见 `mask_secret`）。
 MASK_MIN_VISIBLE_LENGTH = 12
 
+#: 注册在「限流与配额」组，但 `=0` 等于关掉登录防护的配置项：
+#: `AUTH_RATE_LIMIT_PER_MINUTE=0` 关掉登录 IP 限流，`ACCOUNT_LOGIN_FAILURE_LIMIT_PER_HOUR=0`
+#: 关掉账号登录失败计数。它们与「安全与权限」组同一道 superadmin 门槛——
+#: 只按 `group == "security"` 判会让这两项漏给普通 admin。
+SUPERADMIN_ONLY_CONFIG_KEYS = frozenset({"AUTH_RATE_LIMIT_PER_MINUTE", "ACCOUNT_LOGIN_FAILURE_LIMIT_PER_HOUR"})
+
 
 class SystemConfigError(ValueError):
     """配置值不合法（或注册表本身写错了）。
@@ -359,6 +365,15 @@ SPECS: dict[str, tuple[SettingSpec, ...]] = _build_specs()
 
 #: 按环境变量名索引的注册表：读库时每一行都要查一次，列表查找在 40+ 项上是纯浪费。
 SPEC_BY_KEY: dict[str, SettingSpec] = {spec.key: spec for specs in SPECS.values() for spec in specs}
+
+
+def requires_superadmin(spec: SettingSpec) -> bool:
+    """这一项是否只允许 superadmin 修改。
+
+    唯一事实来源：写入口（`app/api/admin.py:_require_config_authority`）与后台目录的
+    `superadmin_only` 字段都调这里，避免「后端 403、前端还显示可编辑」的两套口径。
+    """
+    return spec.group == "security" or spec.key in SUPERADMIN_ONLY_CONFIG_KEYS
 
 
 def _number_text(value: int | float) -> str:

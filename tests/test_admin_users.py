@@ -403,6 +403,22 @@ async def test_auth_throttle_config_requires_superadmin(monkeypatch, key):
     assert calls == [key]
 
 
+def test_config_catalog_marks_superadmin_only_items_for_the_admin_ui():
+    """目录响应的 `superadmin_only` 必须与写入口的 403 判据同源（同一份 `requires_superadmin`）。
+
+    漏标会让普通 admin 在「限流与配额」组里编辑两个认证限流项，填完点保存才收到 403；
+    整个 security 组也要标上，前端的只读态与后端约束保持一致。
+    """
+    from app.api.admin import _config_item
+    from app.config.system_config import SPECS
+
+    items = {item.key: item for group in SPECS.values() for item in map(lambda spec: _config_item(spec), group)}
+    for key in ("AUTH_RATE_LIMIT_PER_MINUTE", "ACCOUNT_LOGIN_FAILURE_LIMIT_PER_HOUR", "PERMISSION_CEILING"):
+        assert items[key].superadmin_only is True, key
+    assert items["CHAT_RATE_LIMIT_PER_MINUTE"].superadmin_only is False
+    assert items["SANDBOX_CPU"].superadmin_only is False
+
+
 # ---------------------------------------------------------------------
 # 用户生命周期：建号 / 删号 / 重置链接签发
 # ---------------------------------------------------------------------
